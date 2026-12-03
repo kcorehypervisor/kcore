@@ -408,7 +408,7 @@ pub async fn list(info: &ConnectionInfo) -> Result<()> {
         .await?
         .into_inner();
 
-    println!("{:<24} {:<16} {:<16} {}", "NAME", "NODE", "STATUS", "IMAGE");
+    println!("{:<24} {:<16} {:<16} IMAGE", "NAME", "NODE", "STATUS");
     for c in resp.containers {
         println!(
             "{:<24} {:<16} {:<16} {}",

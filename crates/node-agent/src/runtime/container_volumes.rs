@@ -327,8 +327,8 @@ pub fn parse_findmnt_quota_info(stdout: &str) -> Result<FsQuotaInfo, Status> {
 
     match fstype.as_str() {
         "xfs" => {
-            let has_pquota = opts.iter().any(|o| *o == "pquota" || *o == "prjquota");
-            let disabled = opts.iter().any(|o| *o == "nopquota");
+            let has_pquota = opts.contains(&"pquota") || opts.contains(&"prjquota");
+            let disabled = opts.contains(&"nopquota");
             if has_pquota && !disabled {
                 Ok(FsQuotaInfo {
                     fs_kind: QuotaFsKind::Xfs,
@@ -341,7 +341,7 @@ pub fn parse_findmnt_quota_info(stdout: &str) -> Result<FsQuotaInfo, Status> {
             }
         }
         "ext4" => {
-            if opts.iter().any(|o| *o == "prjquota") {
+            if opts.contains(&"prjquota") {
                 Ok(FsQuotaInfo {
                     fs_kind: QuotaFsKind::Ext4,
                     mount_root,

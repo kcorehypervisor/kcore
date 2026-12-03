@@ -923,7 +923,7 @@ pub async fn install(
             hostname: hostname.unwrap_or("").trim().to_string(),
             node_id: effective_node_id.clone().unwrap_or_default(),
             secrets_key_hex: if run_controller {
-                crate::commands::cluster::ensure_secrets_key(&certs_dir).map_err(|e| {
+                crate::commands::cluster::ensure_secrets_key(certs_dir).map_err(|e| {
                     anyhow::anyhow!("cluster secrets key required for controller install: {e:#}")
                 })?
             } else {

@@ -12131,7 +12131,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
             &actor,
             "CreateRegistryCredential",
             &format!("registry-credential/{name}"),
-            &format!("server={server} username={username}"),
+            format!("server={server} username={username}"),
         );
         Ok(Response::new(
             controller_proto::CreateRegistryCredentialResponse {

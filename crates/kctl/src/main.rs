@@ -3573,7 +3573,7 @@ async fn main() {
             let config_path = cli
                 .config
                 .clone()
-                .unwrap_or_else(|| config::default_config_path());
+                .unwrap_or_else(config::default_config_path);
             let certs_path = if let Some(dir) = certs_dir {
                 dir.clone()
             } else {
