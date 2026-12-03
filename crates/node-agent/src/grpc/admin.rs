@@ -481,6 +481,55 @@ fn receive_state_to_proto(
     }
 }
 
+/// Validate the management listen pair. The installer writes these into the
+/// NixOS configuration, so the NIC name and address are checked here as well.
+fn validate_listen(interface: &str, address: &str) -> Result<(), Status> {
+    match (interface.is_empty(), address.is_empty()) {
+        (true, true) => return Ok(()),
+        (false, false) => {}
+        _ => {
+            return Err(Status::invalid_argument(
+                "listen_interface and listen_address must be set together",
+            ))
+        }
+    }
+    if interface.len() > 15
+        || !interface
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(Status::invalid_argument(format!(
+            "listen_interface {interface:?} is not a valid NIC name"
+        )));
+    }
+    let (ip_text, prefix_text) = address.split_once('/').ok_or_else(|| {
+        Status::invalid_argument(format!(
+            "listen_address {address:?} must be IPv4 CIDR, e.g. 10.10.5.2/24"
+        ))
+    })?;
+    let ip: std::net::Ipv4Addr = ip_text.parse().map_err(|_| {
+        Status::invalid_argument(format!(
+            "listen_address {address:?}: {ip_text:?} is not an IPv4 address"
+        ))
+    })?;
+    let prefix: u8 = prefix_text.parse().map_err(|_| {
+        Status::invalid_argument(format!(
+            "listen_address {address:?}: prefix must be a number"
+        ))
+    })?;
+    if !(1..=32).contains(&prefix) {
+        return Err(Status::invalid_argument(format!(
+            "listen_address {address:?}: prefix must be between 1 and 32"
+        )));
+    }
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() {
+        return Err(Status::invalid_argument(format!(
+            "listen_address {ip} must be a unicast address on the management NIC"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_disk_path(path: &str, field: &str) -> Result<(), Status> {
     if !path.starts_with("/dev/") {
         return Err(Status::invalid_argument(format!(
@@ -2445,16 +2494,30 @@ fn build_install_command_args(req: &proto::InstallToDiskRequest) -> Result<Vec<S
     }
 
     let mut args = vec![
-        "--disk".to_string(),
-        req.os_disk.clone(),
         "--yes".to_string(),
         "--wipe".to_string(),
         "--non-interactive".to_string(),
         "--reboot".to_string(),
     ];
-    for dd in &req.data_disks {
-        args.push("--data-disk".to_string());
-        args.push(dd.clone());
+    if !req.raid_disks.is_empty() {
+        for rd in &req.raid_disks {
+            args.push("--raid-disk".to_string());
+            args.push(rd.clone());
+        }
+        let os_size = if req.os_partition_size.trim().is_empty() {
+            "100G"
+        } else {
+            req.os_partition_size.trim()
+        };
+        args.push("--os-partition-size".to_string());
+        args.push(os_size.to_string());
+    } else {
+        args.push("--disk".to_string());
+        args.push(req.os_disk.clone());
+        for dd in &req.data_disks {
+            args.push("--data-disk".to_string());
+            args.push(dd.clone());
+        }
     }
     if has_controller {
         for controller in &controllers {
@@ -2467,6 +2530,12 @@ fn build_install_command_args(req: &proto::InstallToDiskRequest) -> Result<Vec<S
     }
     if req.run_controller {
         args.push("--run-controller".to_string());
+    }
+    if !req.listen_interface.trim().is_empty() {
+        args.push("--listen-interface".to_string());
+        args.push(req.listen_interface.trim().to_string());
+        args.push("--listen-address".to_string());
+        args.push(req.listen_address.trim().to_string());
     }
     let typed_mode = match proto::StorageBackendType::try_from(req.storage_backend)
         .unwrap_or(proto::StorageBackendType::Unspecified)
@@ -6638,12 +6707,36 @@ impl proto::node_admin_server::NodeAdmin for AdminService {
             ));
         }
         let req = request.into_inner();
-        if req.os_disk.is_empty() {
-            return Err(Status::invalid_argument("os_disk is required"));
-        }
-        validate_disk_path(&req.os_disk, "os_disk")?;
-        for (i, dd) in req.data_disks.iter().enumerate() {
-            validate_disk_path(dd, &format!("data_disks[{i}]"))?;
+        validate_listen(&req.listen_interface, &req.listen_address)?;
+        if !req.raid_disks.is_empty() {
+            if req.raid_disks.len() < 2 {
+                return Err(Status::invalid_argument(
+                    "raid_disks requires at least two members",
+                ));
+            }
+            if !req.os_disk.trim().is_empty() {
+                return Err(Status::invalid_argument(
+                    "raid_disks cannot be combined with os_disk",
+                ));
+            }
+            if !req.data_disks.is_empty() {
+                return Err(Status::invalid_argument(
+                    "raid_disks cannot be combined with data_disks",
+                ));
+            }
+            for (i, rd) in req.raid_disks.iter().enumerate() {
+                validate_disk_path(rd, &format!("raid_disks[{i}]"))?;
+            }
+        } else {
+            if req.os_disk.is_empty() {
+                return Err(Status::invalid_argument(
+                    "os_disk is required (or provide raid_disks)",
+                ));
+            }
+            validate_disk_path(&req.os_disk, "os_disk")?;
+            for (i, dd) in req.data_disks.iter().enumerate() {
+                validate_disk_path(dd, &format!("data_disks[{i}]"))?;
+            }
         }
 
         let resp =
@@ -8522,6 +8615,11 @@ mod tests {
             dc_id: String::new(),
             hostname: String::new(),
             node_id: String::new(),
+
+            raid_disks: Vec::new(),
+            os_partition_size: String::new(),
+            listen_interface: String::new(),
+            listen_address: String::new(),
         };
 
         write_bootstrap_pki_at(&req, &cert_dir).expect("write certs");
@@ -8595,6 +8693,11 @@ mod tests {
             dc_id: String::new(),
             hostname: String::new(),
             node_id: String::new(),
+
+            raid_disks: Vec::new(),
+            os_partition_size: String::new(),
+            listen_interface: String::new(),
+            listen_address: String::new(),
         };
         write_bootstrap_pki_at(&req, &cert_dir).expect("noop cert write");
         assert!(
@@ -9120,6 +9223,11 @@ mod tests {
                 dc_id: String::new(),
                 hostname: String::new(),
                 node_id: String::new(),
+
+                raid_disks: Vec::new(),
+                os_partition_size: String::new(),
+                listen_interface: String::new(),
+                listen_address: String::new(),
             }),
         )
         .await
@@ -9160,6 +9268,11 @@ mod tests {
                 dc_id: String::new(),
                 hostname: String::new(),
                 node_id: String::new(),
+
+                raid_disks: Vec::new(),
+                os_partition_size: String::new(),
+                listen_interface: String::new(),
+                listen_address: String::new(),
             }),
         )
         .await
@@ -9237,6 +9350,11 @@ mod tests {
             dc_id: String::new(),
             hostname: String::new(),
             node_id: String::new(),
+
+            raid_disks: Vec::new(),
+            os_partition_size: String::new(),
+            listen_interface: String::new(),
+            listen_address: String::new(),
         };
         let args = build_install_command_args(&req).expect("should accept both flags");
         assert!(args.contains(&"--run-controller".to_string()));
@@ -9274,6 +9392,11 @@ mod tests {
             dc_id: "DC1".to_string(),
             hostname: String::new(),
             node_id: String::new(),
+
+            raid_disks: Vec::new(),
+            os_partition_size: String::new(),
+            listen_interface: String::new(),
+            listen_address: String::new(),
         };
         let args = build_install_command_args(&req).expect("args");
         assert!(args.contains(&"--controller".to_string()));
@@ -9317,6 +9440,11 @@ mod tests {
             dc_id: String::new(),
             hostname: String::new(),
             node_id: String::new(),
+
+            raid_disks: Vec::new(),
+            os_partition_size: String::new(),
+            listen_interface: String::new(),
+            listen_address: String::new(),
         };
         let args = build_install_command_args(&req).expect("args");
         assert!(args.contains(&"--run-controller".to_string()));
@@ -9357,9 +9485,100 @@ mod tests {
             dc_id: String::new(),
             hostname: String::new(),
             node_id: String::new(),
+
+            raid_disks: Vec::new(),
+            os_partition_size: String::new(),
+            listen_interface: String::new(),
+            listen_address: String::new(),
         };
         let args = build_install_command_args(&req).expect("args");
         assert!(args.contains(&"--disable-vxlan".to_string()));
+    }
+
+    #[test]
+    fn validate_listen_accepts_pair_and_rejects_partial_or_unsafe() {
+        validate_listen("", "").expect("unset is fine");
+        validate_listen("eth1", "10.10.5.2/24").expect("valid pair");
+        assert!(validate_listen("eth1", "").is_err());
+        assert!(validate_listen("", "10.10.5.2/24").is_err());
+        assert!(validate_listen("eth1;rm", "10.10.5.2/24").is_err());
+        assert!(validate_listen("eth1", "10.10.5.2").is_err());
+        assert!(validate_listen("eth1", "255.255.255.255/32").is_err());
+    }
+
+    #[test]
+    fn build_install_command_args_listen_pair() {
+        let req = proto::InstallToDiskRequest {
+            os_disk: "/dev/sda".to_string(),
+            controller: "10.10.5.2:9090".to_string(),
+            listen_interface: "eth1".to_string(),
+            listen_address: "10.10.5.2/24".to_string(),
+            ..Default::default()
+        };
+        let args = build_install_command_args(&req).expect("args");
+        let pos = args
+            .iter()
+            .position(|a| a == "--listen-interface")
+            .expect("--listen-interface passed");
+        assert_eq!(args[pos + 1], "eth1");
+        let pos = args
+            .iter()
+            .position(|a| a == "--listen-address")
+            .expect("--listen-address passed");
+        assert_eq!(args[pos + 1], "10.10.5.2/24");
+    }
+
+    #[test]
+    fn build_install_command_args_without_listen_omits_flags() {
+        let req = proto::InstallToDiskRequest {
+            os_disk: "/dev/sda".to_string(),
+            controller: "10.10.5.2:9090".to_string(),
+            ..Default::default()
+        };
+        let args = build_install_command_args(&req).expect("args");
+        assert!(!args.iter().any(|a| a.starts_with("--listen-")));
+    }
+
+    #[test]
+    fn build_install_command_args_raid_disks() {
+        let req = proto::InstallToDiskRequest {
+            os_disk: String::new(),
+            data_disks: Vec::new(),
+            raid_disks: vec!["/dev/nvme0n1".to_string(), "/dev/nvme1n1".to_string()],
+            os_partition_size: "100G".to_string(),
+            controller: String::new(),
+            run_controller: true,
+            ca_cert_pem: String::new(),
+            node_cert_pem: String::new(),
+            node_key_pem: String::new(),
+            controller_cert_pem: String::new(),
+            controller_key_pem: String::new(),
+            kctl_cert_pem: String::new(),
+            kctl_key_pem: String::new(),
+            data_disk_mode: "filesystem".to_string(),
+            storage_backend: proto::StorageBackendType::Filesystem as i32,
+            lvm_vg_name: String::new(),
+            lvm_lv_prefix: String::new(),
+            zfs_pool_name: String::new(),
+            zfs_dataset_prefix: String::new(),
+            disable_vxlan: false,
+            sub_ca_cert_pem: String::new(),
+            sub_ca_key_pem: String::new(),
+            controllers: Vec::new(),
+            dc_id: "WAW1".to_string(),
+            hostname: String::new(),
+            node_id: String::new(),
+            listen_interface: String::new(),
+            listen_address: String::new(),
+        };
+        let args = build_install_command_args(&req).expect("args");
+        assert!(args.contains(&"--raid-disk".to_string()));
+        assert!(args.contains(&"/dev/nvme0n1".to_string()));
+        assert!(args.contains(&"/dev/nvme1n1".to_string()));
+        assert!(args.contains(&"--os-partition-size".to_string()));
+        assert!(args.contains(&"100G".to_string()));
+        assert!(!args.contains(&"--disk".to_string()));
+        assert!(!args.contains(&"--data-disk".to_string()));
     }
 
     #[test]
@@ -9389,6 +9608,11 @@ mod tests {
             dc_id: String::new(),
             hostname: String::new(),
             node_id: String::new(),
+
+            raid_disks: Vec::new(),
+            os_partition_size: String::new(),
+            listen_interface: String::new(),
+            listen_address: String::new(),
         };
         let args = build_install_command_args(&req).expect("args");
         assert!(!args.contains(&"--data-disk".to_string()));
@@ -9425,6 +9649,11 @@ mod tests {
             zfs_dataset_prefix: String::new(),
             sub_ca_cert_pem: String::new(),
             sub_ca_key_pem: String::new(),
+
+            raid_disks: Vec::new(),
+            os_partition_size: String::new(),
+            listen_interface: String::new(),
+            listen_address: String::new(),
         };
         let args = build_install_command_args(&req).expect("args");
         assert!(args.contains(&"192.168.1.10:9090".to_string()));

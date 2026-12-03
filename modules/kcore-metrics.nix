@@ -18,6 +18,12 @@ in
   options.kcore.metrics = {
     enable = lib.mkEnableOption "Prometheus node_exporter for host metrics";
 
+    listenAddress = lib.mkOption {
+      type = lib.types.str;
+      default = "0.0.0.0";
+      description = "Address node_exporter binds to (the management IP when the node has one).";
+    };
+
     listenPort = lib.mkOption {
       type = lib.types.port;
       default = 9100;
@@ -78,6 +84,7 @@ in
 
         services.prometheus.exporters.node = {
           enable = true;
+          inherit (cfg) listenAddress;
           port = cfg.listenPort;
           # Restricted source rules below; do not open 9100 to the world.
           openFirewall = false;

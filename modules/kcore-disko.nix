@@ -1,6 +1,7 @@
 {
   config,
   lib,
+  pkgs,
   ...
 }:
 
@@ -66,7 +67,64 @@ let
     };
   };
 
-  baseDevices = {
+  raidDataContent =
+    if cfg.storageBackend == "lvm" then
+      {
+        type = "lvm_pv";
+        vg = cfg.lvm.vgName;
+      }
+    else if cfg.storageBackend == "zfs" then
+      {
+        type = "zfs";
+        pool = cfg.zfs.poolName;
+      }
+    else
+      {
+        type = "filesystem";
+        format = "ext4";
+        mountpoint = "/var/lib/kcore/volumes";
+      };
+
+  mkRaidDisk = idx: device: {
+    name = "raid${toString idx}";
+    value = {
+      type = "disk";
+      inherit device;
+      content = {
+        type = "gpt";
+        partitions = {
+          ESP = {
+            size = "512M";
+            type = "EF00";
+            content = {
+              type = "filesystem";
+              format = "vfat";
+            }
+            // optionalAttrs (idx == 0) {
+              mountpoint = "/boot";
+              mountOptions = [ "umask=0077" ];
+            };
+          };
+          os = {
+            size = cfg.osPartitionSize;
+            content = {
+              type = "mdraid";
+              name = "os";
+            };
+          };
+          data = {
+            size = "100%";
+            content = {
+              type = "mdraid";
+              name = "data";
+            };
+          };
+        };
+      };
+    };
+  };
+
+  singleDiskDevices = {
     disk = {
       os = {
         type = "disk";
@@ -123,6 +181,54 @@ let
     };
   };
 
+  raidDevices = {
+    disk = listToAttrs (imap0 mkRaidDisk cfg.raidDisks);
+    mdadm = {
+      os = {
+        type = "mdadm";
+        level = 1;
+        metadata = "1.2";
+        content = {
+          type = "luks";
+          name = "cryptroot";
+          passwordFile = cfg.luksPasswordFile;
+          settings = {
+            allowDiscards = true;
+          };
+          content = {
+            type = "filesystem";
+            format = "ext4";
+            mountpoint = "/";
+          };
+        };
+      };
+      data = {
+        type = "mdadm";
+        level = 1;
+        metadata = "1.2";
+        content = raidDataContent;
+      };
+    };
+  }
+  // optionalAttrs (cfg.storageBackend == "lvm") {
+    lvm_vg = {
+      ${cfg.lvm.vgName} = {
+        type = "lvm_vg";
+        lvs = { };
+      };
+    };
+  }
+  // optionalAttrs (cfg.storageBackend == "zfs") {
+    zpool = {
+      ${cfg.zfs.poolName} = {
+        type = "zpool";
+        datasets = { };
+      };
+    };
+  };
+
+  baseDevices = if cfg.raidDisks != [ ] then raidDevices else singleDiskDevices;
+
   sortedFragments = sort (
     a: b: if a.priority == b.priority then a.name < b.name else a.priority < b.priority
   ) cfg.controllerFragments;
@@ -144,7 +250,8 @@ in
 
     osDisk = mkOption {
       type = types.str;
-      description = "Block device path for the OS disk.";
+      default = "";
+      description = "Block device path for the OS disk (ignored when raidDisks is set).";
       example = "/dev/sda";
     };
 
@@ -157,8 +264,27 @@ in
     dataDisks = mkOption {
       type = types.listOf types.str;
       default = [ ];
-      description = "Block device paths for data disks.";
+      description = "Block device paths for data disks (mutually exclusive with raidDisks).";
       example = [ "/dev/nvme0n1" ];
+    };
+
+    raidDisks = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      description = ''
+        Software RAID1 members. When non-empty, each disk gets ESP + os + data
+        partitions mirrored across the members. Mutually exclusive with osDisk/dataDisks.
+      '';
+      example = [
+        "/dev/nvme0n1"
+        "/dev/nvme1n1"
+      ];
+    };
+
+    osPartitionSize = mkOption {
+      type = types.str;
+      default = "100G";
+      description = "Size of the OS RAID partition on each raidDisks member.";
     };
 
     storageBackend = mkOption {
@@ -240,6 +366,18 @@ in
           assertion = cfg.managementMode == "controller-managed" || cfg.controllerFragments == [ ];
           message = "kcore.disko.controllerFragments requires kcore.disko.managementMode = \"controller-managed\".";
         }
+        {
+          assertion = cfg.raidDisks == [ ] || builtins.length cfg.raidDisks >= 2;
+          message = "kcore.disko.raidDisks requires at least two members when set.";
+        }
+        {
+          assertion = cfg.raidDisks == [ ] || (cfg.dataDisks == [ ] && cfg.osDisk == "");
+          message = "kcore.disko.raidDisks cannot be combined with osDisk or dataDisks.";
+        }
+        {
+          assertion = cfg.raidDisks != [ ] || cfg.osDisk != "";
+          message = "kcore.disko.osDisk is required when raidDisks is empty.";
+        }
       ];
     }
     {
@@ -251,5 +389,9 @@ in
         in
         recursiveUpdate withFragments persistedDevices;
     }
+    (mkIf (cfg.raidDisks != [ ]) {
+      boot.swraid.enable = true;
+      boot.swraid.mdadmConf = lib.mkDefault "PROGRAM ${pkgs.util-linux}/bin/logger";
+    })
   ]);
 }
