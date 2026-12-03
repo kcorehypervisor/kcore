@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 mod auth_store;
 mod ingress_store;
@@ -981,6 +981,31 @@ pub const SCHEMA_VERSION: i32 = 80;
 /// Older readers select the original columns and still open the file.
 pub const MIN_COMPATIBLE_SCHEMA_READER: i32 = 56;
 
+fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+        params![table, column],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+/// `ALTER TABLE ADD COLUMN` that tolerates a column added by an earlier,
+/// unrecorded run of the same migration step.
+fn add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> rusqlite::Result<()> {
+    if !has_column(conn, table, column)? {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+        ))?;
+    }
+    Ok(())
+}
+
 const KUBERNETES_CLUSTER_TABLES: &str = "CREATE TABLE IF NOT EXISTS kubernetes_clusters (
                     name TEXT PRIMARY KEY,
                     generation INTEGER NOT NULL DEFAULT 1,
@@ -1109,7 +1134,17 @@ impl Database {
     }
 
     pub fn migrate(&self) -> Result<()> {
-        let conn = self.lock_conn()?;
+        let mut guard = self.lock_conn()?;
+        // The backup copies the committed database, so take it before the
+        // migration transaction opens.
+        let stored_version = Self::schema_version(&guard);
+        if stored_version < SCHEMA_VERSION {
+            let _ = Self::backup_before_migrate(&guard, stored_version);
+        }
+        // One transaction for every step and the version bump: a crash or a
+        // failed step must leave the previous schema, never a half-applied one
+        // whose next start re-runs ALTERs that already landed.
+        let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_version (
                 version INTEGER NOT NULL
@@ -1243,9 +1278,6 @@ impl Database {
         )?;
 
         let version = Self::schema_version(&conn);
-        if version < SCHEMA_VERSION {
-            let _ = Self::backup_before_migrate(&conn, version);
-        }
 
         if version < 1 {
             let _ = conn.execute(
@@ -1822,13 +1854,16 @@ impl Database {
         }
 
         if version < 36 {
-            conn.execute_batch(
-                "ALTER TABLE node_gpus ADD COLUMN kind TEXT NOT NULL DEFAULT 'gpu';
-                ALTER TABLE node_gpus ADD COLUMN role TEXT NOT NULL DEFAULT '';
-                ALTER TABLE node_gpus ADD COLUMN class_code TEXT NOT NULL DEFAULT '';
-                ALTER TABLE node_gpus ADD COLUMN characteristics TEXT NOT NULL DEFAULT '';
-                ALTER TABLE node_gpus ADD COLUMN driver TEXT NOT NULL DEFAULT '';",
+            add_column_if_missing(&conn, "node_gpus", "kind", "TEXT NOT NULL DEFAULT 'gpu'")?;
+            add_column_if_missing(&conn, "node_gpus", "role", "TEXT NOT NULL DEFAULT ''")?;
+            add_column_if_missing(&conn, "node_gpus", "class_code", "TEXT NOT NULL DEFAULT ''")?;
+            add_column_if_missing(
+                &conn,
+                "node_gpus",
+                "characteristics",
+                "TEXT NOT NULL DEFAULT ''",
             )?;
+            add_column_if_missing(&conn, "node_gpus", "driver", "TEXT NOT NULL DEFAULT ''")?;
         }
 
         if version < 37 {
@@ -1856,7 +1891,8 @@ impl Database {
         }
 
         // First-class volumes: many per VM, detachable data disks (schema 39).
-        if version < 39 {
+        // The rebuild rewrites every row, so it only runs on the old table shape.
+        if version < 39 && !has_column(&conn, "volumes", "role")? {
             conn.execute_batch(
                 "CREATE TABLE IF NOT EXISTS volumes_v35 (
                     id TEXT PRIMARY KEY,
@@ -1930,9 +1966,14 @@ impl Database {
         }
 
         if version < 41 {
+            add_column_if_missing(
+                &conn,
+                "volumes",
+                "parent_snapshot_id",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
             conn.execute_batch(
-                "ALTER TABLE volumes ADD COLUMN parent_snapshot_id TEXT NOT NULL DEFAULT '';
-                 CREATE TABLE IF NOT EXISTS volume_snapshots (
+                "CREATE TABLE IF NOT EXISTS volume_snapshots (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL UNIQUE,
                     volume_id TEXT NOT NULL,
@@ -1949,10 +1990,20 @@ impl Database {
 
         if version < 42 {
             // guest_visible_bytes: -1 = unknown (not yet checked)
+            add_column_if_missing(
+                &conn,
+                "volumes",
+                "guest_visible_bytes",
+                "INTEGER NOT NULL DEFAULT -1",
+            )?;
+            add_column_if_missing(
+                &conn,
+                "volumes",
+                "guest_checked_at",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
             conn.execute_batch(
-                "ALTER TABLE volumes ADD COLUMN guest_visible_bytes INTEGER NOT NULL DEFAULT -1;
-                 ALTER TABLE volumes ADD COLUMN guest_checked_at TEXT NOT NULL DEFAULT '';
-                 CREATE TABLE IF NOT EXISTS snapshot_policies (
+                "CREATE TABLE IF NOT EXISTS snapshot_policies (
                     name TEXT PRIMARY KEY,
                     selector_vm TEXT NOT NULL DEFAULT '',
                     selector_volume TEXT NOT NULL DEFAULT '',
@@ -1968,10 +2019,10 @@ impl Database {
         }
 
         if version < 43 {
+            add_column_if_missing(&conn, "volumes", "encrypted", "INTEGER NOT NULL DEFAULT 0")?;
+            add_column_if_missing(&conn, "volumes", "wrapped_dek", "TEXT NOT NULL DEFAULT ''")?;
             conn.execute_batch(
-                "ALTER TABLE volumes ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0;
-                 ALTER TABLE volumes ADD COLUMN wrapped_dek TEXT NOT NULL DEFAULT '';
-                 CREATE TABLE IF NOT EXISTS guest_ops_node_keys (
+                "CREATE TABLE IF NOT EXISTS guest_ops_node_keys (
                     node_id TEXT PRIMARY KEY,
                     public_key TEXT NOT NULL,
                     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -2674,6 +2725,7 @@ impl Database {
             )?;
         }
 
+        conn.commit()?;
         Ok(())
     }
 
@@ -11542,6 +11594,61 @@ mod tests {
         assert_eq!(got.last_rollout_generation, 2);
         assert_eq!(got.last_rollout_name, "version-v0-9-0");
         assert!(!got.updated_at.is_empty());
+    }
+
+    #[test]
+    fn migrate_recovers_when_schema_version_was_never_recorded() {
+        let db = Database::open(":memory:").expect("open");
+        {
+            let conn = db.lock_conn().expect("lock");
+            conn.execute(
+                "INSERT INTO volumes (id, name, vm_id, role, slot, pool, image, size_bytes)
+                 VALUES ('vol-1', 'data-a', '', 'data', 3, 'pool', 'img', 1)",
+                [],
+            )
+            .expect("seed volume");
+            // A start that applied its steps but died before the version bump.
+            conn.execute("DELETE FROM schema_version", [])
+                .expect("drop version");
+        }
+        db.migrate()
+            .expect("re-run every step over an already-migrated schema");
+        let conn = db.lock_conn().expect("lock");
+        assert_eq!(Database::schema_version(&conn), SCHEMA_VERSION);
+        let row: (String, String, i64) = conn
+            .query_row(
+                "SELECT name, role, slot FROM volumes WHERE id = 'vol-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("volume kept");
+        assert_eq!(row, ("data-a".to_string(), "data".to_string(), 3));
+    }
+
+    #[test]
+    fn failed_migration_rolls_back_every_step() {
+        let db = Database::open(":memory:").expect("open");
+        {
+            let conn = db.lock_conn().expect("lock");
+            // Schema 35 node_gpus (no v36 columns), and a vm_operations table
+            // the v40 indexes cannot be built on, so v40 fails after v36 ran.
+            conn.execute_batch(
+                "DROP TABLE node_gpus;
+                 CREATE TABLE node_gpus (node_id TEXT NOT NULL, name TEXT NOT NULL);
+                 DROP TABLE vm_operations;
+                 CREATE TABLE vm_operations (id TEXT PRIMARY KEY);
+                 DELETE FROM schema_version;
+                 INSERT INTO schema_version (version) VALUES (35);",
+            )
+            .expect("rewind to schema 35");
+        }
+        db.migrate().expect_err("v40 must fail");
+        let conn = db.lock_conn().expect("lock");
+        assert_eq!(Database::schema_version(&conn), 35);
+        assert!(
+            !has_column(&conn, "node_gpus", "kind").expect("pragma"),
+            "v36 columns must roll back with the failed migration"
+        );
     }
 
     #[test]

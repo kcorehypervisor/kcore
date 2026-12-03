@@ -121,8 +121,19 @@ pub fn create_from_manifest(file: &str, config_path: &Path) -> Result<()> {
 /// Idempotent Cluster apply: ensure PKI, install missing live-ISO nodes, set the version.
 pub async fn apply_from_manifest(file: &str, config_path: &Path, dry_run: bool) -> Result<()> {
     let content = std::fs::read_to_string(file).with_context(|| format!("reading {file}"))?;
-    let manifest: ClusterManifest = serde_yaml::from_str(&content)
-        .with_context(|| format!("parsing Cluster manifest {file}"))?;
+    apply_from_manifest_str(&content, config_path, dry_run)
+        .await
+        .with_context(|| format!("applying Cluster manifest {file}"))
+}
+
+/// [`apply_from_manifest`] for one document of a multi-document file.
+pub async fn apply_from_manifest_str(
+    content: &str,
+    config_path: &Path,
+    dry_run: bool,
+) -> Result<()> {
+    let manifest: ClusterManifest =
+        serde_yaml::from_str(content).context("parsing Cluster manifest")?;
     if manifest.spec.force {
         bail!("spec.force is refused on a declarative Cluster apply; use `kctl create cluster --force` to rotate the CA");
     }
@@ -450,6 +461,8 @@ async fn apply_node(
         controller_info.as_ref(),
         &node.os_disk,
         node.data_disks.clone(),
+        Vec::new(),
+        "",
         &joins,
         node.controller,
         "filesystem",
@@ -463,6 +476,8 @@ async fn apply_node(
         &node.dc_id,
         node.hostname.as_deref(),
         Some(&node.name),
+        "",
+        "",
         config_path,
     )
     .await?;

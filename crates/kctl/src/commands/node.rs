@@ -517,24 +517,94 @@ pub async fn nics(info: &ConnectionInfo) -> Result<()> {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NodeInstallManifest {
+    kind: Option<String>,
     metadata: Option<NodeInstallMetadata>,
     spec: NodeInstallSpec,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NodeInstallMetadata {
     name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NodeInstallRaid {
+    /// Only level 1 (mirroring) is supported.
+    level: u32,
+    disks: Vec<String>,
+    #[serde(default = "default_os_size", alias = "os_size")]
+    os_size: String,
+}
+
+fn default_os_size() -> String {
+    "100G".to_string()
+}
+
+/// Management-plane address for the installed node. The node-agent, controller,
+/// dashboard and sshd bind to `address` only, and `interface` carries it.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeInstallListen {
+    /// NIC that carries the management plane after install, e.g. `eth1`.
+    pub interface: String,
+    /// Static IPv4 address with prefix on that NIC, e.g. `10.10.5.2/24`.
+    pub address: String,
+}
+
+/// Validate the management listen pair from a manifest or the CLI.
+///
+/// Returns `(interface, address)` with `address` normalized to `ip/prefix`.
+/// Both values are empty when no listen address was requested.
+pub fn validate_listen(interface: Option<&str>, address: Option<&str>) -> Result<(String, String)> {
+    let (iface, addr) = match (interface, address) {
+        (None, None) => return Ok((String::new(), String::new())),
+        (Some(i), Some(a)) => (i.trim(), a.trim()),
+        _ => anyhow::bail!("listen interface and listen address must be set together"),
+    };
+    if iface.is_empty() || addr.is_empty() {
+        anyhow::bail!("listen interface and listen address must both be non-empty");
+    }
+    if iface.len() > 15
+        || !iface
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        anyhow::bail!("listen interface {iface:?} is not a valid NIC name");
+    }
+    let (ip_text, prefix_text) = addr.split_once('/').ok_or_else(|| {
+        anyhow::anyhow!("listen address {addr:?} must be IPv4 CIDR, e.g. 10.10.5.2/24")
+    })?;
+    let ip: std::net::Ipv4Addr = ip_text.parse().map_err(|_| {
+        anyhow::anyhow!("listen address {addr:?}: {ip_text:?} is not an IPv4 address")
+    })?;
+    let prefix: u8 = prefix_text
+        .parse()
+        .map_err(|_| anyhow::anyhow!("listen address {addr:?}: prefix must be a number"))?;
+    if !(1..=32).contains(&prefix) {
+        anyhow::bail!("listen address {addr:?}: prefix must be between 1 and 32");
+    }
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() {
+        anyhow::bail!("listen address {ip} must be a unicast address on the management NIC");
+    }
+    Ok((iface.to_string(), format!("{ip}/{prefix}")))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct NodeInstallSpec {
     node: String,
-    #[serde(alias = "os_disk")]
-    os_disk: String,
+    /// Whole-disk OS target. Required unless `raid` is set.
+    #[serde(default, alias = "os_disk")]
+    os_disk: Option<String>,
     #[serde(default, alias = "data_disks")]
     data_disks: Vec<String>,
+    /// Software RAID1 across both OS and data partitions on each member.
+    #[serde(default)]
+    raid: Option<NodeInstallRaid>,
     #[serde(default, alias = "run_controller")]
     run_controller: bool,
     #[serde(default, alias = "join_controllers")]
@@ -560,6 +630,10 @@ struct NodeInstallSpec {
     node_id: Option<String>,
     #[serde(default = "default_true")]
     insecure: bool,
+    /// Management NIC and address the installed node listens on. When set, the
+    /// node certificate and controller address use this IP, not `node`.
+    #[serde(default)]
+    listen: Option<NodeInstallListen>,
 }
 
 fn default_dc_id() -> String {
@@ -571,10 +645,21 @@ fn default_true() -> bool {
 
 pub async fn install_from_manifest(file: &str, config_path: &Path) -> Result<()> {
     let content = std::fs::read_to_string(file).with_context(|| format!("reading {file}"))?;
-    let manifest: NodeInstallManifest = serde_yaml::from_str(&content)
-        .with_context(|| format!("parsing NodeInstall manifest {file}"))?;
+    install_from_manifest_str(&content, config_path)
+        .await
+        .with_context(|| format!("parsing NodeInstall manifest {file}"))
+}
+
+pub async fn install_from_manifest_str(content: &str, config_path: &Path) -> Result<()> {
+    let manifest: NodeInstallManifest =
+        serde_yaml::from_str(content).context("parsing NodeInstall manifest")?;
 
     let spec = &manifest.spec;
+    let (os_disk, data_disks, raid_disks, os_partition_size) = resolve_install_disks(spec)?;
+    let (listen_interface, listen_address) = validate_listen(
+        spec.listen.as_ref().map(|l| l.interface.as_str()),
+        spec.listen.as_ref().map(|l| l.address.as_str()),
+    )?;
 
     let node_info = ConnectionInfo {
         address: spec.node.clone(),
@@ -602,8 +687,10 @@ pub async fn install_from_manifest(file: &str, config_path: &Path) -> Result<()>
     install(
         &node_info,
         controller_info.as_ref(),
-        &spec.os_disk,
-        spec.data_disks.clone(),
+        &os_disk,
+        data_disks,
+        raid_disks,
+        &os_partition_size,
         &spec.join_controllers,
         spec.run_controller,
         spec.data_disk_mode.as_deref().unwrap_or("filesystem"),
@@ -617,9 +704,52 @@ pub async fn install_from_manifest(file: &str, config_path: &Path) -> Result<()>
         &spec.dc_id,
         spec.hostname.as_deref(),
         node_id_from_manifest.as_deref(),
+        &listen_interface,
+        &listen_address,
         config_path,
     )
     .await
+}
+
+fn resolve_install_disks(
+    spec: &NodeInstallSpec,
+) -> Result<(String, Vec<String>, Vec<String>, String)> {
+    if let Some(raid) = &spec.raid {
+        if raid.level != 1 {
+            anyhow::bail!("NodeInstall raid.level must be 1 (got {})", raid.level);
+        }
+        if raid.disks.len() < 2 {
+            anyhow::bail!(
+                "NodeInstall raid.disks requires at least two members (got {})",
+                raid.disks.len()
+            );
+        }
+        if !spec.data_disks.is_empty() {
+            anyhow::bail!("NodeInstall raid cannot be combined with dataDisks");
+        }
+        if spec
+            .os_disk
+            .as_ref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        {
+            anyhow::bail!("NodeInstall raid cannot be combined with osDisk");
+        }
+        let os_size = if raid.os_size.trim().is_empty() {
+            default_os_size()
+        } else {
+            raid.os_size.trim().to_string()
+        };
+        return Ok((String::new(), Vec::new(), raid.disks.clone(), os_size));
+    }
+
+    let os_disk = spec
+        .os_disk
+        .as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("NodeInstall requires osDisk or raid"))?;
+    Ok((os_disk, spec.data_disks.clone(), Vec::new(), String::new()))
 }
 
 pub async fn install(
@@ -627,6 +757,8 @@ pub async fn install(
     controller_info: Option<&ConnectionInfo>,
     os_disk: &str,
     data_disks: Vec<String>,
+    raid_disks: Vec<String>,
+    os_partition_size: &str,
     join_controllers: &[String],
     run_controller: bool,
     data_disk_mode: &str,
@@ -640,13 +772,22 @@ pub async fn install(
     dc_id: &str,
     hostname: Option<&str>,
     node_id: Option<&str>,
+    listen_interface: &str,
+    listen_address: &str,
     config_path: &Path,
 ) -> Result<()> {
     let join_controllers = validate_install_controller_mode(join_controllers, run_controller)?;
     let primary_controller = join_controllers.first().cloned().unwrap_or_default();
 
-    let node_host =
-        pki::host_from_address(&info.address).map_err(|e| anyhow::anyhow!("node address: {e}"))?;
+    // The installed node is dialed at its listen IP, so its certificate and the
+    // controller address must name that IP. Without a listen address, keep the
+    // host the install was sent to.
+    let listen_ip = listen_address.split('/').next().unwrap_or_default();
+    let node_host = if listen_ip.is_empty() {
+        pki::host_from_address(&info.address).map_err(|e| anyhow::anyhow!("node address: {e}"))?
+    } else {
+        listen_ip.to_string()
+    };
 
     let effective_node_id = node_id
         .filter(|s| !s.trim().is_empty())
@@ -755,6 +896,10 @@ pub async fn install(
         .install_to_disk(node_proto::InstallToDiskRequest {
             os_disk: os_disk.to_string(),
             data_disks,
+            raid_disks,
+            os_partition_size: os_partition_size.trim().to_string(),
+            listen_interface: listen_interface.to_string(),
+            listen_address: listen_address.to_string(),
             controller: primary_controller,
             controllers: join_controllers,
             run_controller,
@@ -1462,7 +1607,7 @@ spec:
         let manifest: super::NodeInstallManifest =
             serde_yaml::from_str(yaml).expect("parse camelCase");
         assert_eq!(manifest.spec.node, "192.168.40.107:9091");
-        assert_eq!(manifest.spec.os_disk, "/dev/sda");
+        assert_eq!(manifest.spec.os_disk.as_deref(), Some("/dev/sda"));
         assert_eq!(manifest.spec.data_disks, vec!["/dev/sdb"]);
         assert!(manifest.spec.run_controller);
         assert_eq!(manifest.spec.storage_backend.as_deref(), Some("lvm"));
@@ -1492,7 +1637,7 @@ spec:
 "#;
         let manifest: super::NodeInstallManifest =
             serde_yaml::from_str(yaml).expect("parse snake_case");
-        assert_eq!(manifest.spec.os_disk, "/dev/nvme0n1");
+        assert_eq!(manifest.spec.os_disk.as_deref(), Some("/dev/nvme0n1"));
         assert!(!manifest.spec.run_controller);
         assert_eq!(manifest.spec.join_controllers, vec!["10.0.0.1:9090"]);
         assert_eq!(manifest.spec.storage_backend.as_deref(), Some("zfs"));
@@ -1518,5 +1663,142 @@ spec:
         assert!(manifest.spec.join_controllers.is_empty());
         assert!(!manifest.spec.disable_vxlan);
         assert!(manifest.spec.storage_backend.is_none());
+    }
+
+    #[test]
+    fn nodeinstall_manifest_parses_raid() {
+        let yaml = r#"
+kind: NodeInstall
+metadata:
+  name: pmv1c7xs-waw1
+spec:
+  node: 57.128.232.65:9091
+  runController: true
+  raid:
+    level: 1
+    osSize: 100G
+    disks:
+      - /dev/nvme0n1
+      - /dev/nvme1n1
+"#;
+        let manifest: super::NodeInstallManifest = serde_yaml::from_str(yaml).expect("parse raid");
+        let (os, data, raid, size) = super::resolve_install_disks(&manifest.spec).unwrap();
+        assert!(os.is_empty());
+        assert!(data.is_empty());
+        assert_eq!(raid, vec!["/dev/nvme0n1", "/dev/nvme1n1"]);
+        assert_eq!(size, "100G");
+    }
+
+    #[test]
+    fn nodeinstall_raid_rejects_data_disks() {
+        let yaml = r#"
+kind: NodeInstall
+spec:
+  node: 10.0.0.5:9091
+  dataDisks:
+    - /dev/sdb
+  raid:
+    level: 1
+    disks:
+      - /dev/nvme0n1
+      - /dev/nvme1n1
+"#;
+        let manifest: super::NodeInstallManifest = serde_yaml::from_str(yaml).expect("parse");
+        let err = super::resolve_install_disks(&manifest.spec).unwrap_err();
+        assert!(format!("{err:#}").contains("dataDisks"));
+    }
+
+    #[test]
+    fn nodeinstall_manifest_parses_listen() {
+        let yaml = r#"
+kind: NodeInstall
+spec:
+  node: 57.128.232.65:9091
+  raid:
+    level: 1
+    disks: [/dev/nvme0n1, /dev/nvme1n1]
+  listen:
+    interface: eth1
+    address: 10.10.5.2/24
+"#;
+        let manifest: super::NodeInstallManifest =
+            serde_yaml::from_str(yaml).expect("parse listen");
+        let listen = manifest.spec.listen.as_ref().expect("listen set");
+        assert_eq!(listen.interface, "eth1");
+        let (iface, addr) = super::validate_listen(
+            Some(listen.interface.as_str()),
+            Some(listen.address.as_str()),
+        )
+        .expect("valid listen");
+        assert_eq!(iface, "eth1");
+        assert_eq!(addr, "10.10.5.2/24");
+    }
+
+    #[test]
+    fn nodeinstall_listen_is_optional() {
+        let yaml = r#"
+kind: NodeInstall
+spec:
+  node: 10.0.0.5:9091
+  osDisk: /dev/sda
+"#;
+        let manifest: super::NodeInstallManifest = serde_yaml::from_str(yaml).expect("parse");
+        assert!(manifest.spec.listen.is_none());
+        assert_eq!(
+            super::validate_listen(None, None).expect("unset"),
+            (String::new(), String::new())
+        );
+    }
+
+    #[test]
+    fn nodeinstall_rejects_unknown_listen_fields() {
+        let yaml = r#"
+kind: NodeInstall
+spec:
+  node: 10.0.0.5:9091
+  osDisk: /dev/sda
+  listen:
+    interface: eth1
+    address: 10.10.5.2/24
+    port: 9999
+"#;
+        let err = serde_yaml::from_str::<super::NodeInstallManifest>(yaml).unwrap_err();
+        assert!(format!("{err:#}").contains("unknown field"), "{err:#}");
+    }
+
+    #[test]
+    fn validate_listen_rejects_bad_input() {
+        // Only one half of the pair.
+        assert!(super::validate_listen(Some("eth1"), None).is_err());
+        assert!(super::validate_listen(None, Some("10.10.5.2/24")).is_err());
+        // Empty values from an empty `listen:` block.
+        assert!(super::validate_listen(Some(""), Some("")).is_err());
+        // NIC names that would be unsafe to write into NixOS config.
+        assert!(super::validate_listen(Some("eth1\"; x"), Some("10.10.5.2/24")).is_err());
+        assert!(
+            super::validate_listen(Some("averyveryverylongname"), Some("10.10.5.2/24")).is_err()
+        );
+        // Not CIDR, bad octets, bad prefix, non-unicast.
+        assert!(super::validate_listen(Some("eth1"), Some("10.10.5.2")).is_err());
+        assert!(super::validate_listen(Some("eth1"), Some("10.10.5.300/24")).is_err());
+        assert!(super::validate_listen(Some("eth1"), Some("10.10.5.2/0")).is_err());
+        assert!(super::validate_listen(Some("eth1"), Some("10.10.5.2/33")).is_err());
+        assert!(super::validate_listen(Some("eth1"), Some("0.0.0.0/24")).is_err());
+        assert!(super::validate_listen(Some("eth1"), Some("127.0.0.1/8")).is_err());
+        assert!(super::validate_listen(Some("eth1"), Some("fd00::2/64")).is_err());
+    }
+
+    #[test]
+    fn nodeinstall_rejects_unknown_spec_fields() {
+        let yaml = r#"
+kind: NodeInstall
+spec:
+  node: 10.0.0.5:9091
+  osDisk: /dev/sda
+  notARealField: true
+"#;
+        let err = serde_yaml::from_str::<super::NodeInstallManifest>(yaml).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unknown field"), "unexpected error: {msg}");
     }
 }

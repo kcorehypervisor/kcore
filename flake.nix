@@ -242,7 +242,10 @@
             fmt-rust = craneLib.cargoFmt { inherit src; };
             vm-module = import ./tests/vm-module.nix { inherit pkgs; };
             local-disk-migrate = import ./tests/local-disk-migrate.nix { inherit pkgs; };
-            disko-module = import ./tests/disko-module.nix { inherit pkgs; };
+            disko-module = import ./tests/disko-module.nix {
+              inherit pkgs;
+              diskoModule = inputs.disko.nixosModules.disko;
+            };
             ceph-module-eval = import ./tests/ceph-module-eval.nix {
               inherit pkgs;
               inherit (pkgs) lib;
@@ -590,6 +593,11 @@
                   ];
                   services.qemuGuest.enable = true;
 
+                  # disko's mdadm --create waits for the /dev/md/<name> links from
+                  # mdadm's udev rules.
+                  boot.swraid.enable = true;
+                  boot.swraid.mdadmConf = "PROGRAM ${pkgs.util-linux}/bin/logger";
+
                   networking.hostName = "kvm-node";
                   networking.useDHCP = true;
                   networking.firewall.enable = true;
@@ -655,6 +663,8 @@
                     pkgs.jq
                     pkgs.parted
                     pkgs.lvm2
+                    pkgs.mdadm
+                    pkgs.rsync
                     pkgs.cryptsetup
                     pkgs.tpm2-tools
                     pkgs.openssl
@@ -677,6 +687,10 @@
                                                                 DC_ID="DC1"
                                                                 LUKS_METHOD=""
                                                                 DATA_DISKS=()
+                                                                RAID_DISKS=()
+                                                                OS_PARTITION_SIZE="100G"
+                                                                LISTEN_INTERFACE=""
+                                                                LISTEN_ADDRESS=""
                                                                 INSTALL_HOSTNAME=""
                                                                 INSTALL_NODE_ID=""
                                                                 DATA_DISK_MODE="filesystem"
@@ -728,6 +742,22 @@
                                                                       DATA_DISKS+=("''${2:-}")
                                                                       shift 2
                                                                       ;;
+                                                                    --raid-disk)
+                                                                      RAID_DISKS+=("''${2:-}")
+                                                                      shift 2
+                                                                      ;;
+                                                                    --os-partition-size)
+                                                                      OS_PARTITION_SIZE="''${2:-}"
+                                                                      shift 2
+                                                                      ;;
+                                                                    --listen-interface)
+                                                                      LISTEN_INTERFACE="''${2:-}"
+                                                                      shift 2
+                                                                      ;;
+                                                                    --listen-address)
+                                                                      LISTEN_ADDRESS="''${2:-}"
+                                                                      shift 2
+                                                                      ;;
                                                                     --disable-vxlan)
                                                                       DISABLE_VXLAN="true"
                                                                       shift
@@ -770,7 +800,7 @@
                                                                       ;;
                                                                     *)
                                                                       echo "Unknown argument: $1"
-                                                                      echo "Usage: install-to-disk [--disk /dev/sda] [--data-disk /dev/nvme0n1] [--hostname HOSTNAME] [--node-id ID] [--data-disk-mode filesystem|lvm|zfs] [--lvm-vg-name VG] [--lvm-lv-prefix PREFIX] [--zfs-pool-name POOL] [--zfs-dataset-prefix PREFIX] [--recovery-key-output /path/file.txt] [--controller 192.168.40.135[:9090]]... [--dc-id DC1] [--run-controller] [--disable-vxlan] [--luks-method tpm2|key-file] [--yes --wipe --non-interactive --reboot]"
+                                                                      echo "Usage: install-to-disk [--disk /dev/sda] [--data-disk /dev/nvme0n1] [--raid-disk /dev/nvme0n1]... [--os-partition-size 100G] [--listen-interface eth1 --listen-address 10.10.5.2/24] [--hostname HOSTNAME] [--node-id ID] [--data-disk-mode filesystem|lvm|zfs] [--lvm-vg-name VG] [--lvm-lv-prefix PREFIX] [--zfs-pool-name POOL] [--zfs-dataset-prefix PREFIX] [--recovery-key-output /path/file.txt] [--controller 192.168.40.135[:9090]]... [--dc-id DC1] [--run-controller] [--disable-vxlan] [--luks-method tpm2|key-file] [--yes --wipe --non-interactive --reboot]"
                                                                       exit 1
                                                                       ;;
                                                                   esac
@@ -922,42 +952,128 @@
                                                                 lsblk -d -o NAME,SIZE,TYPE,MODEL | grep disk
                                                                 echo ""
 
-                                                                if [ -z "$DISK" ]; then
-                                                                  read -p "Enter target disk (e.g., sda, nvme0n1, vda): " DISK
-                                                                fi
-
-                                                                if [[ "$DISK" == /dev/* ]]; then
-                                                                  DISK_PATH="$DISK"
-                                                                else
-                                                                  DISK_PATH="/dev/$DISK"
-                                                                fi
-
-                                                                if [ ! -b "$DISK_PATH" ]; then
-                                                                  echo "Error: $DISK_PATH is not a valid block device"
+                                                                # The installed system boots with systemd-boot from an ESP only. A legacy
+                                                                # BIOS boot would wipe the disks and leave a machine that cannot start.
+                                                                if [ ! -d /sys/firmware/efi ]; then
+                                                                  echo "Error: this live system was booted in legacy BIOS mode; kcoreOS needs UEFI."
+                                                                  echo "Switch the server firmware (or the KVM virtual media boot) to UEFI and boot the ISO again."
                                                                   exit 1
                                                                 fi
-                                                                NORMALIZED_DATA_DISKS=()
-                                                                DISK_REAL=$(readlink -f "$DISK_PATH")
-                                                                for dd in "''${DATA_DISKS[@]}"; do
-                                                                  if [[ "$dd" != /dev/* ]]; then
-                                                                    dd="/dev/$dd"
-                                                                  fi
-                                                                  if [ ! -b "$dd" ]; then
-                                                                    echo "Error: data disk $dd is not a block device"
-                                                                    exit 1
-                                                                  fi
-                                                                  DD_REAL=$(readlink -f "$dd")
-                                                                  if [ "$DD_REAL" = "$DISK_REAL" ]; then
-                                                                    echo "Error: data disk $dd is the same device as the OS disk"
-                                                                    exit 1
-                                                                  fi
-                                                                  NORMALIZED_DATA_DISKS+=("$dd")
-                                                                done
-                                                                DATA_DISKS=("''${NORMALIZED_DATA_DISKS[@]}")
 
-                                                                echo "Selected: $DISK_PATH"
-                                                                lsblk "$DISK_PATH"
-                                                                echo ""
+                                                                NORMALIZED_RAID_DISKS=()
+                                                                for rd in "''${RAID_DISKS[@]}"; do
+                                                                  if [[ "$rd" != /dev/* ]]; then
+                                                                    rd="/dev/$rd"
+                                                                  fi
+                                                                  if [ ! -b "$rd" ]; then
+                                                                    echo "Error: raid disk $rd is not a block device"
+                                                                    exit 1
+                                                                  fi
+                                                                  NORMALIZED_RAID_DISKS+=("$(readlink -f "$rd")")
+                                                                done
+                                                                RAID_DISKS=("''${NORMALIZED_RAID_DISKS[@]}")
+
+                                                                # Management listen pair: written into the installed NixOS config, so validate
+                                                                # strictly. The NIC must exist here and must not be the default-route NIC
+                                                                # (checked again once the default route is known).
+                                                                if [ -n "$LISTEN_INTERFACE" ] || [ -n "$LISTEN_ADDRESS" ]; then
+                                                                  if [ -z "$LISTEN_INTERFACE" ] || [ -z "$LISTEN_ADDRESS" ]; then
+                                                                    echo "Error: --listen-interface and --listen-address must be given together"
+                                                                    exit 1
+                                                                  fi
+                                                                  if [[ ! "$LISTEN_INTERFACE" =~ ^[A-Za-z0-9._-]{1,15}$ ]]; then
+                                                                    echo "Error: invalid --listen-interface: $LISTEN_INTERFACE"
+                                                                    exit 1
+                                                                  fi
+                                                                  if [[ ! "$LISTEN_ADDRESS" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]]; then
+                                                                    echo "Error: --listen-address must be IPv4 CIDR, e.g. 10.10.5.2/24 (got $LISTEN_ADDRESS)"
+                                                                    exit 1
+                                                                  fi
+                                                                  LISTEN_IP="''${LISTEN_ADDRESS%/*}"
+                                                                  LISTEN_PREFIX="''${LISTEN_ADDRESS#*/}"
+                                                                  IFS=. read -r _o1 _o2 _o3 _o4 <<< "$LISTEN_IP"
+                                                                  for _o in "$_o1" "$_o2" "$_o3" "$_o4"; do
+                                                                    if [ "$_o" -gt 255 ]; then
+                                                                      echo "Error: --listen-address octet out of range: $LISTEN_IP"
+                                                                      exit 1
+                                                                    fi
+                                                                  done
+                                                                  if [ "$LISTEN_PREFIX" -lt 1 ] || [ "$LISTEN_PREFIX" -gt 32 ]; then
+                                                                    echo "Error: --listen-address prefix must be 1-32 (got $LISTEN_PREFIX)"
+                                                                    exit 1
+                                                                  fi
+                                                                  case "$LISTEN_IP" in
+                                                                    0.0.0.0|127.*|255.255.255.255|22[4-9].*|23[0-9].*)
+                                                                      echo "Error: --listen-address $LISTEN_IP must be a unicast management address"
+                                                                      exit 1
+                                                                      ;;
+                                                                  esac
+                                                                  if [ ! -e "/sys/class/net/$LISTEN_INTERFACE" ]; then
+                                                                    echo "Error: --listen-interface $LISTEN_INTERFACE does not exist on this host"
+                                                                    ip -o link show | awk -F': ' '{print "  available: " $2}'
+                                                                    exit 1
+                                                                  fi
+                                                                  echo "Management listen: $LISTEN_ADDRESS on $LISTEN_INTERFACE (node-agent, controller, dashboard, sshd)"
+                                                                fi
+
+                                                                if [ "''${#RAID_DISKS[@]}" -gt 0 ]; then
+                                                                  if [ "''${#RAID_DISKS[@]}" -lt 2 ]; then
+                                                                    echo "Error: at least two --raid-disk values are required"
+                                                                    exit 1
+                                                                  fi
+                                                                  if [ -n "$DISK" ] || [ "''${#DATA_DISKS[@]}" -gt 0 ]; then
+                                                                    echo "Error: --raid-disk cannot be combined with --disk or --data-disk"
+                                                                    exit 1
+                                                                  fi
+                                                                  if [ -z "$OS_PARTITION_SIZE" ]; then
+                                                                    OS_PARTITION_SIZE="100G"
+                                                                  fi
+                                                                  DISK_PATH="''${RAID_DISKS[0]}"
+                                                                  echo "Selected RAID1 members:"
+                                                                  for rd in "''${RAID_DISKS[@]}"; do
+                                                                    echo "  $rd"
+                                                                    lsblk "$rd"
+                                                                  done
+                                                                  echo "OS partition size: $OS_PARTITION_SIZE"
+                                                                  echo ""
+                                                                else
+                                                                  if [ -z "$DISK" ]; then
+                                                                    read -p "Enter target disk (e.g., sda, nvme0n1, vda): " DISK
+                                                                  fi
+
+                                                                  if [[ "$DISK" == /dev/* ]]; then
+                                                                    DISK_PATH="$DISK"
+                                                                  else
+                                                                    DISK_PATH="/dev/$DISK"
+                                                                  fi
+
+                                                                  if [ ! -b "$DISK_PATH" ]; then
+                                                                    echo "Error: $DISK_PATH is not a valid block device"
+                                                                    exit 1
+                                                                  fi
+                                                                  NORMALIZED_DATA_DISKS=()
+                                                                  DISK_REAL=$(readlink -f "$DISK_PATH")
+                                                                  for dd in "''${DATA_DISKS[@]}"; do
+                                                                    if [[ "$dd" != /dev/* ]]; then
+                                                                      dd="/dev/$dd"
+                                                                    fi
+                                                                    if [ ! -b "$dd" ]; then
+                                                                      echo "Error: data disk $dd is not a block device"
+                                                                      exit 1
+                                                                    fi
+                                                                    DD_REAL=$(readlink -f "$dd")
+                                                                    if [ "$DD_REAL" = "$DISK_REAL" ]; then
+                                                                      echo "Error: data disk $dd is the same device as the OS disk"
+                                                                      exit 1
+                                                                    fi
+                                                                    NORMALIZED_DATA_DISKS+=("$dd")
+                                                                  done
+                                                                  DATA_DISKS=("''${NORMALIZED_DATA_DISKS[@]}")
+
+                                                                  echo "Selected: $DISK_PATH"
+                                                                  lsblk "$DISK_PATH"
+                                                                  echo ""
+                                                                fi
 
                                                                 if [ "$NON_INTERACTIVE" = "true" ]; then
                                                                   if [ "$FORCE_WIPE" != "true" ]; then
@@ -1021,18 +1137,34 @@
                                                                   done < <(pvs --noheadings -o vg_name,pv_name 2>/dev/null | awk -v disk="$disk" 'index($2, disk)==1 { n=length(disk); rest=substr($2, n+1); if (rest=="" || (disk ~ /[A-Za-z]$/ && rest ~ /^[0-9]+$/) || rest ~ /^p[0-9]+$/) print $1 }' | sort -u)
                                                                 }
 
-                                                                unmount_disk_holders "$DISK_PATH"
-                                                                for dd in "''${DATA_DISKS[@]}"; do
-                                                                  unmount_disk_holders "$dd"
-                                                                done
+                                                                # Release Proxmox / prior-install holders before wipefs.
+                                                                zpool export -a 2>/dev/null || true
+                                                                mdadm --stop --scan 2>/dev/null || true
+
+                                                                if [ "''${#RAID_DISKS[@]}" -gt 0 ]; then
+                                                                  for rd in "''${RAID_DISKS[@]}"; do
+                                                                    unmount_disk_holders "$rd"
+                                                                  done
+                                                                else
+                                                                  unmount_disk_holders "$DISK_PATH"
+                                                                  for dd in "''${DATA_DISKS[@]}"; do
+                                                                    unmount_disk_holders "$dd"
+                                                                  done
+                                                                fi
 
                                                                 # Always wipe signatures on target disks for clean re-installs.
                                                                 # This prevents stale LUKS/LVM metadata from previous attempts.
                                                                 if [ "$FORCE_WIPE" = "true" ]; then
-                                                                  deep_wipe_device "$DISK_PATH"
-                                                                  for dd in "''${DATA_DISKS[@]}"; do
-                                                                    deep_wipe_device "$dd"
-                                                                  done
+                                                                  if [ "''${#RAID_DISKS[@]}" -gt 0 ]; then
+                                                                    for rd in "''${RAID_DISKS[@]}"; do
+                                                                      deep_wipe_device "$rd"
+                                                                    done
+                                                                  else
+                                                                    deep_wipe_device "$DISK_PATH"
+                                                                    for dd in "''${DATA_DISKS[@]}"; do
+                                                                      deep_wipe_device "$dd"
+                                                                    done
+                                                                  fi
                                                                 fi
 
                                                                 # Auto-detect LUKS method if not provided
@@ -1062,13 +1194,145 @@
                                                                 # --- Build disko device configuration ---
                                                                 DATA_DISK_NIX=""
                                                                 EXTRA_DEVICES_NIX=""
-                                                                for i in "''${!DATA_DISKS[@]}"; do
-                                                                  dd="''${DATA_DISKS[$i]}"
+                                                                RAID_DISK_NIX=""
+                                                                RAID_ESP_SYNC_PARTS=()
+
+                                                                if [ "''${#RAID_DISKS[@]}" -gt 0 ]; then
                                                                   case "$DATA_DISK_MODE" in
                                                                     filesystem)
-                                                                      MOUNT="/var/lib/kcore/volumes"
-                                                                      if [ "$i" -gt 0 ]; then MOUNT="/var/lib/kcore/volumes$i"; fi
-                                                                      DATA_DISK_NIX="$DATA_DISK_NIX
+                                                                      RAID_DATA_CONTENT='{
+                                      type = "filesystem";
+                                      format = "ext4";
+                                      mountpoint = "/var/lib/kcore/volumes";
+                                    }'
+                                                                      ;;
+                                                                    lvm)
+                                                                      RAID_DATA_CONTENT="{
+                                      type = \"lvm_pv\";
+                                      vg = \"$LVM_VG_NAME\";
+                                    }"
+                                                                      EXTRA_DEVICES_NIX="
+                          lvm_vg = {
+                            $LVM_VG_NAME = {
+                              type = \"lvm_vg\";
+                              lvs = {};
+                            };
+                          };"
+                                                                      ;;
+                                                                    zfs)
+                                                                      RAID_DATA_CONTENT="{
+                                      type = \"zfs\";
+                                      pool = \"$ZFS_POOL_NAME\";
+                                    }"
+                                                                      EXTRA_DEVICES_NIX="
+                          zpool = {
+                            $ZFS_POOL_NAME = {
+                              type = \"zpool\";
+                              datasets = {};
+                            };
+                          };"
+                                                                      ;;
+                                                                    *)
+                                                                      echo "Error: unknown --data-disk-mode: $DATA_DISK_MODE"
+                                                                      exit 1
+                                                                      ;;
+                                                                  esac
+
+                                                                  for i in "''${!RAID_DISKS[@]}"; do
+                                                                    rd="''${RAID_DISKS[$i]}"
+                                                                    if [ "$i" -eq 0 ]; then
+                                                                      ESP_CONTENT='{
+                                        type = "filesystem";
+                                        format = "vfat";
+                                        mountpoint = "/boot";
+                                        mountOptions = [ "umask=0077" ];
+                                      }'
+                                                                    else
+                                                                      ESP_CONTENT='{
+                                        type = "filesystem";
+                                        format = "vfat";
+                                      }'
+                                                                      # Secondary ESP partition path for post-format sync.
+                                                                      if [[ "$rd" == *nvme* ]] || [[ "$rd" == *mmcblk* ]]; then
+                                                                        RAID_ESP_SYNC_PARTS+=("''${rd}p1")
+                                                                      else
+                                                                        RAID_ESP_SYNC_PARTS+=("''${rd}1")
+                                                                      fi
+                                                                    fi
+                                                                    RAID_DISK_NIX="$RAID_DISK_NIX
+                            raid$i = {
+                              type = \"disk\";
+                              device = \"$rd\";
+                              content = {
+                                type = \"gpt\";
+                                partitions = {
+                                  ESP = {
+                                    size = \"512M\";
+                                    type = \"EF00\";
+                                    content = $ESP_CONTENT;
+                                  };
+                                  os = {
+                                    size = \"$OS_PARTITION_SIZE\";
+                                    content = {
+                                      type = \"mdraid\";
+                                      name = \"os\";
+                                    };
+                                  };
+                                  data = {
+                                    size = \"100%\";
+                                    content = {
+                                      type = \"mdraid\";
+                                      name = \"data\";
+                                    };
+                                  };
+                                };
+                              };
+                            };"
+                                                                  done
+
+                                                                  echo "Generating RAID1 disko configuration..."
+                                                                  cat > /tmp/disko-config.nix << DISKOEOF
+                      {
+                        disko.devices = {
+                          disk = {$RAID_DISK_NIX
+                          };
+                          mdadm = {
+                            os = {
+                              type = "mdadm";
+                              level = 1;
+                              metadata = "1.2";
+                              content = {
+                                type = "luks";
+                                name = "cryptroot";
+                                passwordFile = "/tmp/luks/password";
+                                settings = {
+                                  allowDiscards = true;
+                                };
+                                content = {
+                                  type = "filesystem";
+                                  format = "ext4";
+                                  mountpoint = "/";
+                                };
+                              };
+                            };
+                            data = {
+                              type = "mdadm";
+                              level = 1;
+                              metadata = "1.2";
+                              content = $RAID_DATA_CONTENT;
+                            };
+                          };$EXTRA_DEVICES_NIX
+                        };
+                      }
+                      DISKOEOF
+                                                                else
+                                                                  for i in "''${!DATA_DISKS[@]}"; do
+                                                                    dd="''${DATA_DISKS[$i]}"
+                                                                    case "$DATA_DISK_MODE" in
+                                                                      filesystem)
+                                                                        MOUNT="/var/lib/kcore/volumes"
+                                                                        if [ "$i" -gt 0 ]; then MOUNT="/var/lib/kcore/volumes$i"; fi
+                                                                        DATA_DISK_NIX="$DATA_DISK_NIX
                             data$i = {
                               type = \"disk\";
                               device = \"$dd\";
@@ -1086,9 +1350,9 @@
                                 };
                               };
                             };"
-                                                                      ;;
-                                                                    lvm)
-                                                                      DATA_DISK_NIX="$DATA_DISK_NIX
+                                                                        ;;
+                                                                      lvm)
+                                                                        DATA_DISK_NIX="$DATA_DISK_NIX
                             data$i = {
                               type = \"disk\";
                               device = \"$dd\";
@@ -1105,18 +1369,18 @@
                                 };
                               };
                             };"
-                                                                      if [ -z "$EXTRA_DEVICES_NIX" ]; then
-                                                                        EXTRA_DEVICES_NIX="
+                                                                        if [ -z "$EXTRA_DEVICES_NIX" ]; then
+                                                                          EXTRA_DEVICES_NIX="
                           lvm_vg = {
                             $LVM_VG_NAME = {
                               type = \"lvm_vg\";
                               lvs = {};
                             };
                           };"
-                                                                      fi
-                                                                      ;;
-                                                                    zfs)
-                                                                      DATA_DISK_NIX="$DATA_DISK_NIX
+                                                                        fi
+                                                                        ;;
+                                                                      zfs)
+                                                                        DATA_DISK_NIX="$DATA_DISK_NIX
                             data$i = {
                               type = \"disk\";
                               device = \"$dd\";
@@ -1133,21 +1397,21 @@
                                 };
                               };
                             };"
-                                                                      if [ -z "$EXTRA_DEVICES_NIX" ]; then
-                                                                        EXTRA_DEVICES_NIX="
+                                                                        if [ -z "$EXTRA_DEVICES_NIX" ]; then
+                                                                          EXTRA_DEVICES_NIX="
                           zpool = {
                             $ZFS_POOL_NAME = {
                               type = \"zpool\";
                               datasets = {};
                             };
                           };"
-                                                                      fi
-                                                                      ;;
-                                                                  esac
-                                                                done
+                                                                        fi
+                                                                        ;;
+                                                                    esac
+                                                                  done
 
-                                                                echo "Generating disko configuration..."
-                                                                cat > /tmp/disko-config.nix << DISKOEOF
+                                                                  echo "Generating disko configuration..."
+                                                                  cat > /tmp/disko-config.nix << DISKOEOF
                       {
                         disko.devices = {
                           disk = {
@@ -1190,6 +1454,7 @@
                         };
                       }
                       DISKOEOF
+                                                                fi
 
                                                                 echo "Running disko (partition, format, mount)..."
                                                                 disko --mode format,mount --root-mountpoint /mnt /tmp/disko-config.nix
@@ -1216,7 +1481,9 @@
                                                                   install -m 0400 /tmp/luks/password /mnt/etc/kcore/recovery/crypto_keyfile.bin
                                                                 fi
 
-                                                                if [ "''${#DATA_DISKS[@]}" -gt 0 ]; then
+                                                                if [ "''${#RAID_DISKS[@]}" -gt 0 ]; then
+                                                                  echo "RAID1 OS/data arrays formatted via disko (backend: $DATA_DISK_MODE)."
+                                                                elif [ "''${#DATA_DISKS[@]}" -gt 0 ]; then
                                                                   echo "Data disks formatted via disko (backend: $DATA_DISK_MODE)."
                                                                 fi
 
@@ -1271,6 +1538,11 @@
                                                                   echo "WARNING: no default route detected; defaulting gateway interface to eno1"
                                                                   GATEWAY_INTERFACE="eno1"
                                                                 fi
+                                                                if [ -n "$LISTEN_INTERFACE" ] && [ "$LISTEN_INTERFACE" = "$GATEWAY_INTERFACE" ]; then
+                                                                  echo "Error: --listen-interface $LISTEN_INTERFACE carries the default route and is bridged into br0."
+                                                                  echo "  Use a separate NIC for the management plane (for example the vRack NIC)."
+                                                                  exit 1
+                                                                fi
                                                                 if [[ "$EXTERNAL_IP" == 10.240.* ]]; then
                                                                   INTERNAL_GATEWAY_IP="10.241.0.1"
                                                                 fi
@@ -1293,10 +1565,19 @@
                                                                   RECOVERY_KEY_OUTPUT="/var/log/kcore/recovery-keys/$INSTALL_NODE_ID-$(date +%Y%m%d%H%M%S).txt"
                                                                 fi
 
+                                                                # Management plane bind address. Without --listen-address the
+                                                                # services keep their previous all-interfaces binding.
+                                                                LISTEN_HOST="0.0.0.0"
+                                                                CONTROL_HOST="$EXTERNAL_IP"
+                                                                if [ -n "$LISTEN_INTERFACE" ]; then
+                                                                  LISTEN_HOST="$LISTEN_IP"
+                                                                  CONTROL_HOST="$LISTEN_IP"
+                                                                fi
+
                                                                 # Controller is opt-in only. By default, install as node-agent that joins an existing controller.
                                                                 CONTROLLER_ADDR=""
                                                                 if [ "$RUN_CONTROLLER" = "true" ]; then
-                                                                  CONTROLLER_ADDR="$EXTERNAL_IP:9090"
+                                                                  CONTROLLER_ADDR="$CONTROL_HOST:9090"
                                                                   if [ "''${#CONTROLLER_ENDPOINTS[@]}" -eq 0 ]; then
                                                                     CONTROLLER_ENDPOINTS=("$CONTROLLER_ADDR")
                                                                   else
@@ -1357,7 +1638,7 @@
 
                                                                 cat > /mnt/etc/kcore/node-agent.yaml <<AGENTEOF
                       nodeId: $INSTALL_NODE_ID
-                      listenAddr: "0.0.0.0:9091"
+                      listenAddr: "$LISTEN_HOST:9091"
                       controllerAddr: "$CONTROLLER_ADDR"
                       controllers:$CONTROLLERS_YAML
                       dcId: "$DC_ID"
@@ -1372,7 +1653,7 @@
 
                                                                 if [ "$RUN_CONTROLLER" = "true" ]; then
                                                                   cat > /mnt/etc/kcore/controller.yaml <<CTRLEOF
-                      listenAddr: "0.0.0.0:9090"
+                      listenAddr: "$LISTEN_HOST:9090"
                       dbPath: /var/lib/kcore/controller.db
                       defaultNetwork:
                         gatewayInterface: br0
@@ -1388,6 +1669,8 @@
                         enabled: true
                         fileSdPath: /etc/kcore/metrics/file_sd/nodes.json
                         scrapePort: 9100
+                      pki:
+                        httpListenAddr: "$LISTEN_HOST:9092"
                       CTRLEOF
 
                                                                   # Always write replication config so the controller emits
@@ -1429,6 +1712,22 @@
                                                                   EXTRA_UDP_PORTS="4789"
                                                                 fi
 
+                                                                # Firewall: with a management NIC, the management ports open on that
+                                                                # NIC only. VXLAN (UDP 4789) stays global, as before.
+                                                                GLOBAL_TCP_PORTS="22 9091 $EXTRA_TCP_PORTS"
+                                                                LISTEN_FIREWALL_BLOCK=""
+                                                                LISTEN_NIC_BLOCK=""
+                                                                METRICS_LISTEN=":8428"
+                                                                if [ -n "$LISTEN_INTERFACE" ]; then
+                                                                  LISTEN_FIREWALL_BLOCK="networking.firewall.interfaces.\"$LISTEN_INTERFACE\".allowedTCPPorts = [ $GLOBAL_TCP_PORTS ];"
+                                                                  GLOBAL_TCP_PORTS=""
+                                                                  LISTEN_NIC_BLOCK="networking.interfaces.\"$LISTEN_INTERFACE\" = {
+                                                                    useDHCP = false;
+                                                                    ipv4.addresses = [ { address = \"$LISTEN_IP\"; prefixLength = $LISTEN_PREFIX; } ];
+                                                                  };"
+                                                                  METRICS_LISTEN="$LISTEN_IP:8428"
+                                                                fi
+
                                                                 # node_exporter scrape allowlist: known controller IPs + this node's /24.
                                                                 # Never open 9100 on allowedTCPPorts (world-reachable).
                                                                 METRICS_SCRAPE_SOURCES="\"127.0.0.1\""
@@ -1445,6 +1744,15 @@
                                                                   if [[ "$_METRICS_SEEN" != *"|$_LAN_CIDR|"* ]]; then
                                                                     METRICS_SCRAPE_SOURCES="$METRICS_SCRAPE_SOURCES \"$_LAN_CIDR\""
                                                                   fi
+                                                                fi
+                                                                if [ -n "$LISTEN_INTERFACE" ]; then
+                                                                  # Network address of the management subnet, e.g. 10.10.5.0/24.
+                                                                  IFS=. read -r _a _b _c _d <<< "$LISTEN_IP"
+                                                                  _ip_int=$(( (_a << 24) | (_b << 16) | (_c << 8) | _d ))
+                                                                  _mask=$(( (0xFFFFFFFF << (32 - LISTEN_PREFIX)) & 0xFFFFFFFF ))
+                                                                  _net=$(( _ip_int & _mask ))
+                                                                  _LISTEN_CIDR="$(( (_net >> 24) & 255 )).$(( (_net >> 16) & 255 )).$(( (_net >> 8) & 255 )).$(( _net & 255 ))/$LISTEN_PREFIX"
+                                                                  METRICS_SCRAPE_SOURCES="$METRICS_SCRAPE_SOURCES \"$_LISTEN_CIDR\""
                                                                 fi
                                                                 if [ "$RUN_CONTROLLER" = "true" ]; then
                                                                   METRICS_SERVER_ENABLE="true"
@@ -1525,32 +1833,113 @@
                                                                     ;;
                                                                 esac
 
+                                                                SWRAID_BOOT_CONFIG=""
+                                                                ESP_SYNC_SERVICE=""
+                                                                if [ "''${#RAID_DISKS[@]}" -gt 0 ]; then
+                                                                  # Assemble md before LUKS opens cryptroot on the OS array.
+                                                                  SWRAID_BOOT_CONFIG=$(cat <<'SWRAIDEOF'
+                        boot.swraid.enable = true;
+                        boot.swraid.mdadmConf = "PROGRAM ''${pkgs.util-linux}/bin/logger";
+                        boot.initrd.availableKernelModules = [ "md_mod" "raid1" ];
+                        boot.initrd.kernelModules = [ "md_mod" "raid1" ];
+                      SWRAIDEOF
+                                                                  )
+                                                                  # udev incremental assembly never starts an array with a member
+                                                                  # missing; the systemd initrd has mdadm-last-resort for that.
+                                                                  if [ "$LUKS_METHOD" != "tpm2" ]; then
+                                                                    SWRAID_BOOT_CONFIG="$SWRAID_BOOT_CONFIG
+                        boot.initrd.preLVMCommands = lib.mkBefore \"for i in 1 2 3 4 5 6 7 8 9 10; do grep -q inactive /proc/mdstat || break; sleep 1; done; mdadm --incremental --run --scan || true\\n\";"
+                                                                  fi
+                                                                  # NVMe names can swap across boots; PARTUUIDs cannot.
+                                                                  ESP_SYNC_LIST=""
+                                                                  for esp in "''${RAID_ESP_SYNC_PARTS[@]}"; do
+                                                                    esp_partuuid=$(blkid -s PARTUUID -o value "$esp")
+                                                                    if [ -z "$esp_partuuid" ]; then
+                                                                      echo "Error: secondary ESP $esp has no PARTUUID"
+                                                                      exit 1
+                                                                    fi
+                                                                    ESP_SYNC_LIST="$ESP_SYNC_LIST /dev/disk/by-partuuid/$esp_partuuid"
+                                                                  done
+                                                                  install -d -m 0755 /mnt/etc/kcore
+                                                                  cat > /mnt/etc/kcore/esp-sync.sh <<'ESPSCRIPT'
+                      #!/bin/sh
+                      set -eu
+                      # A degraded boot leaves /boot unmounted (nofail); syncing the empty
+                      # directory with --delete would erase the surviving bootloader.
+                      if ! mountpoint -q /boot; then
+                        echo "kcore-esp-sync: /boot is not mounted, refusing to sync"
+                        exit 0
+                      fi
+                      boot_src=$(readlink -f "$(findmnt -no SOURCE /boot)")
+                      for esp in __ESP_SYNC_LIST__; do
+                        [ -b "$esp" ] || { echo "kcore-esp-sync: $esp missing, skipped"; continue; }
+                        [ "$(readlink -f "$esp")" = "$boot_src" ] && continue
+                        mnt=$(mktemp -d)
+                        mount "$esp" "$mnt"
+                        rsync -rt --modify-window=1 --delete /boot/ "$mnt/"
+                        umount "$mnt"
+                        rmdir "$mnt"
+                      done
+                      ESPSCRIPT
+                                                                  sed -i "s|__ESP_SYNC_LIST__|$ESP_SYNC_LIST|" /mnt/etc/kcore/esp-sync.sh
+                                                                  chmod 0755 /mnt/etc/kcore/esp-sync.sh
+                                                                  ESP_SYNC_SERVICE=$(cat <<'ESPEOF'
+                        systemd.services.kcore-esp-sync = {
+                          description = "Mirror systemd-boot ESP onto RAID member disks";
+                          wantedBy = [ "multi-user.target" ];
+                          after = [ "local-fs.target" ];
+                          path = [ pkgs.rsync pkgs.util-linux ];
+                          serviceConfig = {
+                            Type = "oneshot";
+                            ExecStart = "/etc/kcore/esp-sync.sh";
+                          };
+                        };
+                        # Every nixos-rebuild adds a boot entry; mirror it right away.
+                        systemd.paths.kcore-esp-sync = {
+                          wantedBy = [ "multi-user.target" ];
+                          pathConfig.PathChanged = "/boot/loader/entries";
+                        };
+                        # Either member must boot alone; a missing primary ESP must not
+                        # drop the node into emergency mode.
+                        fileSystems."/boot".options = [ "nofail" "x-systemd.device-timeout=10s" ];
+                      ESPEOF
+                                                                  )
+                                                                fi
+
                                                                 RUN_CONTROLLER_NIX="false"
                                                                 if [ "$RUN_CONTROLLER" = "true" ]; then
                                                                   RUN_CONTROLLER_NIX="true"
                                                                 fi
                                                                 echo "Writing node identity..."
                                                                 cat > /mnt/etc/nixos/node.nix <<NIXEOF
-                      { ... }:
+                      { pkgs, lib, ... }:
                       {
                       $STORAGE_BOOT_CONFIG
 
+                      $SWRAID_BOOT_CONFIG
+
                       $LUKS_BOOT_CONFIG
+
+                      $ESP_SYNC_SERVICE
 
                         networking.hostName = "$INSTALL_HOSTNAME";
                         networking.useDHCP = false;
                         networking.bridges.br0.interfaces = [ "$GATEWAY_INTERFACE" ];
                         networking.interfaces.br0.useDHCP = true;
                         networking.interfaces."$GATEWAY_INTERFACE".useDHCP = false;
+                        $LISTEN_NIC_BLOCK
                         networking.dhcpcd.extraConfig = "timeout 60";
                         networking.firewall.enable = true;
-                        networking.firewall.allowedTCPPorts = [ 22 9091 $EXTRA_TCP_PORTS ];
+                        networking.firewall.allowedTCPPorts = [ $GLOBAL_TCP_PORTS ];
+                        $LISTEN_FIREWALL_BLOCK
                         networking.firewall.allowedUDPPorts = [ $EXTRA_UDP_PORTS ];
 
                         kcore.metrics = {
                           enable = true;
+                          listenAddress = "$LISTEN_HOST";
                           allowedScrapeSources = [ $METRICS_SCRAPE_SOURCES ];
                           server.enable = $METRICS_SERVER_ENABLE;
+                          server.listenAddress = "$METRICS_LISTEN";
                         };
 
                         users.users.root = {
@@ -1563,7 +1952,7 @@
 
                         services.openssh = {
                           enable = true;
-                          listenAddresses = [ { addr = "0.0.0.0"; port = 22; } ];
+                          listenAddresses = [ { addr = "$LISTEN_HOST"; port = 22; } ];
                           settings = {
                             PermitRootLogin = "yes";
                             PasswordAuthentication = true;
@@ -1573,6 +1962,9 @@
                         services.kcore.nodeAgent.enable = true;
                         services.kcore.controller.enable = $RUN_CONTROLLER_NIX;
                         services.kcore.dashboard.enable = $RUN_CONTROLLER_NIX;
+                        services.kcore.dashboard.listenAddress = "$LISTEN_HOST:9443";
+                        # 9443 is already in the management port list above.
+                        services.kcore.dashboard.openFirewall = false;
                         services.kcore.console.enable = true;
 
                         system.stateVersion = "25.05";
@@ -1601,6 +1993,23 @@
                                                                 # The host flake's nixpkgs is a path: input, which has no rev to report.
                                                                 install -d -m 0755 /mnt/etc/kcore
                                                                 echo "${inputs.nixpkgs.rev or ""}" > /mnt/etc/kcore/nixpkgs-rev
+
+                                                                # The bootloader exists only after nixos-install; seed the
+                                                                # secondary ESPs now so UEFI can boot either member at once.
+                                                                if [ "''${#RAID_DISKS[@]}" -gt 0 ]; then
+                                                                  for esp in "''${RAID_ESP_SYNC_PARTS[@]}"; do
+                                                                    if [ ! -b "$esp" ]; then
+                                                                      echo "Error: secondary ESP $esp is missing"
+                                                                      exit 1
+                                                                    fi
+                                                                    mkdir -p /tmp/kcore-esp-sync
+                                                                    mount "$esp" /tmp/kcore-esp-sync
+                                                                    rsync -rt --modify-window=1 --delete /mnt/boot/ /tmp/kcore-esp-sync/
+                                                                    umount /tmp/kcore-esp-sync
+                                                                    rmdir /tmp/kcore-esp-sync 2>/dev/null || true
+                                                                    echo "Seeded secondary ESP: $esp"
+                                                                  done
+                                                                fi
 
                                                                 # Enroll TPM2 and add recovery key
                                                                 if [ "$LUKS_METHOD" = "tpm2" ]; then
@@ -1666,6 +2075,10 @@
                                                                 echo "  Password: kcore"
                                                                 echo ""
                                                                 echo "Disk encryption: LUKS2 ($LUKS_METHOD)"
+                                                                if [ -n "$LISTEN_INTERFACE" ]; then
+                                                                  echo "Management plane after reboot: $LISTEN_ADDRESS on $LISTEN_INTERFACE"
+                                                                  echo "  node-agent $LISTEN_IP:9091, sshd $LISTEN_IP:22 (controller/dashboard when enabled)"
+                                                                fi
                                                                 echo ""
                                                                 if [ "$RUN_CONTROLLER" = "true" ]; then
                                                                   echo "This node is configured as a controller + agent."

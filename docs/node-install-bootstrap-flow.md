@@ -44,10 +44,12 @@ Expected local layout on the operator machine:
 2. Boot target host from Kcore ISO and confirm `node-agent` API is reachable.
 3. Discover target devices (`node disks`, `node nics`).
 4. Run `node install` with:
-   - OS disk (required)
-   - optional data disks
+   - OS disk (`--os-disk`), or software RAID1 members (`--raid-disk`, at least two)
+   - optional data disks (`--data-disk`; mutually exclusive with `--raid-disk`)
+   - optional `--os-partition-size` when using RAID (default `100G`)
    - `--run-controller` for controller nodes, or `--join-controller host:9090` for agent-only nodes
    - optional datacenter id (`dcId`, default `DC1`)
+   - multi-document YAML (`kind: Cluster` then `kind: NodeInstall`) via `kctl apply -f` (see `examples/errepi/cluster.yaml`)
 5. `kctl` prepares install PKI payload:
    - **Controller node**: loads CA, sub-CA from disk; generates a **fresh controller cert** with CN `kcore-controller-{host}` and a node cert signed by root CA.
    - **Agent-only node**: calls `IssueNodeBootstrapCert` RPC on the target controller, which signs a node cert using its sub-CA. The root CA is loaded from disk.
@@ -99,6 +101,66 @@ flowchart TD
   startServices --> tlsReady["Services load certs<br/>bind 9091 / 9090"]
   tlsReady --> healthy["Node reachable<br/>ready for reconciliation"]
 ```
+
+## Management listen address (NIC selection)
+
+By default the installed node-agent, controller, dashboard and sshd bind to
+all addresses (`0.0.0.0`), and the firewall opens their ports on every NIC.
+On a server with a public NIC and a private (vRack) NIC, the management plane
+should listen on the private address only. Name the NIC and its static IPv4
+CIDR in the NodeInstall spec or on the CLI:
+
+```yaml
+kind: NodeInstall
+metadata:
+  name: pmv1c7xs-waw1
+spec:
+  node: 57.128.232.65:9091          # live ISO, reached on its public IP for the install
+  runController: true
+  listen:
+    interface: eth1                  # NIC that carries the management plane after install
+    address: 10.10.5.2/24            # static IPv4 CIDR on that NIC
+  raid:
+    level: 1
+    disks: [/dev/nvme0n1, /dev/nvme1n1]
+```
+
+```bash
+kctl --node 57.128.232.65:9091 node install ... \
+  --listen-interface eth1 --listen-address 10.10.5.2/24
+```
+
+Both fields are required together. Unknown fields are rejected.
+
+What changes on the installed system:
+
+- `networking.interfaces.<interface>` is static with `<address>`. It is not
+  bridged into `br0`, so the default-route NIC keeps its role for VMs.
+- The node-agent (`listenAddr`, 9091), controller (`listenAddr`, 9090), its
+  web listener (`services.kcore.dashboard.listenAddress`, 9443), its CRL/OCSP
+  endpoint (`pki.httpListenAddr`, 9092), VictoriaMetrics (8428) and
+  node_exporter (9100) bind to `<address>`. The controller dials its own
+  node-agent on that address too.
+- `sshd` listens on `<address>:22` only.
+- `networking.firewall.interfaces.<interface>` opens 22, 9091 and the controller
+  ports on that NIC. The global TCP allowlist is empty. VXLAN (UDP 4789) stays
+  global, as before.
+- The node certificate and the controller certificate are issued for
+  `<address>`, the IP the controller dials. Node rotation keeps that SAN.
+- `kctl` records `<address>:9090` as the controller in the local context after
+  install, so later commands go over the management network.
+
+The interface must not be the default-route NIC: the installer refuses it
+because that NIC is bridged into `br0`. The live ISO keeps listening on all
+addresses during the install; the restriction applies after the reboot.
+
+Reaching a node afterwards means reaching its management network (for example
+through a vRack-connected host or VPN). Without that route, `kctl` can no
+longer reach it.
+
+The installed system boots with systemd-boot from an ESP, so the live ISO must
+be booted in UEFI mode (on OVH, the KVM virtual media boot). `install-to-disk`
+refuses to touch the disks when the live system came up in legacy BIOS mode.
 
 ## Declarative disk layout (disko)
 
@@ -174,9 +236,11 @@ After install, the following disko-related files are saved on the node:
 
 A NixOS module that generates `disko.devices` from high-level options:
 
-- `kcore.disko.osDisk` -- block device path (e.g. `/dev/sda`)
+- `kcore.disko.osDisk` -- block device path (e.g. `/dev/sda`); ignored when `raidDisks` is set
 - `kcore.disko.luksPasswordFile` -- path to LUKS passphrase file (format-time only)
-- `kcore.disko.dataDisks` -- list of data disk device paths
+- `kcore.disko.dataDisks` -- list of data disk device paths (mutually exclusive with `raidDisks`)
+- `kcore.disko.raidDisks` -- software RAID1 members; each gets ESP + os + data partitions
+- `kcore.disko.osPartitionSize` -- size of the OS RAID partition (default `"100G"`)
 - `kcore.disko.storageBackend` -- `"filesystem"`, `"lvm"`, or `"zfs"`
 - `kcore.disko.lvm.vgName` / `kcore.disko.zfs.poolName` -- backend-specific names
 

@@ -1274,6 +1274,18 @@ message InstallToDiskRequest {
   repeated string controllers = 22; // Optional ordered controller endpoints for fallback
   string hostname = 23;           // Hostname for installed node (auto-generated from IP if empty)
   string node_id = 24;            // Node identity for installed node (defaults to hostname if empty)
+  // Software RAID1 members. When non-empty, os_disk must be empty and each
+  // disk receives ESP + os + data partitions mirrored across the members.
+  repeated string raid_disks = 25;
+  // Size of the OS RAID partition on each raid disk (e.g. "100G"). Ignored
+  // unless raid_disks is set. Defaults to "100G" in install-to-disk.
+  string os_partition_size = 26;
+  // Management-plane NIC (e.g. "eth1") and its static IPv4 CIDR (e.g. "10.10.5.2/24").
+  // When set, the installed node-agent, controller, dashboard and sshd bind to that
+  // address only, the firewall opens their ports on that NIC only, and the address
+  // is added to the node and controller certificate SANs. Set both or neither.
+  string listen_interface = 27;
+  string listen_address = 28;
 }
 
 enum StorageBackendType {

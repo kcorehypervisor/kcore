@@ -1,0 +1,45 @@
+kind: Cluster
+metadata:
+  name: errepi
+spec:
+  controller: 57.128.232.65:9090
+---
+kind: NodeInstall
+metadata:
+  name: pmv1c7xs-waw1
+spec:
+  node: 57.128.232.65:9091
+  runController: true
+  dcId: WAW1
+  storageBackend: filesystem
+  insecure: true
+  raid:
+    level: 1
+    osSize: 100G
+    disks:
+      - /dev/nvme0n1
+      - /dev/nvme1n1
+  # Management plane after install: vRack NIC (vmbr1 on the Proxmox host).
+  listen:
+    interface: eth1
+    address: 10.10.5.2/24
+---
+kind: NodeInstall
+metadata:
+  name: pmv1c8xs-lim3
+spec:
+  node: 57.129.54.230:9091
+  runController: true
+  joinControllers:
+    - 10.10.5.2:9090
+  dcId: LIM3
+  storageBackend: filesystem
+  insecure: true
+  raid:
+    level: 1
+    osSize: 100G
+    # Fill after listing disks on 57.129.54.230:9091.
+    disks: []
+  listen:
+    interface: eth1
+    address: 10.10.5.3/24

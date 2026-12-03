@@ -57,6 +57,76 @@ kctl --node 192.168.40.105:9091 node install \
   --storage-backend filesystem
 ```
 
+#### Software RAID1 install (OS + data partitions on both disks)
+
+When two (or more) identical disks should share both the OS and the data
+volume, use `--raid-disk` instead of `--os-disk` / `--data-disk`. Each member
+gets ESP + `os` + `data` GPT partitions. The `os` and `data` partitions form
+level-1 md arrays; the OS array is LUKS + ext4 `/`, and the data array follows
+`--storage-backend` (default filesystem at `/var/lib/kcore/volumes`).
+
+```bash
+kctl --node 57.128.232.65:9091 node install \
+  --raid-disk /dev/nvme0n1 \
+  --raid-disk /dev/nvme1n1 \
+  --os-partition-size 100G \
+  --run-controller \
+  --storage-backend filesystem
+```
+
+YAML equivalent (`examples/errepi/cluster.yaml`):
+
+```yaml
+kind: NodeInstall
+metadata:
+  name: pmv1c7xs-waw1
+spec:
+  node: 57.128.232.65:9091
+  runController: true
+  storageBackend: filesystem
+  raid:
+    level: 1
+    osSize: 100G
+    disks:
+      - /dev/nvme0n1
+      - /dev/nvme1n1
+```
+
+`raid` cannot be combined with `osDisk` or `dataDisks`.
+
+Boot with a failed member:
+
+- `/boot` is the first member's ESP. The other ESPs are copied from it at
+  install time and again by `kcore-esp-sync` (on boot and whenever
+  `/boot/loader/entries` changes). They are addressed by PARTUUID, so NVMe
+  renumbering does not matter.
+- `/boot` is mounted `nofail`: if the first disk is gone, the node still boots
+  from another member's ESP and `kcore-esp-sync` refuses to run until `/boot` is
+  back.
+- The initrd starts arrays that are missing a member, so the node comes up
+  degraded (`[U_]` in `/proc/mdstat`) instead of waiting for the lost disk.
+
+Replace a failed member (example: `/dev/nvme1n1` replaced, `/dev/nvme0n1`
+healthy):
+
+```bash
+# copy the partition table without the disk/partition GUIDs
+sfdisk -d /dev/nvme0n1 | sed -e '/^label-id:/d' -e 's/, *uuid=[0-9A-Fa-f-]*//' | sfdisk /dev/nvme1n1
+mkfs.vfat -F 32 /dev/nvme1n1p1                 # new ESP
+mdadm /dev/md/os --add /dev/nvme1n1p2
+mdadm /dev/md/data --add /dev/nvme1n1p3
+```
+
+Then put the new ESP's PARTUUID (`blkid -s PARTUUID -o value /dev/nvme1n1p1`)
+in `/etc/kcore/esp-sync.sh` and run `systemctl start kcore-esp-sync`. If the
+first member failed instead, also point `fileSystems."/boot"` in
+`/etc/nixos/hardware-configuration.nix` at the surviving ESP and run
+`nixos-rebuild boot`.
+
+`scripts/test-raid-install-vm.sh` runs this path end to end in a UEFI QEMU VM
+with two NVMe disks: it installs through `kctl apply -f`, boots with both
+disks, and then boots with each disk alone.
+
 #### Multi-disk install
 
 When dedicated data disk(s) are available, pass them with `--data-disk`:

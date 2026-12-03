@@ -1789,6 +1789,9 @@ enum DescribeResource {
 }
 
 #[derive(Subcommand)]
+// `Install` carries every install flag. It is parsed once from argv, so the size gap
+// to the other variants costs nothing.
+#[allow(clippy::large_enum_variant)]
 enum NodeAction {
     /// List block devices on a node
     Disks,
@@ -1806,12 +1809,18 @@ enum NodeAction {
     },
     /// Install kcore to disk on a node
     Install {
-        /// OS disk (e.g. /dev/sda)
+        /// OS disk (e.g. /dev/sda). Omit when using --raid-disk.
         #[arg(long)]
-        os_disk: String,
+        os_disk: Option<String>,
         /// Data disks (optional; omit for single-disk installs where OS and VMs share one disk)
         #[arg(long)]
         data_disk: Vec<String>,
+        /// Software RAID1 members (at least two). Mutually exclusive with --os-disk/--data-disk.
+        #[arg(long = "raid-disk")]
+        raid_disk: Vec<String>,
+        /// Size of the OS RAID partition on each raid member (default: 100G)
+        #[arg(long = "os-partition-size", default_value = "100G")]
+        os_partition_size: String,
         /// Controller to join after install
         #[arg(long)]
         join_controller: Vec<String>,
@@ -1848,6 +1857,13 @@ enum NodeAction {
         /// Node identity for registration (defaults to hostname if not set)
         #[arg(long = "node-id")]
         node_id: Option<String>,
+        /// NIC that carries the management plane after install (e.g. eth1). Requires --listen-address.
+        #[arg(long = "listen-interface")]
+        listen_interface: Option<String>,
+        /// Static IPv4 CIDR on --listen-interface (e.g. 10.10.5.2/24). The node-agent, controller,
+        /// dashboard and sshd bind to this address after install.
+        #[arg(long = "listen-address")]
+        listen_address: Option<String>,
     },
     /// Approve a pending node to join the cluster
     Approve {
@@ -4083,6 +4099,8 @@ async fn main() {
                 NodeAction::Install {
                     os_disk,
                     data_disk,
+                    raid_disk,
+                    os_partition_size,
                     join_controller,
                     run_controller,
                     data_disk_mode,
@@ -4095,6 +4113,8 @@ async fn main() {
                     dc_id,
                     hostname,
                     node_id,
+                    listen_interface,
+                    listen_address,
                 },
         } => {
             let info = resolve_node(&cli).unwrap_or_else(|e| fatal(&e));
@@ -4113,11 +4133,31 @@ async fn main() {
             let certs_dir = config::resolve_install_certs_dir(&config_path).unwrap_or_else(|e| {
                 fatal(&format!("resolving install cert directory: {e}"));
             });
+            if !raid_disk.is_empty() {
+                if raid_disk.len() < 2 {
+                    fatal("at least two --raid-disk values are required");
+                }
+                if os_disk.as_ref().map(|s| !s.is_empty()).unwrap_or(false) {
+                    fatal("--raid-disk cannot be combined with --os-disk");
+                }
+                if !data_disk.is_empty() {
+                    fatal("--raid-disk cannot be combined with --data-disk");
+                }
+            } else if os_disk.as_ref().map(|s| s.is_empty()).unwrap_or(true) {
+                fatal("either --os-disk or at least two --raid-disk values are required");
+            }
+            let (listen_interface, listen_address) = commands::node::validate_listen(
+                listen_interface.as_deref(),
+                listen_address.as_deref(),
+            )
+            .unwrap_or_else(|e| fatal(&format!("{e:#}")));
             commands::node::install(
                 &info,
                 controller_info.as_ref(),
-                os_disk,
+                os_disk.as_deref().unwrap_or(""),
                 data_disk.clone(),
+                raid_disk.clone(),
+                os_partition_size,
                 join_controller,
                 *run_controller,
                 data_disk_mode,
@@ -4136,6 +4176,8 @@ async fn main() {
                 dc_id,
                 hostname.as_deref(),
                 node_id.as_deref(),
+                &listen_interface,
+                &listen_address,
                 &config_path,
             )
             .await
@@ -4828,11 +4870,55 @@ async fn main() {
         Command::Apply { file, dry_run } if commands::apply::is_multi_document(file) => {
             let documents =
                 commands::apply::read_documents(file).unwrap_or_else(|e| fatal(&format!("{e:#}")));
-            if *dry_run {
+            let classified = commands::apply::classify_documents(&documents)
+                .unwrap_or_else(|e| fatal(&format!("{e:#}")));
+            let local = classified.iter().filter(|d| d.local.is_some()).count();
+            if local == 0 {
+                if *dry_run {
+                    commands::apply::print_documents(&documents)
+                } else {
+                    let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+                    commands::apply::apply_documents(&info, &documents).await
+                }
+            } else if local != classified.len() {
+                fatal(
+                    "this file mixes Cluster/NodeInstall with controller resources; \
+                     apply the bootstrap documents from their own file",
+                )
+            } else if *dry_run {
                 commands::apply::print_documents(&documents)
             } else {
-                let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
-                commands::apply::apply_documents(&info, &documents).await
+                // Bootstrap kinds run locally: every Cluster first (PKI and context),
+                // then each NodeInstall in file order.
+                let config_path = cli
+                    .config
+                    .clone()
+                    .unwrap_or_else(config::default_config_path);
+                let mut ordered: Vec<_> = classified.iter().collect();
+                ordered
+                    .sort_by_key(|d| d.local != Some(commands::apply::LocalManifestKind::Cluster));
+                let mut outcome = Ok(());
+                for doc in ordered {
+                    outcome = match doc.local {
+                        Some(commands::apply::LocalManifestKind::Cluster) => {
+                            commands::cluster::apply_from_manifest_str(
+                                &doc.content,
+                                &config_path,
+                                false,
+                            )
+                            .await
+                        }
+                        Some(commands::apply::LocalManifestKind::NodeInstall) => {
+                            commands::node::install_from_manifest_str(&doc.content, &config_path)
+                                .await
+                        }
+                        None => unreachable!("every document is a local kind"),
+                    };
+                    if outcome.is_err() {
+                        break;
+                    }
+                }
+                outcome
             }
         }
 

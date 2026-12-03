@@ -59,6 +59,25 @@ pub fn is_local_manifest_kind(file: &str) -> Result<bool> {
     Ok(classify_manifest(file)?.local.is_some())
 }
 
+/// Classify every document of a multi-document file, so bootstrap kinds
+/// (Cluster, NodeInstall) can be applied locally rather than sent to a controller.
+pub fn classify_documents(documents: &[String]) -> Result<Vec<ClassifiedManifest>> {
+    documents
+        .iter()
+        .enumerate()
+        .map(|(index, content)| {
+            let kind = detect_manifest_kind(content)
+                .with_context(|| format!("parsing YAML document {}", index + 1))?;
+            let local = kind.as_deref().and_then(local_manifest_kind);
+            Ok(ClassifiedManifest {
+                content: content.clone(),
+                kind,
+                local,
+            })
+        })
+        .collect()
+}
+
 fn local_manifest_kind(kind: &str) -> Option<LocalManifestKind> {
     match kind.to_ascii_lowercase().as_str() {
         "cluster" => Some(LocalManifestKind::Cluster),
@@ -329,6 +348,28 @@ pub fn detect_manifest_kind(content: &str) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classify_documents_marks_cluster_and_nodeinstall_local() {
+        let documents = split_documents(
+            "kind: Cluster\nmetadata:\n  name: errepi\nspec:\n  controller: 10.10.5.2:9090\n\
+             ---\n\
+             kind: NodeInstall\nmetadata:\n  name: waw1\nspec:\n  node: 57.128.232.65:9091\n\
+             ---\n\
+             kind: Network\nmetadata:\n  name: n\n",
+        )
+        .unwrap();
+        let classified = classify_documents(&documents).unwrap();
+        let locals: Vec<_> = classified.iter().map(|d| d.local).collect();
+        assert_eq!(
+            locals,
+            vec![
+                Some(LocalManifestKind::Cluster),
+                Some(LocalManifestKind::NodeInstall),
+                None
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn an_unknown_kind_is_refused_before_any_connection() {
