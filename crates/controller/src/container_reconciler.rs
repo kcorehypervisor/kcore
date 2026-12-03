@@ -219,14 +219,15 @@ fn decode_hex(s: &str) -> Result<Vec<u8>, ()> {
     if !s.len().is_multiple_of(2) {
         return Err(());
     }
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let hi = (pair[0] as char).to_digit(16).ok_or(())?;
-        let lo = (pair[1] as char).to_digit(16).ok_or(())?;
-        out.push(((hi << 4) | lo) as u8);
-    }
-    Ok(out)
+    // Length is even, so every chunk is a full pair.
+    s.as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            let hi = (pair[0] as char).to_digit(16).ok_or(())?;
+            let lo = (pair[1] as char).to_digit(16).ok_or(())?;
+            Ok(((hi << 4) | lo) as u8)
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
