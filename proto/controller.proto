@@ -34,6 +34,10 @@ service Controller {
   rpc SetWorkloadDesiredState(SetWorkloadDesiredStateRequest) returns (SetWorkloadDesiredStateResponse);
   rpc GetWorkload(GetWorkloadRequest) returns (GetWorkloadResponse);
   rpc ListWorkloads(ListWorkloadsRequest) returns (ListWorkloadsResponse);
+  rpc GetContainerLogs(GetContainerLogsRequest) returns (GetContainerLogsResponse);
+  rpc CreateRegistryCredential(CreateRegistryCredentialRequest) returns (CreateRegistryCredentialResponse);
+  rpc ListRegistryCredentials(ListRegistryCredentialsRequest) returns (ListRegistryCredentialsResponse);
+  rpc DeleteRegistryCredential(DeleteRegistryCredentialRequest) returns (DeleteRegistryCredentialResponse);
   rpc CreateNetwork(CreateNetworkRequest) returns (CreateNetworkResponse);
   rpc DeleteNetwork(DeleteNetworkRequest) returns (DeleteNetworkResponse);
   rpc ListNetworks(ListNetworksRequest) returns (ListNetworksResponse);
@@ -411,6 +415,9 @@ message HeartbeatRequest {
   // ok, or degraded when this host's own OSDs are down while the agent is up.
   string host_health = 14;
   string host_health_reason = 15;
+  // Kernel boot ID (/proc/sys/kernel/random/boot_id) so the controller can
+  // detect a host reboot and reconcile containers immediately.
+  string boot_id = 16;
 }
 
 message GpuInfo {
@@ -579,6 +586,13 @@ enum ContainerState {
   CONTAINER_STATE_ERROR = 4;
 }
 
+message ContainerVolumeMount {
+  string name = 1;
+  string mount_path = 2;
+  int64 size_bytes = 3;
+  string backend = 4; // filesystem|lvm|zfs
+}
+
 message ContainerSpec {
   string name = 1;
   string image = 2;
@@ -586,10 +600,17 @@ message ContainerSpec {
   repeated string command = 4;
   map<string, string> env = 5;
   repeated string ports = 6;
-  string storage_backend = 7; // filesystem|lvm|zfs
+  string storage_backend = 7; // legacy single-volume backend: filesystem|lvm|zfs
   int64 storage_size_bytes = 8;
   string mount_target = 9;
   WorkloadDesiredState desired_state = 10; // declarative desired state (running|stopped)
+  string restart_policy = 11; // no|on-failure|always|unless-stopped (default: always)
+  uint32 max_retries = 12;
+  repeated ContainerVolumeMount volumes = 13;
+  double cpus = 14;
+  int64 memory_bytes = 15;
+  map<string, string> labels = 16;
+  string registry_credential = 17;
 }
 
 // Reconcile action returned by idempotent Create* (upsert) RPCs.
@@ -770,6 +791,9 @@ message CreateWorkloadRequest {
   repeated string ssh_key_names = 10;
   StorageBackendType storage_backend = 11;
   int64 storage_size_bytes = 12;
+  string target_dc = 13;
+  map<string, string> node_labels = 14;
+  string anti_affinity = 15;
 }
 
 message CreateWorkloadResponse {
@@ -786,6 +810,49 @@ message DeleteWorkloadRequest {
   WorkloadKind kind = 1;
   string workload_id = 2;
   string target_node = 3;
+  bool delete_volumes = 4;
+}
+
+message GetContainerLogsRequest {
+  string name = 1;
+  uint32 tail = 2;
+}
+
+message GetContainerLogsResponse {
+  string logs = 1;
+}
+
+message RegistryCredentialInfo {
+  string name = 1;
+  string server = 2;
+  string username = 3;
+  string updated_at = 4;
+}
+
+message CreateRegistryCredentialRequest {
+  string name = 1;
+  string server = 2;
+  string username = 3;
+  string password = 4;
+}
+
+message CreateRegistryCredentialResponse {
+  RegistryCredentialInfo credential = 1;
+  ApplyAction action = 2;
+}
+
+message ListRegistryCredentialsRequest {}
+
+message ListRegistryCredentialsResponse {
+  repeated RegistryCredentialInfo credentials = 1;
+}
+
+message DeleteRegistryCredentialRequest {
+  string name = 1;
+}
+
+message DeleteRegistryCredentialResponse {
+  bool success = 1;
 }
 
 message DeleteWorkloadResponse {
@@ -819,6 +886,10 @@ message GetWorkloadResponse {
   ContainerInfo container_info = 5;
   string node_id = 6;
   string assigned_ip = 7;
+  // Container placement constraints as requested at create/update time.
+  string target_dc = 8;
+  map<string, string> node_labels = 9;
+  string anti_affinity = 10;
 }
 
 message ListWorkloadsRequest {

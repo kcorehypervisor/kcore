@@ -459,6 +459,17 @@ ALTER TABLE kubernetes_cluster_nodes DROP COLUMN upgrade_cordoned;",
         sql: "DROP TABLE IF EXISTS cluster_desired_version;",
         irreversible: false,
     },
+    SchemaDown {
+        version: 81,
+        sql: "DROP TABLE IF EXISTS registry_credentials;
+DROP INDEX IF EXISTS idx_workloads_kind_name;
+ALTER TABLE workloads DROP COLUMN spec_json;
+ALTER TABLE workloads DROP COLUMN spec_hash;
+ALTER TABLE workloads DROP COLUMN generation;
+ALTER TABLE workloads DROP COLUMN placement_json;
+ALTER TABLE nodes DROP COLUMN boot_id;",
+        irreversible: false,
+    },
 ];
 
 #[cfg(test)]

@@ -64,7 +64,7 @@ pub fn node_status_after_register(existing_status: Option<&str>, approval_status
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NodeRow {
     pub id: String,
     pub hostname: String,
@@ -239,7 +239,7 @@ pub struct VmNicRow {
     pub ip_address: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct WorkloadRow {
     pub id: String,
     pub name: String,
@@ -253,6 +253,19 @@ pub struct WorkloadRow {
     pub storage_backend: String,
     pub storage_size_bytes: i64,
     pub created_at: String,
+    pub spec_json: String,
+    pub spec_hash: String,
+    pub generation: i64,
+    pub placement_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegistryCredentialRow {
+    pub name: String,
+    pub server: String,
+    pub username: String,
+    pub secret_ct: String,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone)]
@@ -960,8 +973,25 @@ pub struct CrlStateRow {
     pub issuer_fingerprint: String,
 }
 
+/// Replication event to append in the same transaction as a domain mutation:
+/// `(event_type, resource_key, payload)`.
+pub type OutboxEvent<'a> = (&'a str, &'a str, &'a [u8]);
+
+fn insert_outbox_on(
+    conn: &Connection,
+    event: Option<OutboxEvent<'_>>,
+) -> Result<(), rusqlite::Error> {
+    if let Some((event_type, resource_key, payload)) = event {
+        conn.execute(
+            "INSERT INTO replication_outbox (event_type, resource_key, payload) VALUES (?1, ?2, ?3)",
+            params![event_type, resource_key, payload],
+        )?;
+    }
+    Ok(())
+}
+
 /// Schema version written by [`Database::migrate`].
-pub const SCHEMA_VERSION: i32 = 80;
+pub const SCHEMA_VERSION: i32 = 81;
 
 /// Oldest schema a previous controller binary can still open after this release.
 /// Versions 57 and 59 only add `node_host_status`. Version 58 is unused so a
@@ -2716,6 +2746,62 @@ impl Database {
             )?;
         }
 
+        if version < 81 {
+            add_column_if_missing(&conn, "workloads", "spec_json", "TEXT NOT NULL DEFAULT ''")?;
+            add_column_if_missing(&conn, "workloads", "spec_hash", "TEXT NOT NULL DEFAULT ''")?;
+            add_column_if_missing(
+                &conn,
+                "workloads",
+                "generation",
+                "INTEGER NOT NULL DEFAULT 1",
+            )?;
+            add_column_if_missing(
+                &conn,
+                "workloads",
+                "placement_json",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            add_column_if_missing(&conn, "nodes", "boot_id", "TEXT NOT NULL DEFAULT ''")?;
+            // Earlier schemas allowed duplicate (kind, name) rows. Refuse the
+            // upgrade with an actionable report instead of letting the unique
+            // index creation abort with an opaque constraint error.
+            let duplicates: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT kind, name, group_concat(id, ', ')
+                     FROM workloads
+                     GROUP BY kind, name
+                     HAVING COUNT(*) > 1
+                     ORDER BY kind, name",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok(format!(
+                        "kind={} name={} ids=[{}]",
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?
+                    ))
+                })?;
+                rows.collect::<Result<_, _>>()?
+            };
+            if !duplicates.is_empty() {
+                anyhow::bail!(
+                    "schema v81 cannot enforce unique workload names: rename or delete \
+                     all but one row for each of these (kind, name) pairs, then restart: {}",
+                    duplicates.join("; ")
+                );
+            }
+            conn.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_workloads_kind_name ON workloads(kind, name);
+                 CREATE TABLE IF NOT EXISTS registry_credentials (
+                    name TEXT PRIMARY KEY,
+                    server TEXT NOT NULL,
+                    username TEXT NOT NULL,
+                    secret_ct TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+                 );",
+            )?;
+        }
+
         const CURRENT_VERSION: i32 = SCHEMA_VERSION;
         if version < CURRENT_VERSION {
             conn.execute("DELETE FROM schema_version", [])?;
@@ -4077,11 +4163,19 @@ impl Database {
         &self,
     ) -> Result<std::collections::HashMap<String, Vec<String>>, rusqlite::Error> {
         let conn = self.lock_conn()?;
+        // VM and container placements share the same anti-affinity namespace:
+        // a group occupied by either kind excludes the node for both.
         let mut stmt = conn.prepare(
             "SELECT v.node_id, p.anti_affinity
              FROM vm_placement p
              JOIN vms v ON v.id = p.vm_id
-             WHERE p.anti_affinity != ''",
+             WHERE p.anti_affinity != ''
+             UNION ALL
+             SELECT w.node_id, json_extract(w.placement_json, '$.antiAffinity')
+             FROM workloads w
+             WHERE w.kind = 'container'
+               AND json_extract(w.placement_json, '$.antiAffinity') IS NOT NULL
+               AND json_extract(w.placement_json, '$.antiAffinity') != ''",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -4152,12 +4246,39 @@ impl Database {
     }
 
     pub fn upsert_workload(&self, workload: &WorkloadRow) -> Result<(), rusqlite::Error> {
-        let conn = self.lock_conn()?;
+        self.upsert_workload_with_outbox(workload, None)
+    }
+
+    /// Upsert a workload row and, in the same transaction, append an optional
+    /// replication outbox event. The domain row and its HA event land together
+    /// or not at all.
+    pub fn upsert_workload_with_outbox(
+        &self,
+        workload: &WorkloadRow,
+        outbox: Option<OutboxEvent<'_>>,
+    ) -> Result<(), rusqlite::Error> {
+        let mut guard = self.lock_conn()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::upsert_workload_sql(&tx, workload)?;
+        insert_outbox_on(&tx, outbox)?;
+        tx.commit()
+    }
+
+    fn upsert_workload_sql(
+        conn: &Connection,
+        workload: &WorkloadRow,
+    ) -> Result<(), rusqlite::Error> {
+        let gen = if workload.generation <= 0 {
+            1
+        } else {
+            workload.generation
+        };
         conn.execute(
             "INSERT INTO workloads (
                 id, name, kind, node_id, runtime_state, desired_state, vm_id, container_image,
-                network, storage_backend, storage_size_bytes, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, datetime('now'))
+                network, storage_backend, storage_size_bytes, created_at,
+                spec_json, spec_hash, generation, placement_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, datetime('now'), ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name,
                 kind=excluded.kind,
@@ -4168,7 +4289,11 @@ impl Database {
                 container_image=excluded.container_image,
                 network=excluded.network,
                 storage_backend=excluded.storage_backend,
-                storage_size_bytes=excluded.storage_size_bytes",
+                storage_size_bytes=excluded.storage_size_bytes,
+                spec_json=excluded.spec_json,
+                spec_hash=excluded.spec_hash,
+                generation=excluded.generation,
+                placement_json=excluded.placement_json",
             params![
                 workload.id,
                 workload.name,
@@ -4181,6 +4306,10 @@ impl Database {
                 workload.network,
                 workload.storage_backend,
                 workload.storage_size_bytes,
+                workload.spec_json,
+                workload.spec_hash,
+                gen,
+                workload.placement_json,
             ],
         )?;
         Ok(())
@@ -4192,7 +4321,9 @@ impl Database {
     ) -> Result<Option<WorkloadRow>, rusqlite::Error> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id, name, kind, node_id, runtime_state, desired_state, vm_id, container_image, network, storage_backend, storage_size_bytes, created_at
+            "SELECT id, name, kind, node_id, runtime_state, desired_state, vm_id, container_image,
+                    network, storage_backend, storage_size_bytes, created_at,
+                    spec_json, spec_hash, generation, placement_json
              FROM workloads
              WHERE id = ?1 OR name = ?1
              LIMIT 1",
@@ -4210,7 +4341,9 @@ impl Database {
         match (kind_filter, node_filter) {
             (Some(kind), Some(node)) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, name, kind, node_id, runtime_state, desired_state, vm_id, container_image, network, storage_backend, storage_size_bytes, created_at
+                    "SELECT id, name, kind, node_id, runtime_state, desired_state, vm_id, container_image,
+                            network, storage_backend, storage_size_bytes, created_at,
+                            spec_json, spec_hash, generation, placement_json
                      FROM workloads
                      WHERE kind = ?1 AND node_id = ?2
                      ORDER BY created_at ASC",
@@ -4220,7 +4353,9 @@ impl Database {
             }
             (Some(kind), None) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, name, kind, node_id, runtime_state, desired_state, vm_id, container_image, network, storage_backend, storage_size_bytes, created_at
+                    "SELECT id, name, kind, node_id, runtime_state, desired_state, vm_id, container_image,
+                            network, storage_backend, storage_size_bytes, created_at,
+                            spec_json, spec_hash, generation, placement_json
                      FROM workloads
                      WHERE kind = ?1
                      ORDER BY created_at ASC",
@@ -4230,7 +4365,9 @@ impl Database {
             }
             (None, Some(node)) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, name, kind, node_id, runtime_state, desired_state, vm_id, container_image, network, storage_backend, storage_size_bytes, created_at
+                    "SELECT id, name, kind, node_id, runtime_state, desired_state, vm_id, container_image,
+                            network, storage_backend, storage_size_bytes, created_at,
+                            spec_json, spec_hash, generation, placement_json
                      FROM workloads
                      WHERE node_id = ?1
                      ORDER BY created_at ASC",
@@ -4240,7 +4377,9 @@ impl Database {
             }
             (None, None) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, name, kind, node_id, runtime_state, desired_state, vm_id, container_image, network, storage_backend, storage_size_bytes, created_at
+                    "SELECT id, name, kind, node_id, runtime_state, desired_state, vm_id, container_image,
+                            network, storage_backend, storage_size_bytes, created_at,
+                            spec_json, spec_hash, generation, placement_json
                      FROM workloads
                      ORDER BY created_at ASC",
                 )?;
@@ -4250,42 +4389,241 @@ impl Database {
         }
     }
 
+    /// Look up a workload of one kind by id or name. The kind is always part of
+    /// the predicate, so a VM and a container sharing a name never alias. An
+    /// exact id match wins over a name match.
+    pub fn get_workload_of_kind(
+        &self,
+        kind: &str,
+        id_or_name: &str,
+    ) -> Result<Option<WorkloadRow>, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, kind, node_id, runtime_state, desired_state, vm_id, container_image,
+                    network, storage_backend, storage_size_bytes, created_at,
+                    spec_json, spec_hash, generation, placement_json
+             FROM workloads
+             WHERE kind = ?1 AND (id = ?2 OR name = ?2)
+             ORDER BY (id = ?2) DESC
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![kind, id_or_name], row_to_workload)?;
+        rows.next().transpose()
+    }
+
+    /// Set the observed runtime state of one workload, keyed by kind and id.
     pub fn update_workload_runtime_state(
         &self,
-        id_or_name: &str,
+        kind: &str,
+        id: &str,
         runtime_state: &str,
     ) -> Result<bool, rusqlite::Error> {
         let conn = self.lock_conn()?;
         let rows = conn.execute(
             "UPDATE workloads
-             SET runtime_state = ?2
-             WHERE id = ?1 OR name = ?1",
-            params![id_or_name, runtime_state],
+             SET runtime_state = ?3
+             WHERE kind = ?1 AND id = ?2",
+            params![kind, id, runtime_state],
         )?;
         Ok(rows > 0)
     }
 
+    /// Set the observed runtime state of a container, keyed by its node and
+    /// name. Runtime state is node-local observation and is not replicated.
+    pub fn update_container_runtime_state_on_node(
+        &self,
+        node_id: &str,
+        name: &str,
+        runtime_state: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let rows = conn.execute(
+            "UPDATE workloads
+             SET runtime_state = ?3
+             WHERE kind = 'container' AND node_id = ?1 AND name = ?2",
+            params![node_id, name, runtime_state],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Record a node boot-id report. Returns `true` only when a previously
+    /// known, non-empty boot id changed to a different non-empty one, which is
+    /// a real reboot. The first report and repeated reports return `false`.
+    pub fn update_node_boot_id(
+        &self,
+        node_id: &str,
+        boot_id: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let prev: Option<String> = conn
+            .query_row(
+                "SELECT boot_id FROM nodes WHERE id = ?1",
+                params![node_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if boot_id.is_empty() {
+            return Ok(false);
+        }
+        conn.execute(
+            "UPDATE nodes SET boot_id = ?2 WHERE id = ?1",
+            params![node_id, boot_id],
+        )?;
+        Ok(matches!(prev, Some(p) if !p.is_empty() && p != boot_id))
+    }
+
+    pub fn upsert_registry_credential(
+        &self,
+        name: &str,
+        server: &str,
+        username: &str,
+        secret_ct: &str,
+    ) -> Result<RegistryCredentialRow, rusqlite::Error> {
+        self.upsert_registry_credential_with_outbox(name, server, username, secret_ct, None)
+    }
+
+    /// Upsert a registry credential and append an optional replication event in
+    /// one transaction, so a local secret change can never land without its
+    /// HA event (or the reverse).
+    pub fn upsert_registry_credential_with_outbox(
+        &self,
+        name: &str,
+        server: &str,
+        username: &str,
+        secret_ct: &str,
+        outbox: Option<OutboxEvent<'_>>,
+    ) -> Result<RegistryCredentialRow, rusqlite::Error> {
+        let mut guard = self.lock_conn()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO registry_credentials (name, server, username, secret_ct, updated_at)
+             VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+             ON CONFLICT(name) DO UPDATE SET
+                server=excluded.server,
+                username=excluded.username,
+                secret_ct=excluded.secret_ct,
+                updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')",
+            params![name, server, username, secret_ct],
+        )?;
+        let row = tx.query_row(
+            "SELECT name, server, username, secret_ct, updated_at
+             FROM registry_credentials WHERE name = ?1",
+            params![name],
+            |row| {
+                Ok(RegistryCredentialRow {
+                    name: row.get(0)?,
+                    server: row.get(1)?,
+                    username: row.get(2)?,
+                    secret_ct: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            },
+        )?;
+        insert_outbox_on(&tx, outbox)?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    pub fn get_registry_credential(
+        &self,
+        name: &str,
+    ) -> Result<Option<RegistryCredentialRow>, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT name, server, username, secret_ct, updated_at
+             FROM registry_credentials WHERE name = ?1",
+            params![name],
+            |row| {
+                Ok(RegistryCredentialRow {
+                    name: row.get(0)?,
+                    server: row.get(1)?,
+                    username: row.get(2)?,
+                    secret_ct: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    pub fn list_registry_credentials(&self) -> Result<Vec<RegistryCredentialRow>, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT name, server, username, secret_ct, updated_at
+             FROM registry_credentials ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(RegistryCredentialRow {
+                name: row.get(0)?,
+                server: row.get(1)?,
+                username: row.get(2)?,
+                secret_ct: row.get(3)?,
+                updated_at: row.get(4)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn delete_registry_credential(&self, name: &str) -> Result<bool, rusqlite::Error> {
+        self.delete_registry_credential_with_outbox(name, None)
+    }
+
+    /// Delete a registry credential and append an optional replication event in
+    /// one transaction. The event is written only when a row was removed.
+    pub fn delete_registry_credential_with_outbox(
+        &self,
+        name: &str,
+        outbox: Option<OutboxEvent<'_>>,
+    ) -> Result<bool, rusqlite::Error> {
+        let mut guard = self.lock_conn()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows = tx.execute(
+            "DELETE FROM registry_credentials WHERE name = ?1",
+            params![name],
+        )?;
+        if rows > 0 {
+            insert_outbox_on(&tx, outbox)?;
+        }
+        tx.commit()?;
+        Ok(rows > 0)
+    }
+
+    /// Set the desired state of one workload of the given kind and id.
     pub fn update_workload_desired_state(
         &self,
-        id_or_name: &str,
+        kind: &str,
+        id: &str,
         desired_state: &str,
     ) -> Result<bool, rusqlite::Error> {
         let conn = self.lock_conn()?;
         let rows = conn.execute(
             "UPDATE workloads
-             SET desired_state = ?2
-             WHERE id = ?1 OR name = ?1",
-            params![id_or_name, desired_state],
+             SET desired_state = ?3
+             WHERE kind = ?1 AND id = ?2",
+            params![kind, id, desired_state],
         )?;
         Ok(rows > 0)
     }
 
-    pub fn delete_workload_by_id_or_name(&self, id_or_name: &str) -> Result<bool, rusqlite::Error> {
-        let conn = self.lock_conn()?;
-        let rows = conn.execute(
-            "DELETE FROM workloads WHERE id = ?1 OR name = ?1",
-            params![id_or_name],
+    /// Delete one workload of the given kind and id, and append an optional
+    /// replication event in the same transaction. The id is the already
+    /// resolved primary key, never a name that could match several rows.
+    pub fn delete_workload_with_outbox(
+        &self,
+        kind: &str,
+        id: &str,
+        outbox: Option<OutboxEvent<'_>>,
+    ) -> Result<bool, rusqlite::Error> {
+        let mut guard = self.lock_conn()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows = tx.execute(
+            "DELETE FROM workloads WHERE kind = ?1 AND id = ?2",
+            params![kind, id],
         )?;
+        if rows > 0 {
+            insert_outbox_on(&tx, outbox)?;
+        }
+        tx.commit()?;
         Ok(rows > 0)
     }
 
@@ -9655,6 +9993,10 @@ fn row_to_workload(row: &rusqlite::Row) -> Result<WorkloadRow, rusqlite::Error> 
         storage_backend: row.get(9)?,
         storage_size_bytes: row.get(10)?,
         created_at: row.get(11)?,
+        spec_json: row.get(12).unwrap_or_default(),
+        spec_hash: row.get(13).unwrap_or_default(),
+        generation: row.get(14).unwrap_or(1),
+        placement_json: row.get(15).unwrap_or_default(),
     })
 }
 
@@ -9838,6 +10180,7 @@ mod tests {
             storage_backend: "filesystem".to_string(),
             storage_size_bytes: 1024,
             created_at: String::new(),
+            ..Default::default()
         }
     }
 
@@ -10360,18 +10703,134 @@ mod tests {
         assert_eq!(listed.len(), 1);
 
         assert!(db
-            .update_workload_runtime_state(&wl.id, "stopped")
+            .update_workload_runtime_state("container", &wl.id, "stopped")
             .expect("update state"));
         assert!(db
-            .update_workload_desired_state(&wl.id, "stopped")
+            .update_workload_desired_state("container", &wl.id, "stopped")
             .expect("update desired"));
         wl = db.get_workload(&wl.id).expect("reload").expect("exists");
         assert_eq!(wl.runtime_state, "stopped");
         assert_eq!(wl.desired_state, "stopped");
 
         assert!(db
-            .delete_workload_by_id_or_name(&wl.id)
+            .delete_workload_with_outbox("container", &wl.id, None)
             .expect("delete workload"));
+    }
+
+    #[test]
+    fn boot_id_change_is_only_reported_on_a_real_transition() {
+        let db = Database::open(":memory:").expect("open db");
+        let node = test_node();
+        db.upsert_node(&node).expect("insert node");
+        assert!(
+            !db.update_node_boot_id(&node.id, "boot-1")
+                .expect("first report"),
+            "first report is not a reboot"
+        );
+        assert!(
+            !db.update_node_boot_id(&node.id, "boot-1").expect("repeat"),
+            "identical boot id is not a reboot"
+        );
+        assert!(
+            db.update_node_boot_id(&node.id, "boot-2").expect("reboot"),
+            "changed boot id is a reboot"
+        );
+        assert!(
+            !db.update_node_boot_id(&node.id, "").expect("empty"),
+            "empty boot id is ignored"
+        );
+    }
+
+    #[test]
+    fn get_workload_of_kind_does_not_alias_across_kinds() {
+        let db = Database::open(":memory:").expect("open db");
+        let node = test_node();
+        db.upsert_node(&node).expect("insert node");
+        let mut container = test_workload(&node.id);
+        container.name = "shared".into();
+        container.id = "ctr-shared".into();
+        db.upsert_workload(&container).expect("container");
+        let mut vm = test_workload(&node.id);
+        vm.kind = "vm".into();
+        vm.name = "shared".into();
+        vm.id = "vm-shared".into();
+        vm.container_image = String::new();
+        db.upsert_workload(&vm).expect("vm");
+        let got = db
+            .get_workload_of_kind("container", "shared")
+            .expect("get")
+            .expect("present");
+        assert_eq!(got.id, "ctr-shared");
+        let got = db
+            .get_workload_of_kind("vm", "shared")
+            .expect("get")
+            .expect("present");
+        assert_eq!(got.id, "vm-shared");
+        assert!(db
+            .delete_workload_with_outbox("container", "ctr-shared", None)
+            .expect("delete container"));
+        assert!(db
+            .get_workload_of_kind("vm", "shared")
+            .expect("get")
+            .is_some());
+    }
+
+    #[test]
+    fn anti_affinity_groups_include_container_placement() {
+        let db = Database::open(":memory:").expect("open db");
+        let node = test_node();
+        db.upsert_node(&node).expect("insert node");
+        let mut wl = test_workload(&node.id);
+        wl.placement_json = r#"{"antiAffinity":"web"}"#.into();
+        db.upsert_workload(&wl).expect("upsert");
+        let groups = db.anti_affinity_groups_by_node().expect("groups");
+        assert_eq!(
+            groups.get(&node.id).cloned().unwrap_or_default(),
+            vec!["web".to_string()]
+        );
+    }
+
+    #[test]
+    fn schema_v81_refuses_duplicate_workload_names_with_an_actionable_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dup.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_version (version INTEGER NOT NULL);
+                 INSERT INTO schema_version(version) VALUES (80);
+                 CREATE TABLE nodes (
+                    id TEXT PRIMARY KEY, hostname TEXT NOT NULL, address TEXT NOT NULL,
+                    cpu_cores INTEGER NOT NULL, memory_bytes INTEGER NOT NULL,
+                    status TEXT NOT NULL, last_heartbeat TEXT NOT NULL DEFAULT '',
+                    gateway_interface TEXT NOT NULL DEFAULT '',
+                    cpu_used INTEGER NOT NULL DEFAULT 0, memory_used INTEGER NOT NULL DEFAULT 0,
+                    storage_backend TEXT NOT NULL DEFAULT '', disable_vxlan INTEGER NOT NULL DEFAULT 0,
+                    approval_status TEXT NOT NULL DEFAULT 'approved',
+                    cert_expiry_days INTEGER NOT NULL DEFAULT 0,
+                    luks_method TEXT NOT NULL DEFAULT '', dc_id TEXT NOT NULL DEFAULT ''
+                 );
+                 CREATE TABLE workloads (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL,
+                    node_id TEXT NOT NULL, runtime_state TEXT NOT NULL,
+                    desired_state TEXT NOT NULL, vm_id TEXT NOT NULL DEFAULT '',
+                    container_image TEXT NOT NULL DEFAULT '', network TEXT NOT NULL DEFAULT '',
+                    storage_backend TEXT NOT NULL DEFAULT '', storage_size_bytes INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL DEFAULT ''
+                 );
+                 INSERT INTO nodes(id, hostname, address, cpu_cores, memory_bytes, status)
+                 VALUES ('n1','n1','127.0.0.1:1',4,1024,'ready');
+                 INSERT INTO workloads(id, name, kind, node_id, runtime_state, desired_state)
+                 VALUES ('a','dup','container','n1','running','running'),
+                        ('b','dup','container','n1','running','running');",
+            )
+            .unwrap();
+        }
+        let err =
+            Database::open(path.to_str().unwrap()).expect_err("duplicate names must abort v81");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unique workload names"), "{msg}");
+        assert!(msg.contains("dup"), "{msg}");
     }
 
     #[test]

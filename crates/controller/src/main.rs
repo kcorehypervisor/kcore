@@ -20,6 +20,7 @@ mod cluster_update_spec;
 mod cluster_version;
 mod cluster_version_reconciler;
 mod config;
+mod container_reconciler;
 mod crypto_profile;
 mod db;
 mod disk_reconciler;
@@ -258,6 +259,26 @@ async fn main() -> anyhow::Result<()> {
     );
     snapshot_policy_reconciler::spawn_snapshot_policy_reconciler(database.clone(), clients.clone());
     vm_operation_reconciler::spawn_vm_operation_reconciler(database.clone(), clients.clone());
+    let secrets_key = container_reconciler::SecretsKeyStore::default();
+    match secrets_key.load() {
+        Ok(_) => info!(
+            path = %secrets_key.path().display(),
+            "cluster secrets key loaded for registry credentials"
+        ),
+        Err(e) => warn!(
+            path = %secrets_key.path().display(),
+            error = %e,
+            "cluster secrets key missing: registry credentials and private pulls will fail until \
+             kctl cluster distribute-secrets-key installs the shared key"
+        ),
+    }
+    let container_reconcile_trigger = Arc::new(tokio::sync::Notify::new());
+    container_reconciler::spawn_container_reconciler(
+        database.clone(),
+        clients.clone(),
+        secrets_key,
+        container_reconcile_trigger.clone(),
+    );
 
     tokio::spawn(kubernetes_orchestrator::start_kubernetes_orchestrator(
         database.clone(),
@@ -436,7 +457,8 @@ async fn main() -> anyhow::Result<()> {
             revocation: revocation.clone(),
             rotation: cfg.cert_rotation.clone(),
             pki: cfg.pki.clone(),
-        });
+        })
+        .with_container_reconcile_trigger(container_reconcile_trigger.clone());
         if let Some(tls) = cfg.tls.as_ref() {
             svc = svc.with_tls_paths(grpc::TlsPaths {
                 cert_file: tls.cert_file.clone(),

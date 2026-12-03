@@ -144,6 +144,7 @@ in
     ./ch-vm
     ./kcore-branding.nix
     ./kcore-ceph.nix
+    ./kcore-containers.nix
     ./kcore-ingress.nix
     ./kcore-metrics.nix
     ./kcore-postgresql-cluster.nix

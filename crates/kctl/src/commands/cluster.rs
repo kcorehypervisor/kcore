@@ -325,6 +325,72 @@ fn certs_complete(certs_dir: &Path) -> bool {
     .all(|name| certs_dir.join(name).is_file())
 }
 
+/// Load or create the 32-byte cluster secrets key (`secrets.key`, 64 hex chars,
+/// mode 0600) in `certs_dir`. Never overwrites an existing key.
+pub fn ensure_secrets_key(certs_dir: &Path) -> Result<String> {
+    let key_path = certs_dir.join("secrets.key");
+    if key_path.is_file() {
+        let existing = std::fs::read_to_string(&key_path)
+            .with_context(|| format!("reading {}", key_path.display()))?;
+        let trimmed = existing.trim().to_string();
+        if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Ok(trimmed);
+        }
+        bail!(
+            "{} exists but is not a valid 64-char hex key",
+            key_path.display()
+        );
+    }
+    std::fs::create_dir_all(certs_dir)
+        .with_context(|| format!("creating {}", certs_dir.display()))?;
+    let mut raw = [0u8; 32];
+    let mut urandom = std::fs::File::open("/dev/urandom").context("opening /dev/urandom")?;
+    std::io::Read::read_exact(&mut urandom, &mut raw).context("reading random key bytes")?;
+    let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::write(&key_path, format!("{hex}\n"))
+        .with_context(|| format!("writing {}", key_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod {}", key_path.display()))?;
+    }
+    Ok(hex)
+}
+
+/// Distribute `certs_dir/secrets.key` to existing controller hosts over SSH
+/// (mode 0600 at `/etc/kcore/secrets.key`).
+pub fn distribute_secrets_key(certs_dir: &Path, targets: &[String]) -> Result<()> {
+    if targets.is_empty() {
+        bail!("at least one controller SSH target (e.g. root@10.0.0.10) is required");
+    }
+    let hex = ensure_secrets_key(certs_dir)?;
+    for target in targets {
+        let mut child = std::process::Command::new("ssh")
+            .args([
+                target.as_str(),
+                "mkdir -p /etc/kcore && install -m 0600 -o root -g root /dev/stdin /etc/kcore/secrets.key",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .with_context(|| format!("spawning ssh to {target}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            stdin
+                .write_all(format!("{hex}\n").as_bytes())
+                .with_context(|| format!("writing secrets key to {target}"))?;
+        }
+        let status = child
+            .wait()
+            .with_context(|| format!("waiting for ssh to {target}"))?;
+        if !status.success() {
+            bail!("failed to distribute secrets.key to {target} (exit {status})");
+        }
+        println!("Installed /etc/kcore/secrets.key on {target}");
+    }
+    Ok(())
+}
+
 /// Load existing PKI when complete; create when missing. Never regenerates.
 fn ensure_pki(
     config_path: &Path,
@@ -333,6 +399,7 @@ fn ensure_pki(
     context_name: &str,
 ) -> Result<()> {
     if certs_complete(certs_dir) {
+        ensure_secrets_key(certs_dir)?;
         ensure_context(config_path, controller, certs_dir, context_name)?;
         println!("Cluster PKI unchanged in {}", certs_dir.display());
         return Ok(());
@@ -649,6 +716,15 @@ pub fn create(
     cfg.current_context = Some(context_name.to_string());
     config::save_config(config_path, &cfg)?;
 
+    // Every controller must share one AES key for registry credentials. Create
+    // it with the PKI so HA peers never generate different keys later.
+    let secrets_key = ensure_secrets_key(certs_dir)?;
+    println!(
+        "Cluster secrets key: {}/secrets.key ({}…)",
+        certs_dir.display(),
+        &secrets_key[..8]
+    );
+
     println!("Cluster PKI generated in {}", pki_paths.certs_dir.display());
     println!(
         "Context '{}' saved to {} (cert data embedded inline)",
@@ -662,6 +738,9 @@ pub fn create(
     println!("Controller key: {}", pki_paths.controller_key.display());
     println!("CA certificate: {}", pki_paths.ca_cert.display());
     println!("mTLS is now the default for this context.");
+    println!(
+        "Distribute secrets.key to every controller with: kctl cluster distribute-secrets-key --ssh user@host"
+    );
     Ok(())
 }
 
@@ -703,6 +782,8 @@ mod tests {
 
         assert!(certs_dir.join("controller.crt").exists());
         assert!(certs_dir.join("controller.key").exists());
+        let secrets = std::fs::read_to_string(certs_dir.join("secrets.key")).expect("secrets.key");
+        assert_eq!(secrets.trim().len(), 64, "secrets.key must be 64 hex chars");
     }
 
     #[test]

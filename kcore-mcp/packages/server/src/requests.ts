@@ -38,6 +38,8 @@ export function buildApply(kind: ResourceKind, spec: Record<string, unknown>): R
       return [{ target: "controller", method: "createSshKey", request: sshKeyRequest(spec) }];
     case "container":
       return [{ target: "controller", method: "createWorkload", request: containerRequest(spec) }];
+    case "registry-credential":
+      return [{ target: "controller", method: "createRegistryCredential", request: registryCredentialRequest(spec) }];
     case "postgresql":
       return [{ target: "controller", method: "createPostgresql", request: postgresqlRequest(spec) }];
     case "postgresql-cluster":
@@ -130,6 +132,8 @@ export function buildRead(kind: ResourceKind, name?: string): RpcCall {
       return named
         ? { target: "controller", method: "getWorkload", request: { kind: "WORKLOAD_KIND_CONTAINER", workloadId: named } }
         : { target: "controller", method: "listWorkloads", request: { kind: "WORKLOAD_KIND_CONTAINER" } };
+    case "registry-credential":
+      return { target: "controller", method: "listRegistryCredentials", request: {} };
     case "postgresql":
       return named
         ? { target: "controller", method: "getPostgresql", request: { name: named } }
@@ -227,6 +231,8 @@ export function buildDelete(kind: ResourceKind, name: string): RpcCall {
       return { target: "controller", method: "deleteSshKey", request: { name: id } };
     case "container":
       return { target: "controller", method: "deleteWorkload", request: { kind: "WORKLOAD_KIND_CONTAINER", workloadId: id } };
+    case "registry-credential":
+      return { target: "controller", method: "deleteRegistryCredential", request: { name: id } };
     case "postgresql":
       return { target: "controller", method: "deletePostgresql", request: { name: id } };
     case "postgresql-cluster":
@@ -762,13 +768,33 @@ function sshKeyRequest(spec: Record<string, unknown>): Record<string, unknown> {
   };
 }
 
-function containerRequest(spec: Record<string, unknown>): Record<string, unknown> {
+export function containerRequest(spec: Record<string, unknown>): Record<string, unknown> {
   const env: Record<string, string> = {};
   if (spec.env && typeof spec.env === "object" && !Array.isArray(spec.env)) {
     for (const [key, value] of Object.entries(spec.env as Record<string, unknown>)) env[key] = String(value);
   }
+  const labels: Record<string, string> = {};
+  if (spec.labels && typeof spec.labels === "object" && !Array.isArray(spec.labels)) {
+    for (const [key, value] of Object.entries(spec.labels as Record<string, unknown>)) labels[key] = String(value);
+  }
+  const nodeLabels: Record<string, string> = {};
+  if (spec.nodeLabels && typeof spec.nodeLabels === "object" && !Array.isArray(spec.nodeLabels)) {
+    for (const [key, value] of Object.entries(spec.nodeLabels as Record<string, unknown>)) nodeLabels[key] = String(value);
+  }
+  const volumes = Array.isArray(spec.volumes)
+    ? (spec.volumes as Record<string, unknown>[]).map((v) => ({
+        name: assertName(required(v, "name", "volume name"), "volume name"),
+        mountPath: assertArg(required(v, "mountPath", "volume mountPath"), "volume mountPath"),
+        sizeBytes: optionalSizeBytes(v.sizeBytes, "volume sizeBytes"),
+        backend: opt(v, "backend") ?? "",
+      }))
+    : [];
   return {
     kind: "WORKLOAD_KIND_CONTAINER",
+    targetNode: opt(spec, "targetNode") ?? "",
+    targetDc: opt(spec, "targetDc") ?? "",
+    nodeLabels,
+    antiAffinity: opt(spec, "antiAffinity") ?? "",
     containerSpec: {
       name: assertName(required(spec, "name", "container name"), "container name"),
       image: assertArg(required(spec, "image", "image"), "image"),
@@ -777,7 +803,23 @@ function containerRequest(spec: Record<string, unknown>): Record<string, unknown
       env,
       ports: stringList(spec.ports),
       desiredState: desired(spec.desiredState),
+      restartPolicy: opt(spec, "restartPolicy") ?? "always",
+      maxRetries: typeof spec.maxRetries === "number" ? spec.maxRetries : 0,
+      volumes,
+      cpus: typeof spec.cpus === "number" ? spec.cpus : 0,
+      memoryBytes: optionalSizeBytes(spec.memoryBytes, "memoryBytes"),
+      labels,
+      registryCredential: opt(spec, "registryCredential") ?? "",
     },
+  };
+}
+
+export function registryCredentialRequest(spec: Record<string, unknown>): Record<string, unknown> {
+  return {
+    name: assertName(required(spec, "name", "credential name"), "credential name"),
+    server: assertArg(required(spec, "server", "registry server"), "registry server"),
+    username: assertArg(required(spec, "username", "registry username"), "registry username"),
+    password: String(required(spec, "password", "registry password")),
   };
 }
 
@@ -1139,6 +1181,14 @@ function desired(value: unknown): string {
   if (value === "stopped") return "VM_DESIRED_STATE_STOPPED";
   if (value === undefined || value === "") return "VM_DESIRED_STATE_UNSPECIFIED";
   throw new InputError("desired state must be running or stopped");
+}
+
+function optionalSizeBytes(value: unknown, label: string): string | number {
+  if (value === undefined || value === null) return 0;
+  if (typeof value !== "string" && typeof value !== "number") {
+    throw new InputError(`${label} must be a byte count or a size such as 40G`);
+  }
+  return sizeBytes(value, label);
 }
 
 function sizeBytes(value: string | number, label: string): string {

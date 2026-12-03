@@ -49,6 +49,7 @@ pub async fn create(
             ssh_key_names: Vec::new(),
             storage_backend,
             storage_size_bytes,
+            ..Default::default()
         },
         controller_proto::WorkloadKind::Container => controller_proto::CreateWorkloadRequest {
             kind: controller_proto::WorkloadKind::Container as i32,
@@ -65,6 +66,7 @@ pub async fn create(
                 storage_size_bytes: 0,
                 mount_target: String::new(),
                 desired_state: controller_proto::WorkloadDesiredState::Unspecified as i32,
+                ..Default::default()
             }),
             image_url: String::new(),
             image_sha256: String::new(),
@@ -74,6 +76,7 @@ pub async fn create(
             ssh_key_names: Vec::new(),
             storage_backend,
             storage_size_bytes,
+            ..Default::default()
         },
         controller_proto::WorkloadKind::Unspecified => unreachable!(),
     };
@@ -171,6 +174,7 @@ pub async fn delete(
             kind: kind as i32,
             workload_id: id.to_string(),
             target_node: target_node.unwrap_or_default().to_string(),
+            delete_volumes: false,
         })
         .await?;
     println!("Deleted workload {id}");

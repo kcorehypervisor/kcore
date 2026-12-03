@@ -549,6 +549,25 @@ storage:
 - `modules/ch-vm/vm-service.nix`  
   VM runtime service generation. Storage metadata is currently represented as VM config fields and can be consumed by future service-level provisioning logic.
 
+## Container Volumes
+
+Native containers (managed via `kcore-containerd` and `nerdctl`) support
+persistent node-local volumes across three storage backends:
+
+- **`filesystem`**: Stores volume data on the host filesystem with directory
+  quotas. A size/quota is **required**; requests without a quota are refused.
+- **`lvm`**: Provisions a dedicated logical volume formatted and mounted into
+  the container at `mountPath`.
+- **`zfs`**: Provisions a dedicated ZFS dataset with quota set to the requested
+  size and mounted into the container at `mountPath`.
+
+Volume lifecycle on container deletion:
+
+- `kctl delete container NAME` **keeps** the container's volumes by default so
+  data survives container replacement or image upgrades.
+- Pass `--delete-volumes` (`kctl delete container NAME --delete-volumes`) to
+  explicitly destroy the associated volumes along with the container.
+
 ## Compatibility Notes
 
 - Legacy `data_disk_mode` remains supported, but typed `storage_backend` is preferred.
