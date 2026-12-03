@@ -33,6 +33,8 @@ service NodeContainer {
   rpc DeleteContainer(DeleteContainerRequest) returns (DeleteContainerResponse);
   rpc GetContainer(GetContainerRequest) returns (GetContainerResponse);
   rpc ListContainers(ListContainersRequest) returns (ListContainersResponse);
+  rpc PullContainerImage(PullContainerImageRequest) returns (PullContainerImageResponse);
+  rpc Logs(ContainerLogsRequest) returns (ContainerLogsResponse);
 }
 
 // NodeStorage service handles volume operations
@@ -502,6 +504,19 @@ enum WorkloadDesiredState {
   WORKLOAD_DESIRED_STATE_STOPPED = 2;
 }
 
+message ContainerVolumeMount {
+  string name = 1;
+  string mount_path = 2;
+  int64 size_bytes = 3;
+  string backend = 4; // filesystem|lvm|zfs
+}
+
+message RegistryAuth {
+  string server = 1;
+  string username = 2;
+  string password = 3;
+}
+
 message ContainerSpec {
   string name = 1;
   string image = 2;
@@ -509,9 +524,16 @@ message ContainerSpec {
   repeated string command = 4;
   map<string, string> env = 5;
   repeated string ports = 6; // host:container or ip:host:container
-  string storage_backend = 7; // filesystem|lvm|zfs
+  string storage_backend = 7; // legacy single-volume backend: filesystem|lvm|zfs
   int64 storage_size_bytes = 8;
-  string mount_target = 9; // container mount point, defaults to /data
+  string mount_target = 9; // legacy single-volume mount point, defaults to /data
+  string restart_policy = 10; // no|on-failure|always|unless-stopped (default: always)
+  uint32 max_retries = 11; // max retries when restart_policy == on-failure
+  repeated ContainerVolumeMount volumes = 12;
+  double cpus = 13;
+  int64 memory_bytes = 14;
+  map<string, string> labels = 15;
+  RegistryAuth registry_auth = 16;
 }
 
 message ContainerInfo {
@@ -520,6 +542,7 @@ message ContainerInfo {
   string image = 3;
   ContainerState state = 4;
   string status = 5;
+  map<string, string> labels = 6;
 }
 
 message CreateContainerRequest {
@@ -549,6 +572,7 @@ message StopContainerResponse {
 message DeleteContainerRequest {
   string name = 1;
   bool force = 2;
+  bool delete_volumes = 3;
 }
 
 message DeleteContainerResponse {
@@ -567,6 +591,25 @@ message ListContainersRequest {}
 
 message ListContainersResponse {
   repeated ContainerInfo containers = 1;
+}
+
+message PullContainerImageRequest {
+  string image = 1;
+  RegistryAuth registry_auth = 2;
+}
+
+message PullContainerImageResponse {
+  bool success = 1;
+  string message = 2;
+}
+
+message ContainerLogsRequest {
+  string name = 1;
+  uint32 tail = 2;
+}
+
+message ContainerLogsResponse {
+  string logs = 1;
 }
 
 message WorkloadInfo {
@@ -1286,6 +1329,9 @@ message InstallToDiskRequest {
   // is added to the node and controller certificate SANs. Set both or neither.
   string listen_interface = 27;
   string listen_address = 28;
+  // Hex-encoded 32-byte cluster secrets key written to /etc/kcore/secrets.key (0600)
+  // on controllers for encrypting registry credentials.
+  string secrets_key_hex = 29;
 }
 
 enum StorageBackendType {

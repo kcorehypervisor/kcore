@@ -1,0 +1,33 @@
+kind: RegistryCredential
+metadata:
+  name: harbor-prod
+spec:
+  server: registry.example.com
+  username: robot$deploy
+  passwordFile: ./secrets/harbor.txt
+---
+kind: Container
+metadata:
+  name: api
+spec:
+  image: registry.example.com/app/api:1.4.2
+  registryCredential: harbor-prod
+  restartPolicy:
+    mode: on-failure
+    maxRetries: 10
+  targetDc: WAW1
+  antiAffinity: api
+  network: default
+  ports:
+    - "8080:8080"
+  env:
+    LOG_LEVEL: info
+  resources:
+    cpus: 2
+    memory: 1G
+  volumes:
+    - name: api-data
+      mountPath: /data
+      size: 20G
+      backend: lvm
+  desiredState: running

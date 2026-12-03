@@ -1,12 +1,14 @@
 kind: Container
 metadata:
-  name: nginx-web
+  name: nginx
 spec:
-  image: docker.io/library/nginx:latest
-  network: nat-mgmt
+  image: docker.io/library/nginx:1.27-alpine
+  restartPolicy:
+    mode: always
+  network: default
   ports:
-    - "80:80"
-    - "443:443"
-  env:
-    NGINX_HOST: example.com
-  command: []
+    - "8080:80"
+  resources:
+    cpus: 1
+    memory: 256M
+  desiredState: running

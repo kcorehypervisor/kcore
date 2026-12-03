@@ -586,6 +586,110 @@ impl Default for PkiRuntime {
     }
 }
 
+/// A container request after validation, ready to create or converge.
+struct ContainerDesired {
+    spec: crate::container_reconciler::StoredContainerSpec,
+    spec_json: String,
+    spec_hash: String,
+    desired_running: bool,
+    placement_json: String,
+    required_labels: Vec<String>,
+    anti_affinity: String,
+    target_node: String,
+    target_dc: String,
+    storage_backend: String,
+    storage_size_bytes: i64,
+    registry_auth: Option<node_proto::RegistryAuth>,
+}
+
+/// Stored placement for a container. Its shape is part of the stored row and
+/// the anti-affinity index, so it is built in exactly one place.
+fn container_placement_json(
+    target_node: &str,
+    target_dc: &str,
+    node_labels: &HashMap<String, String>,
+    anti_affinity: &str,
+) -> String {
+    let labels: std::collections::BTreeMap<&String, &String> = node_labels.iter().collect();
+    serde_json::json!({
+        "targetNode": target_node.trim(),
+        "targetDc": target_dc.trim(),
+        "nodeLabels": labels,
+        "antiAffinity": anti_affinity,
+    })
+    .to_string()
+}
+
+/// Read placement back out of a stored row for `GetWorkload`.
+fn container_placement_fields(placement_json: &str) -> (String, HashMap<String, String>, String) {
+    let value: serde_json::Value = serde_json::from_str(placement_json).unwrap_or_default();
+    let target_dc = value["targetDc"].as_str().unwrap_or_default().to_string();
+    let anti_affinity = value["antiAffinity"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let node_labels = value["nodeLabels"]
+        .as_object()
+        .map(|map| {
+            map.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    (target_dc, node_labels, anti_affinity)
+}
+
+/// The replicated body of a container workload row. Replicas rebuild the row
+/// from exactly these fields (see `apply_head_to_domain`).
+fn container_row_body(row: &WorkloadRow) -> serde_json::Value {
+    serde_json::json!({
+        "id": row.id,
+        "name": row.name,
+        "nodeId": row.node_id,
+        "runtimeState": row.runtime_state,
+        "desiredState": row.desired_state,
+        "containerImage": row.container_image,
+        "network": row.network,
+        "storageBackend": row.storage_backend,
+        "storageSizeBytes": row.storage_size_bytes,
+        "createdAt": row.created_at,
+        "specJson": row.spec_json,
+        "specHash": row.spec_hash,
+        "generation": row.generation,
+        "placementJson": row.placement_json,
+    })
+}
+
+fn container_state_from_str(state: &str) -> i32 {
+    match state {
+        "running" => controller_proto::ContainerState::Running as i32,
+        "stopped" => controller_proto::ContainerState::Stopped as i32,
+        "created" => controller_proto::ContainerState::Created as i32,
+        "error" => controller_proto::ContainerState::Error as i32,
+        _ => controller_proto::ContainerState::Unknown as i32,
+    }
+}
+
+fn container_runtime_word(state: i32) -> &'static str {
+    match controller_proto::ContainerState::try_from(state)
+        .unwrap_or(controller_proto::ContainerState::Unknown)
+    {
+        controller_proto::ContainerState::Created => "created",
+        controller_proto::ContainerState::Running => "running",
+        controller_proto::ContainerState::Stopped => "stopped",
+        controller_proto::ContainerState::Error => "error",
+        controller_proto::ContainerState::Unknown => "unknown",
+    }
+}
+
+fn running_word(running: bool) -> &'static str {
+    if running {
+        "running"
+    } else {
+        "stopped"
+    }
+}
+
 #[derive(Clone)]
 pub struct ControllerService {
     db: Database,
@@ -605,6 +709,7 @@ pub struct ControllerService {
     overcommit: crate::scheduler::Overcommit,
     failover: crate::config::FailoverConfig,
     web_consoles: WebConsoles,
+    container_reconcile_trigger: Option<Arc<tokio::sync::Notify>>,
     #[cfg(test)]
     test_push_hook: Option<PushHook>,
     #[cfg(test)]
@@ -968,6 +1073,7 @@ impl ControllerService {
             overcommit: crate::scheduler::Overcommit::default(),
             failover: crate::config::FailoverConfig::default(),
             web_consoles: WebConsoles::default(),
+            container_reconcile_trigger: None,
             #[cfg(test)]
             test_push_hook: None,
             #[cfg(test)]
@@ -1001,6 +1107,11 @@ impl ControllerService {
 
     pub fn with_webhooks(mut self, webhooks: crate::webhooks::Dispatcher) -> Self {
         self.webhooks = webhooks;
+        self
+    }
+
+    pub fn with_container_reconcile_trigger(mut self, trigger: Arc<tokio::sync::Notify>) -> Self {
+        self.container_reconcile_trigger = Some(trigger);
         self
     }
 
@@ -1156,6 +1267,7 @@ impl ControllerService {
             overcommit: crate::scheduler::Overcommit::default(),
             failover: crate::config::FailoverConfig::default(),
             web_consoles: WebConsoles::default(),
+            container_reconcile_trigger: None,
             test_push_hook: Some(hook),
             test_fence_hook: None,
             test_storage_verdict: None,
@@ -5564,6 +5676,459 @@ impl ControllerService {
             .ok_or_else(|| Status::unavailable(format!("no connection to node {address}")))
     }
 
+    /// Build the outbox envelope for one replicated event, or `None` when HA
+    /// replication is not configured.
+    fn replication_envelope(
+        &self,
+        event_type: &str,
+        resource_key: &str,
+        body: serde_json::Value,
+    ) -> Result<Option<Vec<u8>>, Status> {
+        let Some(rep) = &self.replication else {
+            return Ok(None);
+        };
+        let logical_ts_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let envelope = serde_json::json!({
+            "schemaVersion": 1,
+            "opId": Uuid::new_v4().to_string(),
+            "logicalTsUnixMs": logical_ts_unix_ms,
+            "controllerId": rep.controller_id,
+            "dcId": rep.dc_id,
+            "eventType": event_type,
+            "resourceKey": resource_key,
+            "body": body,
+        });
+        serde_json::to_vec(&envelope)
+            .map(Some)
+            .map_err(|e| Status::internal(format!("serializing replication envelope: {e}")))
+    }
+
+    /// Store a container row and its replication event in one transaction.
+    /// HA peers receive every desired-state change, and the local row never
+    /// changes without its event.
+    fn persist_container_row(
+        &self,
+        actor: &str,
+        row: &WorkloadRow,
+        audit_action: Option<&str>,
+    ) -> Result<(), Status> {
+        let resource_key = format!("workload:container:{}", row.name);
+        let payload = self.replication_envelope(
+            "workload.container.upsert",
+            &resource_key,
+            container_row_body(row),
+        )?;
+        self.db
+            .upsert_workload_with_outbox(
+                row,
+                payload
+                    .as_deref()
+                    .map(|p| ("workload.container.upsert", resource_key.as_str(), p)),
+            )
+            .map_err(|e| Status::internal(format!("storing container workload: {e}")))?;
+        if let Some(action) = audit_action {
+            self.record_audit(actor, action, &format!("workload/{}", row.id), "");
+        }
+        Ok(())
+    }
+
+    /// Delete a container row and append its replication event atomically.
+    fn persist_container_deletion(&self, actor: &str, row: &WorkloadRow) -> Result<(), Status> {
+        let resource_key = format!("workload:container:{}", row.name);
+        let payload = self.replication_envelope(
+            "workload.container.delete",
+            &resource_key,
+            serde_json::json!({ "id": row.id, "name": row.name, "nodeId": row.node_id }),
+        )?;
+        self.db
+            .delete_workload_with_outbox(
+                "container",
+                &row.id,
+                payload
+                    .as_deref()
+                    .map(|p| ("workload.container.delete", resource_key.as_str(), p)),
+            )
+            .map_err(|e| Status::internal(format!("deleting container workload: {e}")))?;
+        self.record_audit(actor, "DeleteWorkload", &format!("workload/{}", row.id), "");
+        Ok(())
+    }
+
+    /// Pull an image on the node. Callers run this before touching a running
+    /// container, so a failed pull leaves the current workload in place.
+    async fn pull_container_image_on_node(
+        &self,
+        node: &NodeRow,
+        image: &str,
+        auth: Option<node_proto::RegistryAuth>,
+    ) -> Result<(), Status> {
+        let mut client = self
+            .ensure_container_client_for_address(&node.address)
+            .await?;
+        let resp = client
+            .pull_container_image(node_proto::PullContainerImageRequest {
+                image: image.to_string(),
+                registry_auth: auth,
+            })
+            .await
+            .map_err(|e| Status::unavailable(format!("pulling {image} on node {}: {e}", node.id)))?
+            .into_inner();
+        if resp.success {
+            Ok(())
+        } else {
+            Err(Status::failed_precondition(format!(
+                "pulling {image} on node {}: {}",
+                node.id, resp.message
+            )))
+        }
+    }
+
+    /// Validate a container request and resolve everything it needs before any
+    /// node is contacted: spec, placement, and registry credential.
+    fn prepare_container_desired(
+        &self,
+        req: &controller_proto::CreateWorkloadRequest,
+    ) -> Result<ContainerDesired, Status> {
+        let spec = req.container_spec.as_ref().ok_or_else(|| {
+            Status::invalid_argument("container_spec is required for container workload")
+        })?;
+        if spec.name.trim().is_empty() || spec.image.trim().is_empty() {
+            return Err(Status::invalid_argument(
+                "container_spec.name and container_spec.image are required",
+            ));
+        }
+        let stored = crate::container_reconciler::StoredContainerSpec::from_proto(spec);
+        let spec_json = serde_json::to_string(&stored)
+            .map_err(|e| Status::internal(format!("serializing container spec: {e}")))?;
+        let spec_hash = stored.compute_hash();
+        let desired_running = !matches!(
+            controller_proto::WorkloadDesiredState::try_from(spec.desired_state)
+                .unwrap_or(controller_proto::WorkloadDesiredState::Unspecified),
+            controller_proto::WorkloadDesiredState::Stopped,
+        );
+        let anti_affinity = crate::scheduler::normalize_anti_affinity(&req.anti_affinity)
+            .map_err(Status::invalid_argument)?;
+        let placement_json = container_placement_json(
+            &req.target_node,
+            &req.target_dc,
+            &req.node_labels,
+            &anti_affinity,
+        );
+        let mut required_labels: Vec<String> = req
+            .node_labels
+            .iter()
+            .map(|(k, v)| {
+                if v.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{k}={v}")
+                }
+            })
+            .collect();
+        required_labels.sort();
+        let storage_backend = normalize_storage_backend(req.storage_backend, false)?;
+        let registry_auth = crate::container_reconciler::resolve_registry_auth(
+            &self.db,
+            &crate::container_reconciler::SecretsKeyStore::default(),
+            &stored.registry_credential,
+        )
+        .map_err(Status::failed_precondition)?;
+        Ok(ContainerDesired {
+            spec: stored,
+            spec_json,
+            spec_hash,
+            desired_running,
+            placement_json,
+            required_labels,
+            anti_affinity,
+            target_node: req.target_node.trim().to_string(),
+            target_dc: req.target_dc.trim().to_string(),
+            storage_backend,
+            storage_size_bytes: req.storage_size_bytes.max(0),
+            registry_auth,
+        })
+    }
+
+    /// Update an existing container. Placement is immutable. A spec change
+    /// pulls the new image before the old container is removed, and records
+    /// the new spec before recreating it, so the reconciler converges even if
+    /// the recreate fails. Desired state is stored before any node call.
+    async fn apply_container_update(
+        &self,
+        actor: &str,
+        existing: WorkloadRow,
+        d: ContainerDesired,
+    ) -> Result<Response<controller_proto::CreateWorkloadResponse>, Status> {
+        if existing.placement_json != d.placement_json {
+            return Err(Status::failed_precondition(format!(
+                "container '{}' placement is immutable: target_node, target_dc, node_labels and \
+                 anti_affinity cannot change in place; delete and recreate the container to move it",
+                existing.name
+            )));
+        }
+        let desired_state = running_word(d.desired_running);
+        let spec_changed = existing.spec_hash != d.spec_hash;
+        let state_changed = existing.desired_state != desired_state;
+        if !spec_changed && !state_changed {
+            return Ok(Response::new(controller_proto::CreateWorkloadResponse {
+                kind: controller_proto::WorkloadKind::Container as i32,
+                workload_id: existing.id,
+                node_id: existing.node_id,
+                vm_state: controller_proto::VmState::Unknown as i32,
+                container_state: container_state_from_str(&existing.runtime_state),
+                action: controller_proto::ApplyAction::Unchanged as i32,
+                changed_fields: Vec::new(),
+            }));
+        }
+        let mut changed_fields = Vec::new();
+        if spec_changed {
+            changed_fields.push("spec".to_string());
+        }
+        if state_changed {
+            changed_fields.push("desired_state".to_string());
+        }
+
+        let node = self
+            .db
+            .get_node(&existing.node_id)
+            .map_err(|e| Status::internal(format!("fetching node: {e}")))?
+            .ok_or_else(|| Status::not_found("assigned node not found"))?;
+        let mut client = self
+            .ensure_container_client_for_address(&node.address)
+            .await?;
+        let mut next = existing.clone();
+        next.desired_state = desired_state.to_string();
+        let mut running = existing.runtime_state == "running";
+
+        if spec_changed {
+            // Nothing on the node changes until the replacement image is proven pullable.
+            self.pull_container_image_on_node(&node, &d.spec.image, d.registry_auth.clone())
+                .await?;
+            client
+                .delete_container(node_proto::DeleteContainerRequest {
+                    name: existing.name.clone(),
+                    force: true,
+                    delete_volumes: false,
+                })
+                .await
+                .map_err(|e| Status::internal(format!("removing container for update: {e}")))?;
+            // Record the new spec before recreating it: if the create fails, the
+            // reconciler retries the stored spec instead of losing it.
+            next.spec_json = d.spec_json.clone();
+            next.spec_hash = d.spec_hash.clone();
+            next.container_image = d.spec.image.clone();
+            next.network = d.spec.network.clone();
+            next.storage_backend = d.storage_backend.clone();
+            next.storage_size_bytes = d.storage_size_bytes;
+            next.generation = existing.generation + 1;
+            next.runtime_state = "error".to_string();
+            self.persist_container_row(actor, &next, None)?;
+            let created = client
+                .create_container(node_proto::CreateContainerRequest {
+                    spec: Some(d.spec.to_node_spec(
+                        &existing.id,
+                        &d.spec_hash,
+                        d.registry_auth.clone(),
+                    )),
+                })
+                .await
+                .map_err(|e| {
+                    Status::unavailable(format!(
+                        "recreating container '{}': {e}; the new spec is stored and the reconciler will retry",
+                        existing.name
+                    ))
+                })?
+                .into_inner()
+                .container;
+            running = created
+                .is_some_and(|c| c.state == controller_proto::ContainerState::Running as i32);
+        } else {
+            // Desired state is recorded first, so the reconciler converges even if the node call fails.
+            self.persist_container_row(actor, &next, None)?;
+        }
+
+        if d.desired_running && !running {
+            client
+                .start_container(node_proto::StartContainerRequest {
+                    name: existing.name.clone(),
+                })
+                .await
+                .map_err(|e| {
+                    Status::unavailable(format!(
+                        "starting container '{}': {e}; desired state is stored and the reconciler will retry",
+                        existing.name
+                    ))
+                })?;
+            running = true;
+        } else if !d.desired_running && (running || spec_changed) {
+            client
+                .stop_container(node_proto::StopContainerRequest {
+                    name: existing.name.clone(),
+                })
+                .await
+                .map_err(|e| {
+                    Status::unavailable(format!(
+                        "stopping container '{}': {e}; desired state is stored and the reconciler will retry",
+                        existing.name
+                    ))
+                })?;
+            running = false;
+        }
+
+        next.runtime_state = running_word(running).to_string();
+        self.persist_container_row(actor, &next, Some("UpdateWorkload"))?;
+        Ok(Response::new(controller_proto::CreateWorkloadResponse {
+            kind: controller_proto::WorkloadKind::Container as i32,
+            workload_id: existing.id,
+            node_id: existing.node_id,
+            vm_state: controller_proto::VmState::Unknown as i32,
+            container_state: container_state_from_str(running_word(running)),
+            action: controller_proto::ApplyAction::Updated as i32,
+            changed_fields,
+        }))
+    }
+
+    /// Create a new container. Placement is resolved first. Pinned placement is
+    /// checked with the same admission rules as scheduled placement. The image
+    /// is pulled before the container is created, and the row is stored only
+    /// after the node has accepted the container.
+    async fn apply_container_create(
+        &self,
+        actor: &str,
+        d: ContainerDesired,
+    ) -> Result<Response<controller_proto::CreateWorkloadResponse>, Status> {
+        let cpu = d.spec.cpus.ceil().max(0.0) as i32;
+        let memory = d.spec.memory_bytes.max(0);
+        let node = if d.target_node.is_empty() {
+            let nodes = self
+                .db
+                .list_nodes()
+                .map_err(|e| Status::internal(e.to_string()))?;
+            self.select_scheduled_node(
+                &nodes,
+                cpu,
+                memory,
+                &d.target_dc,
+                &d.required_labels,
+                &d.anti_affinity,
+            )?
+            .ok_or_else(|| Status::unavailable("no ready nodes matching placement"))?
+        } else {
+            let node = self
+                .db
+                .get_node_by_address(&d.target_node)
+                .map_err(|e| Status::internal(e.to_string()))?
+                .or_else(|| self.db.get_node(&d.target_node).ok().flatten())
+                .ok_or_else(|| Status::not_found(format!("node {} not found", d.target_node)))?;
+            self.select_scheduled_node(
+                std::slice::from_ref(&node),
+                cpu,
+                memory,
+                &d.target_dc,
+                &d.required_labels,
+                &d.anti_affinity,
+            )?
+            .ok_or_else(|| {
+                Status::failed_precondition(format!(
+                    "node '{}' does not satisfy the container placement (approval, readiness, \
+                     capacity, datacenter, labels or anti-affinity)",
+                    node.id
+                ))
+            })?
+        };
+
+        let workload_id = format!("ctr-{}", Uuid::new_v4());
+        self.pull_container_image_on_node(&node, &d.spec.image, d.registry_auth.clone())
+            .await?;
+        let mut client = self
+            .ensure_container_client_for_address(&node.address)
+            .await?;
+        let created = client
+            .create_container(node_proto::CreateContainerRequest {
+                spec: Some(d.spec.to_node_spec(
+                    &workload_id,
+                    &d.spec_hash,
+                    d.registry_auth.clone(),
+                )),
+            })
+            .await
+            .map_err(|e| Status::internal(format!("creating container on node: {e}")))?
+            .into_inner()
+            .container
+            .ok_or_else(|| Status::internal("missing container response from node"))?;
+
+        let mut row = WorkloadRow {
+            id: workload_id.clone(),
+            name: d.spec.name.clone(),
+            kind: "container".to_string(),
+            node_id: node.id.clone(),
+            runtime_state: String::new(),
+            desired_state: running_word(d.desired_running).to_string(),
+            vm_id: String::new(),
+            container_image: d.spec.image.clone(),
+            network: d.spec.network.clone(),
+            storage_backend: d.storage_backend.clone(),
+            storage_size_bytes: d.storage_size_bytes,
+            created_at: String::new(),
+            spec_json: d.spec_json.clone(),
+            spec_hash: d.spec_hash.clone(),
+            generation: 1,
+            placement_json: d.placement_json.clone(),
+        };
+        let running_now = created.state == controller_proto::ContainerState::Running as i32;
+        let outcome: Result<bool, String> = if d.desired_running {
+            if running_now {
+                Ok(true)
+            } else {
+                client
+                    .start_container(node_proto::StartContainerRequest {
+                        name: d.spec.name.clone(),
+                    })
+                    .await
+                    .map(|_| true)
+                    .map_err(|e| format!("could not start: {e}"))
+            }
+        } else if running_now {
+            client
+                .stop_container(node_proto::StopContainerRequest {
+                    name: d.spec.name.clone(),
+                })
+                .await
+                .map(|_| false)
+                .map_err(|e| format!("could not stop: {e}"))
+        } else {
+            Ok(false)
+        };
+
+        match outcome {
+            Ok(running) => {
+                row.runtime_state = running_word(running).to_string();
+                self.persist_container_row(actor, &row, Some("CreateWorkload"))?;
+                Ok(Response::new(controller_proto::CreateWorkloadResponse {
+                    kind: controller_proto::WorkloadKind::Container as i32,
+                    workload_id,
+                    node_id: node.id,
+                    vm_state: controller_proto::VmState::Unknown as i32,
+                    container_state: container_state_from_str(running_word(running)),
+                    action: controller_proto::ApplyAction::Created as i32,
+                    changed_fields: Vec::new(),
+                }))
+            }
+            Err(reason) => {
+                // The container exists on the node, so record it with its desired
+                // state. The reconciler converges it instead of orphaning it.
+                row.runtime_state = "error".to_string();
+                self.persist_container_row(actor, &row, Some("CreateWorkload"))?;
+                Err(Status::unavailable(format!(
+                    "container '{}' was created but {reason}; desired state is stored and the reconciler will retry",
+                    d.spec.name
+                )))
+            }
+        }
+    }
+
     fn log_replication_event(
         &self,
         actor: &str,
@@ -9019,6 +9584,9 @@ impl controller_proto::controller_server::Controller for ControllerService {
             if let Err(e) = self.clients.connect(&req.address).await {
                 warn!(address = %req.address, error = %e, "failed to connect to node");
             }
+            if let Some(ref trigger) = self.container_reconcile_trigger {
+                trigger.notify_one();
+            }
             info!(node_id = %req.node_id, address = %req.address, "registered node (approved)");
         } else {
             info!(node_id = %req.node_id, address = %req.address, approval_status = %approval_status, "node registered with pending approval");
@@ -9068,6 +9636,28 @@ impl controller_proto::controller_server::Controller for ControllerService {
         }
         let _ = self.db.mark_direct_seen(&req.node_id);
         let _ = self.db.clear_node_lost(&req.node_id);
+        if !req.boot_id.trim().is_empty() {
+            match self
+                .db
+                .update_node_boot_id(&req.node_id, req.boot_id.trim())
+            {
+                Ok(true) => {
+                    info!(
+                        node_id = %req.node_id,
+                        boot_id = %req.boot_id.trim(),
+                        "node boot_id changed; triggering container reconciliation"
+                    );
+                    if let Some(ref trigger) = self.container_reconcile_trigger {
+                        trigger.notify_one();
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    warn!(node_id = %req.node_id, error = %e, "failed to update node boot_id");
+                }
+            }
+        }
+
         if req.host_health == "degraded" {
             let _ = self.db.set_node_host_health(&req.node_id, "degraded");
             if let Ok(Some(node)) = self.db.get_node(&req.node_id) {
@@ -9371,10 +9961,15 @@ impl controller_proto::controller_server::Controller for ControllerService {
     ) -> Result<Response<controller_proto::SyncWorkloadStateResponse>, Status> {
         auth::require_peer(&request, &[CN_NODE_PREFIX])?;
         let req = request.into_inner();
+        // An inventory is authoritative for the containers it covers. Names
+        // present in the inventory update their runtime state; names the
+        // database still holds for this node that are absent from the
+        // inventory are marked missing so the reconciler recreates them.
+        let mut reported = HashSet::new();
         for workload in &req.workloads {
-            let state = match controller_proto::WorkloadKind::try_from(workload.kind)
-                .unwrap_or(controller_proto::WorkloadKind::Unspecified)
-            {
+            let kind = controller_proto::WorkloadKind::try_from(workload.kind)
+                .unwrap_or(controller_proto::WorkloadKind::Unspecified);
+            let state = match kind {
                 controller_proto::WorkloadKind::Vm => {
                     match controller_proto::VmState::try_from(workload.vm_state)
                         .unwrap_or(controller_proto::VmState::Unknown)
@@ -9387,19 +9982,40 @@ impl controller_proto::controller_server::Controller for ControllerService {
                     }
                 }
                 controller_proto::WorkloadKind::Container => {
-                    match controller_proto::ContainerState::try_from(workload.container_state)
-                        .unwrap_or(controller_proto::ContainerState::Unknown)
-                    {
-                        controller_proto::ContainerState::Created => "created",
-                        controller_proto::ContainerState::Running => "running",
-                        controller_proto::ContainerState::Stopped => "stopped",
-                        controller_proto::ContainerState::Error => "error",
-                        controller_proto::ContainerState::Unknown => "unknown",
-                    }
+                    reported.insert(workload.name.clone());
+                    container_runtime_word(workload.container_state)
                 }
                 controller_proto::WorkloadKind::Unspecified => "unknown",
             };
-            let _ = self.db.update_workload_runtime_state(&workload.id, state);
+            if kind == controller_proto::WorkloadKind::Container {
+                let _ = self.db.update_container_runtime_state_on_node(
+                    &req.node_id,
+                    &workload.name,
+                    state,
+                );
+            } else {
+                let _ = self
+                    .db
+                    .update_workload_runtime_state("vm", &workload.id, state)
+                    .or_else(|_| {
+                        self.db
+                            .update_workload_runtime_state("vm", &workload.name, state)
+                    });
+            }
+        }
+        if let Ok(rows) = self
+            .db
+            .list_workloads(Some("container"), Some(req.node_id.as_str()))
+        {
+            for wl in rows {
+                if !reported.contains(&wl.name) {
+                    let _ = self.db.update_container_runtime_state_on_node(
+                        &req.node_id,
+                        &wl.name,
+                        "missing",
+                    );
+                }
+            }
         }
         Ok(Response::new(controller_proto::SyncWorkloadStateResponse {
             success: true,
@@ -10959,6 +11575,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
                         storage_backend: vm_row.storage_backend.clone(),
                         storage_size_bytes: vm_row.storage_size_bytes,
                         created_at: String::new(),
+                        ..Default::default()
                     });
                 }
 
@@ -10973,233 +11590,19 @@ impl controller_proto::controller_server::Controller for ControllerService {
                 }))
             }
             controller_proto::WorkloadKind::Container => {
-                let spec = req.container_spec.ok_or_else(|| {
-                    Status::invalid_argument("container_spec is required for container workload")
-                })?;
-                if spec.name.trim().is_empty() || spec.image.trim().is_empty() {
-                    return Err(Status::invalid_argument(
-                        "container_spec.name and container_spec.image are required",
-                    ));
-                }
-
-                // Upsert: if a container workload with this name already exists,
-                // diff it and apply desired_state changes (or reject immutable
-                // field changes).
-                if let Some(existing) = self
+                let desired = self.prepare_container_desired(&req)?;
+                let _ops = crate::container_reconciler::container_ops_lock()
+                    .lock()
+                    .await;
+                let existing = self
                     .db
-                    .get_workload(spec.name.trim())
+                    .get_workload_of_kind("container", &desired.spec.name)
                     .map_err(|e| Status::internal(format!("fetching workload: {e}")))?
-                    .filter(|w| w.kind == "container")
-                {
-                    let storage_backend_str = if req.storage_backend == 0 {
-                        String::new()
-                    } else {
-                        normalize_storage_backend(req.storage_backend, false)?
-                    };
-                    let extras = crate::grpc::diff::StoredContainerExtras {
-                        image: existing.container_image.clone(),
-                        command: Vec::new(),
-                        env: std::collections::HashMap::new(),
-                        ports: Vec::new(),
-                        mount_target: String::new(),
-                    };
-                    let apply = crate::grpc::diff::ContainerApply {
-                        spec: &spec,
-                        storage_backend: &storage_backend_str,
-                        storage_size_bytes: req.storage_size_bytes,
-                    };
-                    let d = crate::grpc::diff::diff_container(&existing, &extras, &apply);
-
-                    if !d.immutable.is_empty() {
-                        return Err(Status::invalid_argument(format!(
-                            "cannot change immutable field(s) on container '{}': {} \
-                             (delete the container and recreate)",
-                            existing.name,
-                            d.immutable.join(", ")
-                        )));
-                    }
-
-                    let current_state_enum = match existing.runtime_state.as_str() {
-                        "running" => controller_proto::ContainerState::Running as i32,
-                        "stopped" => controller_proto::ContainerState::Stopped as i32,
-                        "created" => controller_proto::ContainerState::Created as i32,
-                        "error" => controller_proto::ContainerState::Error as i32,
-                        _ => controller_proto::ContainerState::Unknown as i32,
-                    };
-
-                    if d.mutable.is_empty() {
-                        return Ok(Response::new(controller_proto::CreateWorkloadResponse {
-                            kind: controller_proto::WorkloadKind::Container as i32,
-                            workload_id: existing.id,
-                            node_id: existing.node_id,
-                            vm_state: controller_proto::VmState::Unknown as i32,
-                            container_state: current_state_enum,
-                            action: controller_proto::ApplyAction::Unchanged as i32,
-                            changed_fields: Vec::new(),
-                        }));
-                    }
-
-                    let mut changed_fields: Vec<String> = Vec::new();
-                    let mut final_state_enum = current_state_enum;
-                    if d.mutable.iter().any(|f| f == "desired_state") {
-                        let want_running = matches!(
-                            controller_proto::WorkloadDesiredState::try_from(spec.desired_state)
-                                .unwrap_or(controller_proto::WorkloadDesiredState::Unspecified),
-                            controller_proto::WorkloadDesiredState::Running,
-                        );
-                        let resp = self
-                            .set_workload_desired_state(Self::with_caller(
-                                &caller,
-                                controller_proto::SetWorkloadDesiredStateRequest {
-                                    kind: controller_proto::WorkloadKind::Container as i32,
-                                    workload_id: existing.id.clone(),
-                                    desired_state: if want_running {
-                                        controller_proto::WorkloadDesiredState::Running as i32
-                                    } else {
-                                        controller_proto::WorkloadDesiredState::Stopped as i32
-                                    },
-                                    target_node: String::new(),
-                                },
-                            ))
-                            .await?
-                            .into_inner();
-                        final_state_enum = resp.container_state;
-                        changed_fields.push("desired_state".into());
-                    }
-
-                    return Ok(Response::new(controller_proto::CreateWorkloadResponse {
-                        kind: controller_proto::WorkloadKind::Container as i32,
-                        workload_id: existing.id,
-                        node_id: existing.node_id,
-                        vm_state: controller_proto::VmState::Unknown as i32,
-                        container_state: final_state_enum,
-                        action: controller_proto::ApplyAction::Updated as i32,
-                        changed_fields,
-                    }));
+                    .filter(|w| w.name == desired.spec.name);
+                match existing {
+                    Some(existing) => self.apply_container_update(&actor, existing, desired).await,
+                    None => self.apply_container_create(&actor, desired).await,
                 }
-
-                let node = if !req.target_node.is_empty() {
-                    self.db
-                        .get_node_by_address(&req.target_node)
-                        .map_err(|e| Status::internal(e.to_string()))?
-                        .or_else(|| self.db.get_node(&req.target_node).ok().flatten())
-                        .ok_or_else(|| {
-                            Status::not_found(format!("node {} not found", req.target_node))
-                        })?
-                } else {
-                    let nodes = self
-                        .db
-                        .list_nodes()
-                        .map_err(|e| Status::internal(e.to_string()))?;
-                    scheduler::select_node(&nodes)
-                        .cloned()
-                        .ok_or_else(|| Status::unavailable("no ready nodes"))?
-                };
-
-                let mut container = self
-                    .ensure_container_client_for_address(&node.address)
-                    .await?;
-                let created = container
-                    .create_container(node_proto::CreateContainerRequest {
-                        spec: Some(node_proto::ContainerSpec {
-                            name: spec.name.clone(),
-                            image: spec.image.clone(),
-                            network: spec.network.clone(),
-                            command: spec.command.clone(),
-                            env: spec.env.clone(),
-                            ports: spec.ports.clone(),
-                            storage_backend: spec.storage_backend.clone(),
-                            storage_size_bytes: spec.storage_size_bytes,
-                            mount_target: spec.mount_target.clone(),
-                        }),
-                    })
-                    .await
-                    .map_err(|e| Status::internal(format!("creating container on node: {e}")))?
-                    .into_inner()
-                    .container
-                    .ok_or_else(|| Status::internal("missing container response from node"))?;
-
-                let workload_id = if created.id.is_empty() {
-                    format!("ctr-{}", Uuid::new_v4())
-                } else {
-                    created.id.clone()
-                };
-
-                // Honor declarative desired_state; default to running.
-                let desired_running = !matches!(
-                    controller_proto::WorkloadDesiredState::try_from(spec.desired_state)
-                        .unwrap_or(controller_proto::WorkloadDesiredState::Unspecified),
-                    controller_proto::WorkloadDesiredState::Stopped,
-                );
-
-                // For declarative desired_state=stopped: try to stop the
-                // container BEFORE persisting the row so that the persisted
-                // runtime_state and the response state never claim "stopped"
-                // while the container is actually still running on the node.
-                // The desired_state is recorded unconditionally so the
-                // reconciler keeps trying if the immediate stop attempt fails.
-                let mut runtime_state_str = "running".to_string();
-                let mut final_state = created.state;
-                if !desired_running {
-                    let mut stop_client = container.clone();
-                    match stop_client
-                        .stop_container(node_proto::StopContainerRequest {
-                            name: created.name.clone(),
-                        })
-                        .await
-                    {
-                        Ok(_) => {
-                            runtime_state_str = "stopped".to_string();
-                            final_state = controller_proto::ContainerState::Stopped as i32;
-                        }
-                        Err(e) => {
-                            warn!(
-                                name = %created.name,
-                                node_id = %node.id,
-                                error = %e,
-                                "failed to stop container after create for desired_state=stopped; reconciler will retry"
-                            );
-                        }
-                    }
-                }
-
-                self.db
-                    .upsert_workload(&WorkloadRow {
-                        id: workload_id.clone(),
-                        name: created.name.clone(),
-                        kind: "container".to_string(),
-                        node_id: node.id.clone(),
-                        runtime_state: runtime_state_str,
-                        desired_state: if desired_running {
-                            "running".to_string()
-                        } else {
-                            "stopped".to_string()
-                        },
-                        vm_id: String::new(),
-                        container_image: created.image.clone(),
-                        network: spec.network.clone(),
-                        storage_backend: normalize_storage_backend(req.storage_backend, false)?,
-                        storage_size_bytes: req.storage_size_bytes.max(0),
-                        created_at: String::new(),
-                    })
-                    .map_err(|e| Status::internal(format!("storing workload row: {e}")))?;
-
-                self.record_audit(
-                    &actor,
-                    "CreateWorkload",
-                    &format!("workload/{workload_id}"),
-                    "",
-                );
-
-                Ok(Response::new(controller_proto::CreateWorkloadResponse {
-                    kind: controller_proto::WorkloadKind::Container as i32,
-                    workload_id,
-                    node_id: node.id,
-                    vm_state: controller_proto::VmState::Unknown as i32,
-                    container_state: final_state,
-                    action: controller_proto::ApplyAction::Created as i32,
-                    changed_fields: Vec::new(),
-                }))
             }
             controller_proto::WorkloadKind::Unspecified => {
                 Err(Status::invalid_argument("kind is required"))
@@ -11230,55 +11633,72 @@ impl controller_proto::controller_server::Controller for ControllerService {
                         },
                     ))
                     .await?;
-                let _ = self.db.delete_workload_by_id_or_name(&req.workload_id);
+                let _ = self
+                    .db
+                    .delete_workload_with_outbox("vm", &req.workload_id, None);
                 Ok(Response::new(controller_proto::DeleteWorkloadResponse {
                     success: true,
                 }))
             }
             controller_proto::WorkloadKind::Container => {
+                let _ops = crate::container_reconciler::container_ops_lock()
+                    .lock()
+                    .await;
                 let wl = self
                     .db
-                    .get_workload(&req.workload_id)
+                    .get_workload_of_kind("container", &req.workload_id)
                     .map_err(|e| Status::internal(format!("fetching workload: {e}")))?;
-                let node = if let Some(wl) = &wl {
-                    self.db
-                        .get_node(&wl.node_id)
-                        .map_err(|e| Status::internal(e.to_string()))?
-                        .ok_or_else(|| {
-                            Status::not_found(format!("node {} not found", wl.node_id))
-                        })?
-                } else if !req.target_node.is_empty() {
-                    self.db
-                        .get_node_by_address(&req.target_node)
-                        .map_err(|e| Status::internal(e.to_string()))?
-                        .or_else(|| self.db.get_node(&req.target_node).ok().flatten())
-                        .ok_or_else(|| {
-                            Status::not_found(format!("node {} not found", req.target_node))
-                        })?
-                } else {
-                    return Err(Status::not_found(format!(
-                        "workload {} not found",
-                        req.workload_id
-                    )));
+                let (node, name) = match &wl {
+                    Some(w) => {
+                        let node = self
+                            .db
+                            .get_node(&w.node_id)
+                            .map_err(|e| Status::internal(e.to_string()))?
+                            .ok_or_else(|| {
+                                Status::not_found(format!("node {} not found", w.node_id))
+                            })?;
+                        (node, w.name.clone())
+                    }
+                    None => {
+                        // Not in the database: an explicitly named node may still hold
+                        // an orphan that needs cleanup.
+                        if req.target_node.is_empty() {
+                            return Err(Status::not_found(format!(
+                                "container '{}' not found",
+                                req.workload_id
+                            )));
+                        }
+                        let node = self
+                            .db
+                            .get_node_by_address(&req.target_node)
+                            .map_err(|e| Status::internal(e.to_string()))?
+                            .or_else(|| self.db.get_node(&req.target_node).ok().flatten())
+                            .ok_or_else(|| {
+                                Status::not_found(format!("node {} not found", req.target_node))
+                            })?;
+                        (node, req.workload_id.clone())
+                    }
                 };
-                let name = wl
-                    .as_ref()
-                    .map(|w| w.name.clone())
-                    .unwrap_or_else(|| req.workload_id.clone());
-                let mut container = self
+                let mut client = self
                     .ensure_container_client_for_address(&node.address)
                     .await?;
-                let _ = container
-                    .delete_container(node_proto::DeleteContainerRequest { name, force: true })
+                client
+                    .delete_container(node_proto::DeleteContainerRequest {
+                        name,
+                        force: true,
+                        delete_volumes: req.delete_volumes,
+                    })
                     .await
                     .map_err(|e| Status::internal(format!("deleting container on node: {e}")))?;
-                let _ = self.db.delete_workload_by_id_or_name(&req.workload_id);
-                self.record_audit(
-                    &actor,
-                    "DeleteWorkload",
-                    &format!("workload/{}", req.workload_id),
-                    "",
-                );
+                match &wl {
+                    Some(w) => self.persist_container_deletion(&actor, w)?,
+                    None => self.record_audit(
+                        &actor,
+                        "DeleteWorkload",
+                        &format!("workload/{}", req.workload_id),
+                        "",
+                    ),
+                }
                 Ok(Response::new(controller_proto::DeleteWorkloadResponse {
                     success: true,
                 }))
@@ -11327,6 +11747,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
                     .await?
                     .into_inner();
                 let _ = self.db.update_workload_desired_state(
+                    "vm",
                     &req.workload_id,
                     if desired == controller_proto::WorkloadDesiredState::Running {
                         "running"
@@ -11343,9 +11764,19 @@ impl controller_proto::controller_server::Controller for ControllerService {
                 ))
             }
             controller_proto::WorkloadKind::Container => {
+                let (running_wanted, desired_str) = match desired {
+                    controller_proto::WorkloadDesiredState::Running => (true, "running"),
+                    controller_proto::WorkloadDesiredState::Stopped => (false, "stopped"),
+                    controller_proto::WorkloadDesiredState::Unspecified => {
+                        return Err(Status::invalid_argument("desired_state is required"));
+                    }
+                };
+                let _ops = crate::container_reconciler::container_ops_lock()
+                    .lock()
+                    .await;
                 let wl = self
                     .db
-                    .get_workload(&req.workload_id)
+                    .get_workload_of_kind("container", &req.workload_id)
                     .map_err(|e| Status::internal(format!("fetching workload: {e}")))?
                     .ok_or_else(|| {
                         Status::not_found(format!("workload {} not found", req.workload_id))
@@ -11355,53 +11786,47 @@ impl controller_proto::controller_server::Controller for ControllerService {
                     .get_node(&wl.node_id)
                     .map_err(|e| Status::internal(e.to_string()))?
                     .ok_or_else(|| Status::not_found(format!("node {} not found", wl.node_id)))?;
-                let mut container = self
+                let mut next = wl.clone();
+                next.desired_state = desired_str.to_string();
+                // Desired state is stored first, so the reconciler converges even if the
+                // node call below fails.
+                self.persist_container_row(&actor, &next, None)?;
+
+                let mut client = self
                     .ensure_container_client_for_address(&node.address)
                     .await?;
-                let state = match desired {
-                    controller_proto::WorkloadDesiredState::Running => {
-                        let resp = container
-                            .start_container(node_proto::StartContainerRequest {
-                                name: wl.name.clone(),
-                            })
-                            .await
-                            .map_err(|e| Status::internal(format!("starting container: {e}")))?
-                            .into_inner();
-                        let _ = self.db.update_workload_runtime_state(&wl.id, "running");
-                        let _ = self.db.update_workload_desired_state(&wl.id, "running");
-                        resp.container
-                            .map(|c| c.state)
-                            .unwrap_or(controller_proto::ContainerState::Running as i32)
-                    }
-                    controller_proto::WorkloadDesiredState::Stopped => {
-                        let resp = container
-                            .stop_container(node_proto::StopContainerRequest {
-                                name: wl.name.clone(),
-                            })
-                            .await
-                            .map_err(|e| Status::internal(format!("stopping container: {e}")))?
-                            .into_inner();
-                        let _ = self.db.update_workload_runtime_state(&wl.id, "stopped");
-                        let _ = self.db.update_workload_desired_state(&wl.id, "stopped");
-                        resp.container
-                            .map(|c| c.state)
-                            .unwrap_or(controller_proto::ContainerState::Stopped as i32)
-                    }
-                    controller_proto::WorkloadDesiredState::Unspecified => {
-                        return Err(Status::invalid_argument("desired_state is required"));
-                    }
+                let state = if running_wanted {
+                    let resp = client
+                        .start_container(node_proto::StartContainerRequest {
+                            name: wl.name.clone(),
+                        })
+                        .await
+                        .map_err(|e| Status::unavailable(format!("starting container '{}': {e}; desired state is stored and the reconciler will retry", wl.name)))?
+                        .into_inner();
+                    resp.container.map(|c| c.state)
+                } else {
+                    let resp = client
+                        .stop_container(node_proto::StopContainerRequest {
+                            name: wl.name.clone(),
+                        })
+                        .await
+                        .map_err(|e| Status::unavailable(format!("stopping container '{}': {e}; desired state is stored and the reconciler will retry", wl.name)))?
+                        .into_inner();
+                    resp.container.map(|c| c.state)
                 };
-                self.record_audit(
-                    &actor,
-                    "SetWorkloadDesiredState",
-                    &format!("workload/{}", req.workload_id),
-                    "",
-                );
+                // Runtime state is written only from a successful node response.
+                next.runtime_state = desired_str.to_string();
+                self.persist_container_row(&actor, &next, Some("SetWorkloadDesiredState"))?;
+                let container_state = state.unwrap_or(if running_wanted {
+                    controller_proto::ContainerState::Running as i32
+                } else {
+                    controller_proto::ContainerState::Stopped as i32
+                });
                 Ok(Response::new(
                     controller_proto::SetWorkloadDesiredStateResponse {
                         kind: controller_proto::WorkloadKind::Container as i32,
                         vm_state: controller_proto::VmState::Unknown as i32,
-                        container_state: state,
+                        container_state,
                     },
                 ))
             }
@@ -11440,64 +11865,109 @@ impl controller_proto::controller_server::Controller for ControllerService {
                     container_info: None,
                     node_id: vm.node_id,
                     assigned_ip: vm.assigned_ip,
+                    target_dc: String::new(),
+                    node_labels: Default::default(),
+                    anti_affinity: String::new(),
                 }))
             }
             controller_proto::WorkloadKind::Container => {
                 let wl = self
                     .db
-                    .get_workload(&req.workload_id)
+                    .get_workload_of_kind("container", &req.workload_id)
                     .map_err(|e| Status::internal(format!("fetching workload: {e}")))?
                     .ok_or_else(|| {
                         Status::not_found(format!("workload {} not found", req.workload_id))
                     })?;
-                let node = self
-                    .db
-                    .get_node(&wl.node_id)
-                    .map_err(|e| Status::internal(e.to_string()))?
-                    .ok_or_else(|| Status::not_found(format!("node {} not found", wl.node_id)))?;
-                let mut container = self
-                    .ensure_container_client_for_address(&node.address)
-                    .await?;
-                let info = container
-                    .get_container(node_proto::GetContainerRequest {
-                        name: wl.name.clone(),
-                    })
-                    .await
-                    .map_err(|e| Status::internal(format!("getting container: {e}")))?
-                    .into_inner()
-                    .container;
-                let c = info.ok_or_else(|| Status::not_found("container not found on node"))?;
+                // Spec and placement always come from the controller database.
+                // The node is consulted only for live status; a missing or
+                // unreachable container never makes GetWorkload return NotFound.
+                let desired_state_i32 = match wl.desired_state.as_str() {
+                    "running" => controller_proto::WorkloadDesiredState::Running as i32,
+                    "stopped" => controller_proto::WorkloadDesiredState::Stopped as i32,
+                    _ => controller_proto::WorkloadDesiredState::Unspecified as i32,
+                };
+                let container_spec = if !wl.spec_json.trim().is_empty() {
+                    serde_json::from_str::<crate::container_reconciler::StoredContainerSpec>(
+                        &wl.spec_json,
+                    )
+                    .ok()
+                    .map(|s| s.to_proto(desired_state_i32))
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| controller_proto::ContainerSpec {
+                    name: wl.name.clone(),
+                    image: wl.container_image.clone(),
+                    network: wl.network.clone(),
+                    storage_backend: wl.storage_backend.clone(),
+                    storage_size_bytes: wl.storage_size_bytes,
+                    desired_state: desired_state_i32,
+                    mount_target: "/data".to_string(),
+                    ..Default::default()
+                });
+                let (target_dc, node_labels, anti_affinity) =
+                    container_placement_fields(&wl.placement_json);
+                let (container_info, node_id) = match self.db.get_node(&wl.node_id) {
+                    Ok(Some(node)) => {
+                        let live = match self
+                            .ensure_container_client_for_address(&node.address)
+                            .await
+                        {
+                            Ok(mut client) => client
+                                .get_container(node_proto::GetContainerRequest {
+                                    name: wl.name.clone(),
+                                })
+                                .await
+                                .ok()
+                                .and_then(|r| r.into_inner().container),
+                            Err(_) => None,
+                        };
+                        let info = match live {
+                            Some(c) => controller_proto::ContainerInfo {
+                                id: c.id,
+                                name: c.name,
+                                image: c.image,
+                                state: c.state,
+                                status: c.status,
+                                node_id: node.id.clone(),
+                                created_at: None,
+                            },
+                            None => controller_proto::ContainerInfo {
+                                id: wl.id.clone(),
+                                name: wl.name.clone(),
+                                image: wl.container_image.clone(),
+                                state: container_state_from_str(&wl.runtime_state),
+                                status: wl.runtime_state.clone(),
+                                node_id: node.id.clone(),
+                                created_at: parse_datetime_to_timestamp(&wl.created_at),
+                            },
+                        };
+                        (Some(info), node.id)
+                    }
+                    _ => (
+                        Some(controller_proto::ContainerInfo {
+                            id: wl.id.clone(),
+                            name: wl.name.clone(),
+                            image: wl.container_image.clone(),
+                            state: container_state_from_str(&wl.runtime_state),
+                            status: wl.runtime_state.clone(),
+                            node_id: wl.node_id.clone(),
+                            created_at: parse_datetime_to_timestamp(&wl.created_at),
+                        }),
+                        wl.node_id.clone(),
+                    ),
+                };
                 Ok(Response::new(controller_proto::GetWorkloadResponse {
                     kind: controller_proto::WorkloadKind::Container as i32,
                     vm_spec: None,
-                    container_spec: Some(controller_proto::ContainerSpec {
-                        name: c.name.clone(),
-                        image: c.image.clone(),
-                        network: wl.network,
-                        command: Vec::new(),
-                        env: std::collections::HashMap::new(),
-                        ports: Vec::new(),
-                        storage_backend: wl.storage_backend.clone(),
-                        storage_size_bytes: wl.storage_size_bytes,
-                        mount_target: "/data".to_string(),
-                        desired_state: match wl.desired_state.as_str() {
-                            "running" => controller_proto::WorkloadDesiredState::Running as i32,
-                            "stopped" => controller_proto::WorkloadDesiredState::Stopped as i32,
-                            _ => controller_proto::WorkloadDesiredState::Unspecified as i32,
-                        },
-                    }),
+                    container_spec: Some(container_spec),
                     vm_status: None,
-                    container_info: Some(controller_proto::ContainerInfo {
-                        id: c.id,
-                        name: c.name,
-                        image: c.image,
-                        state: c.state,
-                        status: c.status,
-                        node_id: node.id.clone(),
-                        created_at: None,
-                    }),
-                    node_id: node.id.clone(),
+                    container_info,
+                    node_id,
                     assigned_ip: String::new(),
+                    target_dc,
+                    node_labels,
+                    anti_affinity,
                 }))
             }
             controller_proto::WorkloadKind::Unspecified => {
@@ -11576,6 +12046,169 @@ impl controller_proto::controller_server::Controller for ControllerService {
         }))
     }
 
+    async fn get_container_logs(
+        &self,
+        request: Request<controller_proto::GetContainerLogsRequest>,
+    ) -> Result<Response<controller_proto::GetContainerLogsResponse>, Status> {
+        self.require_operator(&request, OperatorRole::VmAdmin)?;
+        let req = request.into_inner();
+        let name = req.name.trim();
+        if name.is_empty() {
+            return Err(Status::invalid_argument("name is required"));
+        }
+        let wl = self
+            .db
+            .get_workload_of_kind("container", name)
+            .map_err(|e| Status::internal(format!("fetching container: {e}")))?
+            .ok_or_else(|| Status::not_found(format!("container '{name}' not found")))?;
+        let node = self
+            .db
+            .get_node(&wl.node_id)
+            .map_err(|e| Status::internal(format!("fetching node: {e}")))?
+            .ok_or_else(|| Status::not_found("assigned node not found"))?;
+        let mut client = self
+            .ensure_container_client_for_address(&node.address)
+            .await?;
+        let resp = client
+            .logs(node_proto::ContainerLogsRequest {
+                name: wl.name,
+                tail: req.tail,
+            })
+            .await
+            .map_err(|e| Status::internal(format!("fetching container logs: {e}")))?
+            .into_inner();
+        Ok(Response::new(controller_proto::GetContainerLogsResponse {
+            logs: resp.logs,
+        }))
+    }
+
+    async fn create_registry_credential(
+        &self,
+        request: Request<controller_proto::CreateRegistryCredentialRequest>,
+    ) -> Result<Response<controller_proto::CreateRegistryCredentialResponse>, Status> {
+        self.require_operator(&request, OperatorRole::ClusterAdmin)?;
+        let actor = Self::audit_actor(&request);
+        let req = request.into_inner();
+        let name = req.name.trim().to_string();
+        let server = req.server.trim().to_string();
+        let username = req.username.trim().to_string();
+        if name.is_empty() || server.is_empty() || username.is_empty() || req.password.is_empty() {
+            return Err(Status::invalid_argument(
+                "name, server, username, and password are required",
+            ));
+        }
+        let existed = self
+            .db
+            .get_registry_credential(&name)
+            .map_err(|e| Status::internal(format!("checking registry credential: {e}")))?
+            .is_some();
+        let secrets_key = crate::container_reconciler::SecretsKeyStore::default();
+        let secret_ct = secrets_key
+            .encrypt_registry_secret(&name, &server, &username, &req.password)
+            .map_err(Status::internal)?;
+        let resource_key = format!("registry_credential:{name}");
+        let body = serde_json::json!({
+            "name": name,
+            "server": server,
+            "username": username,
+            "secretCt": secret_ct,
+        });
+        let payload =
+            self.replication_envelope("registry_credential.upsert", &resource_key, body)?;
+        let row = self
+            .db
+            .upsert_registry_credential_with_outbox(
+                &name,
+                &server,
+                &username,
+                &secret_ct,
+                payload
+                    .as_deref()
+                    .map(|p| ("registry_credential.upsert", resource_key.as_str(), p)),
+            )
+            .map_err(|e| Status::internal(format!("storing registry credential: {e}")))?;
+        self.record_audit(
+            &actor,
+            "CreateRegistryCredential",
+            &format!("registry-credential/{name}"),
+            &format!("server={server} username={username}"),
+        );
+        Ok(Response::new(
+            controller_proto::CreateRegistryCredentialResponse {
+                credential: Some(controller_proto::RegistryCredentialInfo {
+                    name: row.name,
+                    server: row.server,
+                    username: row.username,
+                    updated_at: row.updated_at,
+                }),
+                action: if existed {
+                    controller_proto::ApplyAction::Updated as i32
+                } else {
+                    controller_proto::ApplyAction::Created as i32
+                },
+            },
+        ))
+    }
+
+    async fn list_registry_credentials(
+        &self,
+        request: Request<controller_proto::ListRegistryCredentialsRequest>,
+    ) -> Result<Response<controller_proto::ListRegistryCredentialsResponse>, Status> {
+        self.require_operator(&request, OperatorRole::VmAdmin)?;
+        let rows = self
+            .db
+            .list_registry_credentials()
+            .map_err(|e| Status::internal(format!("listing registry credentials: {e}")))?;
+        Ok(Response::new(
+            controller_proto::ListRegistryCredentialsResponse {
+                credentials: rows
+                    .into_iter()
+                    .map(|r| controller_proto::RegistryCredentialInfo {
+                        name: r.name,
+                        server: r.server,
+                        username: r.username,
+                        updated_at: r.updated_at,
+                    })
+                    .collect(),
+            },
+        ))
+    }
+
+    async fn delete_registry_credential(
+        &self,
+        request: Request<controller_proto::DeleteRegistryCredentialRequest>,
+    ) -> Result<Response<controller_proto::DeleteRegistryCredentialResponse>, Status> {
+        self.require_operator(&request, OperatorRole::ClusterAdmin)?;
+        let actor = Self::audit_actor(&request);
+        let name = request.into_inner().name.trim().to_string();
+        if name.is_empty() {
+            return Err(Status::invalid_argument("name is required"));
+        }
+        let resource_key = format!("registry_credential:{name}");
+        let payload = self.replication_envelope(
+            "registry_credential.delete",
+            &resource_key,
+            serde_json::json!({ "name": name }),
+        )?;
+        let deleted = self
+            .db
+            .delete_registry_credential_with_outbox(
+                &name,
+                payload
+                    .as_deref()
+                    .map(|p| ("registry_credential.delete", resource_key.as_str(), p)),
+            )
+            .map_err(|e| Status::internal(format!("deleting registry credential: {e}")))?;
+        self.record_audit(
+            &actor,
+            "DeleteRegistryCredential",
+            &format!("registry-credential/{name}"),
+            "",
+        );
+        Ok(Response::new(
+            controller_proto::DeleteRegistryCredentialResponse { success: deleted },
+        ))
+    }
     async fn create_network(
         &self,
         request: Request<controller_proto::CreateNetworkRequest>,
@@ -26510,6 +27143,7 @@ mod tests {
             storage_backend: "filesystem".to_string(),
             storage_size_bytes: 1024,
             created_at: String::new(),
+            ..Default::default()
         })
         .expect("insert workload");
         let loaded =
@@ -26522,7 +27156,7 @@ mod tests {
             .await
             .expect_err("workload remains");
         assert_eq!(loaded.code(), tonic::Code::FailedPrecondition);
-        db.delete_workload_by_id_or_name("wl-1")
+        db.delete_workload_with_outbox("container", "wl-1", None)
             .expect("delete workload");
 
         let resp =

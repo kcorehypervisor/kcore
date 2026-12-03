@@ -629,6 +629,7 @@ mod tests {
             storage_backend: "filesystem".into(),
             storage_size_bytes: 0,
             created_at: String::new(),
+            ..Default::default()
         }
     }
 
@@ -654,6 +655,7 @@ mod tests {
             storage_size_bytes: 0,
             mount_target: "/data".into(),
             desired_state: controller_proto::WorkloadDesiredState::Unspecified as i32,
+            ..Default::default()
         }
     }
 

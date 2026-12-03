@@ -850,6 +850,10 @@ fn apply_replication_event(
         | "volume_snapshot.create"
         | "volume_snapshot.delete"
         | "desired_cluster.set"
+        | "workload.container.upsert"
+        | "workload.container.delete"
+        | "registry_credential.upsert"
+        | "registry_credential.delete"
         | "controller.register" => {
             // Phase-2 skeleton: payload validation + typed dispatch point.
             Ok(())
@@ -2076,6 +2080,94 @@ fn apply_head_to_domain(db: &Database, head: &ReplicationResourceHeadRow) -> Res
                     ));
                 }
             }
+            Ok(())
+        }
+        "workload.container.upsert" => {
+            let id = required_str(&body, "id", &head.resource_key)?;
+            let name = required_str(&body, "name", &head.resource_key)?;
+            let node_id = required_str(&body, "nodeId", &head.resource_key)?;
+            let row = crate::db::WorkloadRow {
+                id: id.to_string(),
+                name: name.to_string(),
+                kind: "container".to_string(),
+                node_id: node_id.to_string(),
+                runtime_state: body
+                    .get("runtimeState")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string(),
+                desired_state: body
+                    .get("desiredState")
+                    .and_then(Value::as_str)
+                    .unwrap_or("running")
+                    .to_string(),
+                vm_id: String::new(),
+                container_image: body
+                    .get("containerImage")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                network: body
+                    .get("network")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                storage_backend: body
+                    .get("storageBackend")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                storage_size_bytes: body
+                    .get("storageSizeBytes")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                created_at: body
+                    .get("createdAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                spec_json: body
+                    .get("specJson")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                spec_hash: body
+                    .get("specHash")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                generation: body.get("generation").and_then(Value::as_i64).unwrap_or(1),
+                placement_json: body
+                    .get("placementJson")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            };
+            db.upsert_workload(&row)
+                .map_err(|e| format!("upsert container workload {id}: {e}"))?;
+            Ok(())
+        }
+        "workload.container.delete" => {
+            let id = required_str(&body, "id", &head.resource_key)?;
+            let _ = db
+                .delete_workload_with_outbox("container", id, None)
+                .map_err(|e| format!("delete container workload {id}: {e}"))?;
+            Ok(())
+        }
+        "registry_credential.upsert" => {
+            let name = required_str(&body, "name", &head.resource_key)?;
+            let server = required_str(&body, "server", &head.resource_key)?;
+            let username = required_str(&body, "username", &head.resource_key)?;
+            let secret_ct = required_str(&body, "secretCt", &head.resource_key)?;
+            db.upsert_registry_credential(name, server, username, secret_ct)
+                .map_err(|e| format!("upsert registry credential {name}: {e}"))?;
+            Ok(())
+        }
+        "registry_credential.delete" => {
+            let name = required_str(&body, "name", &head.resource_key)?;
+            let _ = db
+                .delete_registry_credential(name)
+                .map_err(|e| format!("delete registry credential {name}: {e}"))?;
             Ok(())
         }
         "ssh_key.create" => {
@@ -3654,6 +3746,94 @@ mod tests {
             .expect("row");
         assert_eq!(cert.status, crate::db::CERT_STATUS_REVOKED);
         assert_eq!(cert.revocation_reason, 5);
+    }
+
+    #[test]
+    fn apply_head_to_domain_upserts_and_deletes_container_and_registry_credential() {
+        let db = Database::open(":memory:").expect("open db");
+        db.upsert_node(&NodeRow {
+            id: "node-1".to_string(),
+            hostname: "node-1".to_string(),
+            address: "10.0.0.1:50051".to_string(),
+            cpu_cores: 4,
+            memory_bytes: 8 * 1024 * 1024 * 1024,
+            status: "ready".to_string(),
+            last_heartbeat: String::new(),
+            gateway_interface: String::new(),
+            approval_status: "approved".to_string(),
+            ..Default::default()
+        })
+        .expect("insert node");
+        let head = ReplicationResourceHeadRow {
+            resource_key: "workload:container:api".to_string(),
+            last_op_id: "op-ctr-1".to_string(),
+            last_logical_ts_unix_ms: 1,
+            last_policy_priority: 0,
+            last_intent_epoch: 0,
+            last_validity: "valid".to_string(),
+            last_safety_class: "safe".to_string(),
+            last_controller_id: "ctrl-a".to_string(),
+            last_event_id: 1,
+            last_event_type: "workload.container.upsert".to_string(),
+            last_body_json: serde_json::json!({
+                "id": "ctr-1",
+                "name": "api",
+                "nodeId": "node-1",
+                "runtimeState": "running",
+                "desiredState": "running",
+                "containerImage": "nginx:1.27",
+                "network": "default",
+                "specJson": "{}",
+                "specHash": "abc123",
+                "generation": 2,
+                "placementJson": "{}"
+            })
+            .to_string(),
+        };
+        apply_head_to_domain(&db, &head).expect("upsert container");
+        let wl = db
+            .get_workload("ctr-1")
+            .expect("get workload")
+            .expect("workload present");
+        assert_eq!(wl.name, "api");
+        assert_eq!(wl.spec_hash, "abc123");
+        assert_eq!(wl.generation, 2);
+
+        let del_head = ReplicationResourceHeadRow {
+            last_event_type: "workload.container.delete".to_string(),
+            last_body_json: serde_json::json!({ "id": "ctr-1" }).to_string(),
+            ..head.clone()
+        };
+        apply_head_to_domain(&db, &del_head).expect("delete container");
+        assert!(db.get_workload("ctr-1").expect("get").is_none());
+
+        let cred_head = ReplicationResourceHeadRow {
+            resource_key: "registry_credential:harbor".to_string(),
+            last_event_type: "registry_credential.upsert".to_string(),
+            last_body_json: serde_json::json!({
+                "name": "harbor",
+                "server": "registry.example.com",
+                "username": "robot",
+                "secretCt": "v1:ciphertext-b64",
+            })
+            .to_string(),
+            ..head.clone()
+        };
+        apply_head_to_domain(&db, &cred_head).expect("upsert cred");
+        let cred = db
+            .get_registry_credential("harbor")
+            .expect("get cred")
+            .expect("cred present");
+        assert_eq!(cred.server, "registry.example.com");
+        assert_eq!(cred.secret_ct, "v1:ciphertext-b64");
+
+        let del_cred = ReplicationResourceHeadRow {
+            last_event_type: "registry_credential.delete".to_string(),
+            last_body_json: serde_json::json!({ "name": "harbor" }).to_string(),
+            ..cred_head
+        };
+        apply_head_to_domain(&db, &del_cred).expect("delete cred");
+        assert!(db.get_registry_credential("harbor").expect("get").is_none());
     }
 
     #[test]

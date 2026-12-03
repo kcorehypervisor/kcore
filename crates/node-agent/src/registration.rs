@@ -391,6 +391,9 @@ async fn send_heartbeat_once(
                     "unknown" => "local OSD query failed".into(),
                     _ => String::new(),
                 },
+                boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default(),
             })
             .await
         {
@@ -435,14 +438,12 @@ async fn send_heartbeat_once(
                         .await;
                 }
                 let workloads = collect_local_workload_runtime();
-                if !workloads.is_empty() {
-                    let _ = client
-                        .sync_workload_state(controller_proto::SyncWorkloadStateRequest {
-                            node_id: cfg.node_id.clone(),
-                            workloads,
-                        })
-                        .await;
-                }
+                let _ = client
+                    .sync_workload_state(controller_proto::SyncWorkloadStateRequest {
+                        node_id: cfg.node_id.clone(),
+                        workloads,
+                    })
+                    .await;
                 return Ok(());
             }
             Err(e) => {
@@ -567,26 +568,23 @@ fn systemd_unit_states(names: &[String]) -> Option<std::collections::HashMap<Str
 
 fn collect_local_workload_runtime() -> Vec<controller_proto::WorkloadRuntimeInfo> {
     let mut workloads = Vec::new();
-    let runtime = if std::process::Command::new("nerdctl")
-        .arg("version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        "nerdctl"
-    } else if std::process::Command::new("docker")
-        .arg("version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        "docker"
-    } else {
-        return workloads;
-    };
+    let address = crate::runtime::containerd_runtime::ContainerdRuntime::address_from_env();
+    let namespace = crate::runtime::containerd_runtime::ContainerdRuntime::namespace_from_env();
 
-    let output = std::process::Command::new(runtime)
-        .args(["ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Status}}"])
+    let output = std::process::Command::new("nerdctl")
+        .args([
+            "--address",
+            &address,
+            "--namespace",
+            &namespace,
+            "ps",
+            "-a",
+            "--no-trunc",
+            "--filter",
+            "label=kcore.managed=true",
+            "--format",
+            "{{.ID}}\t{{.Names}}\t{{.Status}}",
+        ])
         .output();
     let Ok(out) = output else {
         return workloads;

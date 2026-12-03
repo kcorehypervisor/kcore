@@ -193,7 +193,7 @@ async fn main() -> anyhow::Result<()> {
         );
         let container_svc = InterceptedService::new(
             proto::node_container_server::NodeContainerServer::with_interceptor(
-                grpc::ContainerService::new(),
+                grpc::ContainerService::with_storage_config(cfg.storage.clone()),
                 pki::revocation::interceptor(revocation.clone()),
             ),
             limiter.interceptor(),

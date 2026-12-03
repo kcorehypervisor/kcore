@@ -251,6 +251,14 @@
               inherit (pkgs) lib;
               nixosSystem = inputs.nixpkgs.lib.nixosSystem;
             };
+            containers-module-eval = import ./tests/containers-module-eval.nix {
+              inherit pkgs;
+              inherit (pkgs) lib;
+              nixosSystem = inputs.nixpkgs.lib.nixosSystem;
+            };
+            containers-vm = import ./tests/containers-vm.nix {
+              inherit pkgs;
+            };
             slurm-module-eval = import ./tests/slurm-module-eval.nix {
               inherit pkgs;
               inherit (pkgs) lib;

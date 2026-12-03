@@ -1,0 +1,30 @@
+name: containers-vm
+
+# NixOS VM test for native containers (kcore-containerd + nerdctl). It is not
+# part of nix-checks: that job must not boot a VM.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "47 3 * * *"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  containers-vm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@v21
+
+      - name: Nix cache
+        uses: DeterminateSystems/magic-nix-cache-action@v13
+        continue-on-error: true
+
+      - name: Run the containers VM test
+        run: nix build --no-link .#checks.x86_64-linux.containers-vm

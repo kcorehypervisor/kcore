@@ -91,6 +91,7 @@ fn local_manifest_kind(kind: &str) -> Option<LocalManifestKind> {
 pub const SUPPORTED_KINDS: &[&str] = &[
     "VM",
     "Container",
+    "RegistryCredential",
     "Network",
     "SshKey",
     "SecurityGroup",
@@ -140,6 +141,9 @@ pub async fn apply(info: &ConnectionInfo, file: &str, dry_run: bool) -> Result<(
                 return ssh_key::create_from_manifest(info, file).await
             }
             "container" => return container::create_from_manifest(info, file).await,
+            "registrycredential" | "registry-credential" => {
+                return container::apply_registry_credential_from_manifest(info, file).await
+            }
             "postgresql" | "postgres" => return postgresql::create_from_manifest(info, file).await,
             "slurmcluster" | "slurm-cluster" | "slurm_cluster" => {
                 return slurm::apply_from_file(info, file).await
@@ -294,11 +298,18 @@ pub fn read_documents(file: &str) -> Result<Vec<String>> {
 /// checked first. The first failure stops the run and names the document, so
 /// the earlier ones are already applied and a re-run is safe because every
 /// apply is an upsert.
-pub async fn apply_documents(info: &ConnectionInfo, documents: &[String]) -> Result<()> {
+pub async fn apply_documents(
+    info: &ConnectionInfo,
+    documents: &[String],
+    source_file: &str,
+) -> Result<()> {
     let described = describe_documents(documents)?;
     let directory = std::env::temp_dir().join(format!("kctl-apply-{}", std::process::id()));
     std::fs::create_dir_all(&directory).context("creating a scratch directory")?;
-    let outcome = apply_each(info, documents, &described, &directory).await;
+    let source_dir = std::path::Path::new(source_file)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let outcome = apply_each(info, documents, &described, &directory, source_dir).await;
     let _ = std::fs::remove_dir_all(&directory);
     outcome
 }
@@ -308,18 +319,60 @@ async fn apply_each(
     documents: &[String],
     described: &[(String, String)],
     directory: &std::path::Path,
+    source_dir: &std::path::Path,
 ) -> Result<()> {
     let total = documents.len();
     for (index, (document, (kind, name))) in documents.iter().zip(described).enumerate() {
         println!("=== [{}/{total}] {kind} {name} ===", index + 1);
         let path = directory.join(format!("{}.yaml", index + 1));
-        std::fs::write(&path, document).context("writing a scratch manifest")?;
+        // Scratch documents live under /tmp. Rewrite relative secret paths so
+        // they still resolve beside the operator's original multi-document file.
+        let rewritten = rewrite_relative_secret_paths(document, source_dir)?;
+        std::fs::write(&path, rewritten).context("writing a scratch manifest")?;
         let path = path.to_string_lossy().into_owned();
         apply(info, &path, false)
             .await
             .with_context(|| format!("document {} of {total} ({kind} {name})", index + 1))?;
     }
     Ok(())
+}
+
+/// Rewrite relative `spec.passwordFile` values to absolute paths based on the
+/// original multi-document file's directory. Absolute paths are left alone.
+fn rewrite_relative_secret_paths(document: &str, source_dir: &std::path::Path) -> Result<String> {
+    let mut doc: serde_yaml::Value =
+        serde_yaml::from_str(document).context("parsing document before rewriting secret paths")?;
+    let Some(map) = doc.as_mapping_mut() else {
+        return Ok(document.to_string());
+    };
+    let kind = map
+        .get(serde_yaml::Value::String("kind".into()))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .replace(['_', '-'], "");
+    if kind != "registrycredential" {
+        return Ok(document.to_string());
+    }
+    let Some(serde_yaml::Value::Mapping(spec)) =
+        map.get_mut(serde_yaml::Value::String("spec".into()))
+    else {
+        return Ok(document.to_string());
+    };
+    let key = serde_yaml::Value::String("passwordFile".into());
+    let Some(serde_yaml::Value::String(rel)) = spec.get(&key).cloned() else {
+        return Ok(document.to_string());
+    };
+    let path = std::path::Path::new(&rel);
+    if path.is_absolute() {
+        return Ok(document.to_string());
+    }
+    let absolute = source_dir.join(path);
+    spec.insert(
+        key,
+        serde_yaml::Value::String(absolute.to_string_lossy().into_owned()),
+    );
+    serde_yaml::to_string(&doc).context("serializing rewritten RegistryCredential document")
 }
 
 /// Parse `kind:` out of a YAML manifest.
@@ -409,6 +462,33 @@ mod tests {
         ] {
             assert!(SUPPORTED_KINDS.contains(&kind), "{kind}");
         }
+    }
+
+    #[test]
+    fn rewrite_relative_password_file_uses_the_original_manifest_directory() {
+        let source_dir = std::path::Path::new("/home/op/manifests");
+        let rewritten = rewrite_relative_secret_paths(
+            "kind: RegistryCredential\nmetadata:\n  name: harbor\nspec:\n  server: r.example.com\n  username: robot\n  passwordFile: ./secrets/harbor.txt\n",
+            source_dir,
+        )
+        .unwrap();
+        assert!(
+            rewritten.contains("/home/op/manifests/./secrets/harbor.txt")
+                || rewritten.contains("/home/op/manifests/secrets/harbor.txt"),
+            "{rewritten}"
+        );
+        let absolute = rewrite_relative_secret_paths(
+            "kind: RegistryCredential\nmetadata:\n  name: harbor\nspec:\n  server: r.example.com\n  username: robot\n  passwordFile: /abs/token\n",
+            source_dir,
+        )
+        .unwrap();
+        assert!(absolute.contains("/abs/token"), "{absolute}");
+        let container = rewrite_relative_secret_paths(
+            "kind: Container\nmetadata:\n  name: api\nspec:\n  image: nginx\n",
+            source_dir,
+        )
+        .unwrap();
+        assert!(container.contains("kind: Container"));
     }
 
     #[test]

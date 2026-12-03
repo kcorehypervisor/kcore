@@ -105,6 +105,9 @@ jobs:
       - name: Kubernetes module eval
         run: nix build --no-link .#checks.x86_64-linux.kubernetes-module-eval
 
+      - name: Containers module eval
+        run: nix build --no-link .#checks.x86_64-linux.containers-module-eval
+
       - name: Nix format check
         run: nix build --no-link .#checks.x86_64-linux.fmt-nix
 

@@ -2412,7 +2412,8 @@ fn write_bootstrap_pki_at(
         ("sub-ca.key", &req.sub_ca_key_pem),
     ];
 
-    let has_any = certs.iter().any(|(_, content)| !content.trim().is_empty());
+    let has_any = certs.iter().any(|(_, content)| !content.trim().is_empty())
+        || !req.secrets_key_hex.trim().is_empty();
     if !has_any {
         return Ok(());
     }
@@ -2434,6 +2435,21 @@ fn write_bootstrap_pki_at(
             let mode = if is_private_key(name) { 0o600 } else { 0o644 };
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
                 .map_err(|e| Status::internal(format!("chmod {}: {e}", path.display())))?;
+        }
+    }
+
+    if !req.secrets_key_hex.trim().is_empty() {
+        let key_dir = base_dir.parent().unwrap_or(base_dir);
+        std::fs::create_dir_all(key_dir)
+            .map_err(|e| Status::internal(format!("creating {}: {e}", key_dir.display())))?;
+        let key_path = key_dir.join("secrets.key");
+        std::fs::write(&key_path, format!("{}\n", req.secrets_key_hex.trim()))
+            .map_err(|e| Status::internal(format!("writing {}: {e}", key_path.display())))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| Status::internal(format!("chmod {}: {e}", key_path.display())))?;
         }
     }
 
@@ -8620,6 +8636,7 @@ mod tests {
             os_partition_size: String::new(),
             listen_interface: String::new(),
             listen_address: String::new(),
+            secrets_key_hex: String::new(),
         };
 
         write_bootstrap_pki_at(&req, &cert_dir).expect("write certs");
@@ -8698,6 +8715,7 @@ mod tests {
             os_partition_size: String::new(),
             listen_interface: String::new(),
             listen_address: String::new(),
+            secrets_key_hex: String::new(),
         };
         write_bootstrap_pki_at(&req, &cert_dir).expect("noop cert write");
         assert!(
@@ -9228,6 +9246,7 @@ mod tests {
                 os_partition_size: String::new(),
                 listen_interface: String::new(),
                 listen_address: String::new(),
+                secrets_key_hex: String::new(),
             }),
         )
         .await
@@ -9273,6 +9292,7 @@ mod tests {
                 os_partition_size: String::new(),
                 listen_interface: String::new(),
                 listen_address: String::new(),
+                secrets_key_hex: String::new(),
             }),
         )
         .await
@@ -9355,6 +9375,7 @@ mod tests {
             os_partition_size: String::new(),
             listen_interface: String::new(),
             listen_address: String::new(),
+            secrets_key_hex: String::new(),
         };
         let args = build_install_command_args(&req).expect("should accept both flags");
         assert!(args.contains(&"--run-controller".to_string()));
@@ -9397,6 +9418,7 @@ mod tests {
             os_partition_size: String::new(),
             listen_interface: String::new(),
             listen_address: String::new(),
+            secrets_key_hex: String::new(),
         };
         let args = build_install_command_args(&req).expect("args");
         assert!(args.contains(&"--controller".to_string()));
@@ -9445,6 +9467,7 @@ mod tests {
             os_partition_size: String::new(),
             listen_interface: String::new(),
             listen_address: String::new(),
+            secrets_key_hex: String::new(),
         };
         let args = build_install_command_args(&req).expect("args");
         assert!(args.contains(&"--run-controller".to_string()));
@@ -9490,6 +9513,7 @@ mod tests {
             os_partition_size: String::new(),
             listen_interface: String::new(),
             listen_address: String::new(),
+            secrets_key_hex: String::new(),
         };
         let args = build_install_command_args(&req).expect("args");
         assert!(args.contains(&"--disable-vxlan".to_string()));
@@ -9570,6 +9594,7 @@ mod tests {
             node_id: String::new(),
             listen_interface: String::new(),
             listen_address: String::new(),
+            secrets_key_hex: String::new(),
         };
         let args = build_install_command_args(&req).expect("args");
         assert!(args.contains(&"--raid-disk".to_string()));
@@ -9613,6 +9638,7 @@ mod tests {
             os_partition_size: String::new(),
             listen_interface: String::new(),
             listen_address: String::new(),
+            secrets_key_hex: String::new(),
         };
         let args = build_install_command_args(&req).expect("args");
         assert!(!args.contains(&"--data-disk".to_string()));
@@ -9654,6 +9680,7 @@ mod tests {
             os_partition_size: String::new(),
             listen_interface: String::new(),
             listen_address: String::new(),
+            secrets_key_hex: String::new(),
         };
         let args = build_install_command_args(&req).expect("args");
         assert!(args.contains(&"192.168.1.10:9090".to_string()));

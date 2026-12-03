@@ -38,6 +38,7 @@ const INTENT: Array<[RegExp, string]> = [
   [/\bkubernetes\b|\bk8s\b/i, "kubernetes-cluster"],
   [/\bobject users?\b/i, "object-user"],
   [/\boperators?\b/i, "operator"],
+  [/\bregistry\s+credentials?\b/i, "registry-credential"],
   [/\bcontainers?\b/i, "container"],
   [/\bvolumes?\b/i, "volume"],
   [/\bsnapshot polic/i, "snapshot-policy"],
@@ -364,9 +365,22 @@ export function questionsFor(kind: ResourceKind, spec: Record<string, unknown>):
         question(
           "image",
           "Which OCI image should it run?",
-          "Example: nginx:alpine. The image reference is immutable after create.",
+          "Example: nginx:alpine. Changing the image later re-creates the container while keeping its volumes.",
           missing(spec, "image"),
           { example: "nginx:alpine" },
+        ),
+        question(
+          "registryCredential",
+          "Does this image require a RegistryCredential?",
+          "Optional. Name of a RegistryCredential resource for private registries.",
+          false,
+        ),
+        question(
+          "restartPolicy",
+          "What restart policy should it use?",
+          "One of: always (default), unless-stopped, on-failure, no.",
+          false,
+          { example: "always" },
         ),
         question(
           "network",
@@ -374,6 +388,13 @@ export function questionsFor(kind: ResourceKind, spec: Record<string, unknown>):
           "Optional. Leave empty only if the container should use the runtime default.",
           false,
         ),
+      ].filter((item) => item.required || missing(spec, item.id));
+    case "registry-credential":
+      return [
+        question("name", "What should the registry credential be called?", "Referenced by Container.spec.registryCredential.", missing(spec, "name")),
+        question("server", "Which registry host is this credential for?", "Example: registry.example.com or ghcr.io.", missing(spec, "server"), { example: "registry.example.com" }),
+        question("username", "What is the registry username?", "Example: robot$deploy.", missing(spec, "username")),
+        question("password", "What is the registry password or token?", "Encrypted with the cluster secrets key; never returned by read APIs.", missing(spec, "password")),
       ].filter((item) => item.required || missing(spec, item.id));
     case "volume":
       return [

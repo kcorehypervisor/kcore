@@ -211,6 +211,16 @@ enum Command {
         #[command(subcommand)]
         resource: DescribeResource,
     },
+    /// Fetch logs for a resource
+    Logs {
+        #[command(subcommand)]
+        resource: LogsResource,
+    },
+    /// Cluster PKI and shared secrets
+    Cluster {
+        #[command(subcommand)]
+        action: ClusterCmd,
+    },
     /// List GPUs on this machine or across the cluster
     Gpu {
         #[command(subcommand)]
@@ -1018,13 +1028,13 @@ enum DeleteResource {
         #[arg(long)]
         force: bool,
     },
-    /// Delete a container from a node
+    /// Delete a container
     Container {
         /// Container name
         name: String,
-        /// Force deletion
-        #[arg(long)]
-        force: bool,
+        /// Also delete volumes owned by this container
+        #[arg(long = "delete-volumes")]
+        delete_volumes: bool,
     },
     /// Delete a DiskLayout (controller-side; does not touch the node)
     #[command(name = "disk-layout", alias = "disklayout")]
@@ -1471,6 +1481,32 @@ enum UpdateResource {
     Version {
         #[command(subcommand)]
         action: UpdateVersionCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum LogsResource {
+    /// Fetch logs from a container via the controller
+    Container {
+        /// Container name
+        name: String,
+        /// Number of lines from the end of the log (0 = runtime default)
+        #[arg(long, default_value_t = 100)]
+        tail: u32,
+    },
+}
+
+#[derive(Subcommand)]
+enum ClusterCmd {
+    /// Install the cluster secrets key on existing controller hosts over SSH
+    #[command(name = "distribute-secrets-key")]
+    DistributeSecretsKey {
+        /// SSH target, for example root@10.0.0.10 (repeatable)
+        #[arg(long = "ssh", required = true)]
+        targets: Vec<String>,
+        /// Directory that holds secrets.key (defaults to the install certs dir)
+        #[arg(long)]
+        certs_dir: Option<PathBuf>,
     },
 }
 
@@ -2829,7 +2865,7 @@ async fn main() {
                     cmd,
                 },
         } => {
-            let info = resolve_node(&cli).unwrap_or_else(|e| fatal(&e));
+            let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
             commands::container::create(
                 &info,
                 name,
@@ -3070,10 +3106,14 @@ async fn main() {
             commands::image::delete(&info, name, *force).await
         }
         Command::Delete {
-            resource: DeleteResource::Container { name, force },
+            resource:
+                DeleteResource::Container {
+                    name,
+                    delete_volumes,
+                },
         } => {
-            let info = resolve_node(&cli).unwrap_or_else(|e| fatal(&e));
-            commands::container::delete(&info, name, *force).await
+            let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+            commands::container::delete(&info, name, *delete_volumes).await
         }
         Command::Delete {
             resource: DeleteResource::DiskLayout { name },
@@ -3115,7 +3155,7 @@ async fn main() {
         Command::Start {
             resource: StartResource::Container { name },
         } => {
-            let info = resolve_node(&cli).unwrap_or_else(|e| fatal(&e));
+            let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
             commands::container::start(&info, name).await
         }
 
@@ -3128,7 +3168,7 @@ async fn main() {
         Command::Stop {
             resource: StopResource::Container { name },
         } => {
-            let info = resolve_node(&cli).unwrap_or_else(|e| fatal(&e));
+            let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
             commands::container::stop(&info, name).await
         }
 
@@ -3512,12 +3552,37 @@ async fn main() {
         Command::Get {
             resource: GetResource::Containers { name },
         } => {
-            let info = resolve_node(&cli).unwrap_or_else(|e| fatal(&e));
+            let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
             if let Some(name) = name {
                 commands::container::get(&info, name).await
             } else {
                 commands::container::list(&info).await
             }
+        }
+
+        Command::Logs {
+            resource: LogsResource::Container { name, tail },
+        } => {
+            let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+            commands::container::logs(&info, name, *tail).await
+        }
+
+        Command::Cluster {
+            action: ClusterCmd::DistributeSecretsKey { targets, certs_dir },
+        } => {
+            let config_path = cli
+                .config
+                .clone()
+                .unwrap_or_else(|| config::default_config_path());
+            let certs_path = if let Some(dir) = certs_dir {
+                dir.clone()
+            } else {
+                config::resolve_install_certs_dir(&config_path).unwrap_or_else(|e| fatal(&e))
+            };
+            if let Err(e) = commands::cluster::distribute_secrets_key(&certs_path, targets) {
+                fatal(&format!("{e:#}"));
+            }
+            Ok(())
         }
 
         Command::Get {
@@ -4878,7 +4943,7 @@ async fn main() {
                     commands::apply::print_documents(&documents)
                 } else {
                     let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
-                    commands::apply::apply_documents(&info, &documents).await
+                    commands::apply::apply_documents(&info, &documents, file).await
                 }
             } else if local != classified.len() {
                 fatal(
