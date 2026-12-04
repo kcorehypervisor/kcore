@@ -1900,6 +1900,21 @@ enum NodeAction {
         /// dashboard and sshd bind to this address after install.
         #[arg(long = "listen-address")]
         listen_address: Option<String>,
+        /// IPv4 address for the management plane (node-agent, controller, dashboard, CRL, metrics)
+        #[arg(long = "management-address")]
+        management_address: Option<String>,
+        /// IPv4 address for sshd to listen on (repeatable)
+        #[arg(long = "ssh-listen-address")]
+        ssh_listen_address: Vec<String>,
+        /// OpenSSH public key for root (repeatable)
+        #[arg(long = "ssh-authorized-key")]
+        ssh_authorized_key: Vec<String>,
+        /// Root password authentication over SSH (true|false)
+        #[arg(long = "ssh-password-auth")]
+        ssh_password_auth: Option<bool>,
+        /// Static interface IPv4 CIDR in NIC=CIDR format (repeatable)
+        #[arg(long = "interface-address")]
+        interface_address: Vec<String>,
     },
     /// Approve a pending node to join the cluster
     Approve {
@@ -4180,6 +4195,11 @@ async fn main() {
                     node_id,
                     listen_interface,
                     listen_address,
+                    management_address,
+                    ssh_listen_address,
+                    ssh_authorized_key,
+                    ssh_password_auth,
+                    interface_address,
                 },
         } => {
             let info = resolve_node(&cli).unwrap_or_else(|e| fatal(&e));
@@ -4216,6 +4236,14 @@ async fn main() {
                 listen_address.as_deref(),
             )
             .unwrap_or_else(|e| fatal(&format!("{e:#}")));
+            let management = commands::node_resource::build_management_config_from_cli(
+                management_address.as_deref(),
+                ssh_listen_address,
+                ssh_authorized_key,
+                *ssh_password_auth,
+                interface_address,
+            )
+            .unwrap_or_else(|e| fatal(&format!("{e:#}")));
             commands::node::install(
                 &info,
                 controller_info.as_ref(),
@@ -4243,6 +4271,7 @@ async fn main() {
                 node_id.as_deref(),
                 &listen_interface,
                 &listen_address,
+                management,
                 &config_path,
             )
             .await
@@ -4973,6 +5002,10 @@ async fn main() {
                             )
                             .await
                         }
+                        Some(commands::apply::LocalManifestKind::Node) => {
+                            commands::node_resource::apply_from_str(&doc.content, &config_path)
+                                .await
+                        }
                         Some(commands::apply::LocalManifestKind::NodeInstall) => {
                             commands::node::install_from_manifest_str(&doc.content, &config_path)
                                 .await
@@ -5003,6 +5036,20 @@ async fn main() {
                         .clone()
                         .unwrap_or_else(config::default_config_path);
                     commands::cluster::apply_from_manifest(file, &config_path, *dry_run).await
+                }
+                Some(commands::apply::LocalManifestKind::Node) => {
+                    if *dry_run {
+                        println!("--- dry run ---");
+                        print!("{}", classified.content);
+                        println!("--- end ---");
+                        Ok(())
+                    } else {
+                        let config_path = cli
+                            .config
+                            .clone()
+                            .unwrap_or_else(config::default_config_path);
+                        commands::node_resource::apply_from_file(file, &config_path).await
+                    }
                 }
                 Some(commands::apply::LocalManifestKind::NodeInstall) => {
                     if *dry_run {
@@ -5050,6 +5097,10 @@ async fn main() {
                     let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
                     commands::ceph_cluster::plan_from_file(&info, file).await
                 }
+                Some(ref k) if k == "node" => {
+                    let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+                    commands::node_resource::diff_from_file(&info, file).await
+                }
                 Some(ref k)
                     if matches!(k.as_str(), "slurmcluster" | "slurm-cluster" | "slurm_cluster") =>
                 {
@@ -5057,7 +5108,7 @@ async fn main() {
                     commands::slurm::plan_from_file(&info, file).await
                 }
                 Some(other) => fatal(&format!(
-                    "kctl diff currently supports kind: DiskLayout, CephCluster, or SlurmCluster (got {other})"
+                    "kctl diff currently supports kind: DiskLayout, CephCluster, SlurmCluster, or Node (got {other})"
                 )),
                 None => fatal("manifest has no kind: field"),
             }

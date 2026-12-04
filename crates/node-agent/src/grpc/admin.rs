@@ -48,6 +48,13 @@ struct PkiRuntime {
 const BOOTSTRAP_CERT_DIR: &str = "/etc/kcore/certs";
 const INSTALL_LOG_DIR: &str = "/var/log/kcore";
 const NIXOS_CONFIG_PATH: &str = "/etc/nixos/configuration.nix";
+const KCORE_NODE_JSON_PATH: &str = "/etc/nixos/kcore-node.json";
+const NODE_AGENT_YAML_PATH: &str = "/etc/kcore/node-agent.yaml";
+const CONTROLLER_YAML_PATH: &str = "/etc/kcore/controller.yaml";
+const NODE_CONFIG_BACKUP_ROOT: &str = "/var/lib/kcore/node-config-backup";
+const NODE_CONFIG_GENERATION_PATH: &str = "/var/lib/kcore/node-config-generation";
+const NIXPKGS_REV_PATH: &str = "/etc/kcore/nixpkgs-rev";
+const HOST_FLAKE_NIX_PATH: &str = "/etc/nixos/flake.nix";
 const IMAGE_CACHE_DIR: &str = "/var/lib/kcore/images";
 const RETIRED_VMS_PATH: &str = "/var/lib/kcore/retired-vms";
 const DISK_MANAGEMENT_MODE_PATH: &str = "/etc/kcore/disk-management-mode";
@@ -481,6 +488,90 @@ fn receive_state_to_proto(
     }
 }
 
+fn validate_nic_name(interface: &str, field: &str) -> Result<(), Status> {
+    if interface.is_empty()
+        || interface.len() > 15
+        || !interface
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(Status::invalid_argument(format!(
+            "{field} {interface:?} is not a valid NIC name"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_unicast_ipv4(ip_text: &str, field: &str) -> Result<std::net::Ipv4Addr, Status> {
+    let ip: std::net::Ipv4Addr = ip_text.parse().map_err(|_| {
+        Status::invalid_argument(format!("{field}: {ip_text:?} is not an IPv4 address"))
+    })?;
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() {
+        return Err(Status::invalid_argument(format!(
+            "{field} {ip} must be a unicast IPv4 address"
+        )));
+    }
+    Ok(ip)
+}
+
+fn validate_unicast_ipv4_cidr(address: &str, field: &str) -> Result<(), Status> {
+    let (ip_text, prefix_text) = address.split_once('/').ok_or_else(|| {
+        Status::invalid_argument(format!(
+            "{field} {address:?} must be IPv4 CIDR, e.g. 10.10.5.2/24"
+        ))
+    })?;
+    validate_unicast_ipv4(ip_text, field)?;
+    let prefix: u8 = prefix_text.parse().map_err(|_| {
+        Status::invalid_argument(format!("{field} {address:?}: prefix must be a number"))
+    })?;
+    if !(1..=32).contains(&prefix) {
+        return Err(Status::invalid_argument(format!(
+            "{field} {address:?}: prefix must be between 1 and 32"
+        )));
+    }
+    Ok(())
+}
+
+fn is_management_empty(mgmt: &proto::NodeManagementConfig) -> bool {
+    mgmt.management_address.trim().is_empty()
+        && mgmt.ssh_listen_addresses.is_empty()
+        && mgmt.ssh_authorized_keys.is_empty()
+        && mgmt.ssh_password_authentication.is_none()
+        && mgmt.interfaces.is_empty()
+}
+
+fn validate_node_management_config(mgmt: &proto::NodeManagementConfig) -> Result<(), Status> {
+    let mgmt_addr = mgmt.management_address.trim();
+    if !mgmt_addr.is_empty() {
+        validate_unicast_ipv4(mgmt_addr, "management.management_address")?;
+    }
+    for (i, addr) in mgmt.ssh_listen_addresses.iter().enumerate() {
+        validate_unicast_ipv4(
+            addr.trim(),
+            &format!("management.ssh_listen_addresses[{i}]"),
+        )?;
+    }
+    for (i, key) in mgmt.ssh_authorized_keys.iter().enumerate() {
+        let trimmed = key.trim();
+        if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+            return Err(Status::invalid_argument(format!(
+                "management.ssh_authorized_keys[{i}] must be a non-empty single-line SSH public key"
+            )));
+        }
+    }
+    for (i, iface) in mgmt.interfaces.iter().enumerate() {
+        let name = iface.name.trim();
+        validate_nic_name(name, &format!("management.interfaces[{i}].name"))?;
+        for (j, cidr) in iface.cidrs.iter().enumerate() {
+            validate_unicast_ipv4_cidr(
+                cidr.trim(),
+                &format!("management.interfaces[{i}].cidrs[{j}]"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Validate the management listen pair. The installer writes these into the
 /// NixOS configuration, so the NIC name and address are checked here as well.
 fn validate_listen(interface: &str, address: &str) -> Result<(), Status> {
@@ -493,40 +584,8 @@ fn validate_listen(interface: &str, address: &str) -> Result<(), Status> {
             ))
         }
     }
-    if interface.len() > 15
-        || !interface
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    {
-        return Err(Status::invalid_argument(format!(
-            "listen_interface {interface:?} is not a valid NIC name"
-        )));
-    }
-    let (ip_text, prefix_text) = address.split_once('/').ok_or_else(|| {
-        Status::invalid_argument(format!(
-            "listen_address {address:?} must be IPv4 CIDR, e.g. 10.10.5.2/24"
-        ))
-    })?;
-    let ip: std::net::Ipv4Addr = ip_text.parse().map_err(|_| {
-        Status::invalid_argument(format!(
-            "listen_address {address:?}: {ip_text:?} is not an IPv4 address"
-        ))
-    })?;
-    let prefix: u8 = prefix_text.parse().map_err(|_| {
-        Status::invalid_argument(format!(
-            "listen_address {address:?}: prefix must be a number"
-        ))
-    })?;
-    if !(1..=32).contains(&prefix) {
-        return Err(Status::invalid_argument(format!(
-            "listen_address {address:?}: prefix must be between 1 and 32"
-        )));
-    }
-    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() {
-        return Err(Status::invalid_argument(format!(
-            "listen_address {ip} must be a unicast address on the management NIC"
-        )));
-    }
+    validate_nic_name(interface, "listen_interface")?;
+    validate_unicast_ipv4_cidr(address, "listen_address")?;
     Ok(())
 }
 
@@ -2547,7 +2606,32 @@ fn build_install_command_args(req: &proto::InstallToDiskRequest) -> Result<Vec<S
     if req.run_controller {
         args.push("--run-controller".to_string());
     }
-    if !req.listen_interface.trim().is_empty() {
+    if let Some(mgmt) = req.management.as_ref().filter(|m| !is_management_empty(m)) {
+        validate_node_management_config(mgmt)?;
+        if !mgmt.management_address.trim().is_empty() {
+            args.push("--management-address".to_string());
+            args.push(mgmt.management_address.trim().to_string());
+        }
+        for addr in &mgmt.ssh_listen_addresses {
+            args.push("--ssh-listen-address".to_string());
+            args.push(addr.trim().to_string());
+        }
+        for key in &mgmt.ssh_authorized_keys {
+            args.push("--ssh-authorized-key".to_string());
+            args.push(key.trim().to_string());
+        }
+        if let Some(pw) = mgmt.ssh_password_authentication {
+            args.push("--ssh-password-auth".to_string());
+            args.push(if pw { "true" } else { "false" }.to_string());
+        }
+        for iface in &mgmt.interfaces {
+            let name = iface.name.trim();
+            for cidr in &iface.cidrs {
+                args.push("--interface-address".to_string());
+                args.push(format!("{name}={}", cidr.trim()));
+            }
+        }
+    } else if !req.listen_interface.trim().is_empty() {
         args.push("--listen-interface".to_string());
         args.push(req.listen_interface.trim().to_string());
         args.push("--listen-address".to_string());
@@ -2607,6 +2691,241 @@ fn build_install_command_args(req: &proto::InstallToDiskRequest) -> Result<Vec<S
         args.push(req.node_id.trim().to_string());
     }
     Ok(args)
+}
+
+/// True on an installed kcoreOS host.
+///
+/// Verified against `flake.nix`: during `install-to-disk`, `/etc/kcore/installed-flake.nix`
+/// is copied to `/mnt/etc/nixos/flake.nix` and `/mnt/etc/kcore/nixpkgs-rev` is written.
+/// The live ISO only ships `/etc/kcore/installed-flake.nix` (neither `/etc/nixos/flake.nix`
+/// nor `/etc/kcore/nixpkgs-rev` exists on the ISO).
+fn is_node_installed() -> bool {
+    std::path::Path::new(NIXPKGS_REV_PATH).exists()
+        || std::path::Path::new(HOST_FLAKE_NIX_PATH).exists()
+}
+
+fn is_install_to_disk_running() -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let pid_dir = entry.path();
+        if let Ok(comm) = std::fs::read_to_string(pid_dir.join("comm")) {
+            if comm.trim() == "install-to-disk" {
+                return true;
+            }
+        }
+        if let Ok(cmdline) = std::fs::read(pid_dir.join("cmdline")) {
+            for arg in cmdline.split(|&b| b == 0) {
+                if arg.is_empty() {
+                    continue;
+                }
+                if let Ok(s) = std::str::from_utf8(arg) {
+                    if std::path::Path::new(s).file_name().and_then(|n| n.to_str())
+                        == Some("install-to-disk")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn newest_install_log_path(dir: &std::path::Path) -> String {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return String::new();
+    };
+    let mut best: Option<(std::time::SystemTime, String, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("install-to-disk-") || !name.ends_with(".log") {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let path = entry.path();
+        let is_newer = match &best {
+            None => true,
+            Some((best_mtime, best_name, _)) => (mtime, &name) > (*best_mtime, best_name),
+        };
+        if is_newer {
+            best = Some((mtime, name, path));
+        }
+    }
+    best.map(|(_, _, p)| p.display().to_string())
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct KcoreNodeJson {
+    management_address: String,
+    ssh: KcoreNodeSshJson,
+    interfaces: Vec<KcoreNodeInterfaceJson>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct KcoreNodeSshJson {
+    listen_addresses: Vec<String>,
+    authorized_keys: Vec<String>,
+    password_authentication: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct KcoreNodeInterfaceJson {
+    name: String,
+    cidrs: Vec<String>,
+}
+
+impl From<&proto::NodeManagementConfig> for KcoreNodeJson {
+    fn from(mgmt: &proto::NodeManagementConfig) -> Self {
+        Self {
+            management_address: mgmt.management_address.trim().to_string(),
+            ssh: KcoreNodeSshJson {
+                listen_addresses: mgmt
+                    .ssh_listen_addresses
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .collect(),
+                authorized_keys: mgmt
+                    .ssh_authorized_keys
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .collect(),
+                password_authentication: mgmt.ssh_password_authentication.unwrap_or(true),
+            },
+            interfaces: mgmt
+                .interfaces
+                .iter()
+                .map(|iface| KcoreNodeInterfaceJson {
+                    name: iface.name.trim().to_string(),
+                    cidrs: iface.cidrs.iter().map(|c| c.trim().to_string()).collect(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Line-based YAML value replacement for keys like `listenAddr` and `httpListenAddr`.
+/// Preserves indentation, quote style, trailing comments, and all unknown fields.
+fn rewrite_yaml_listen_field(content: &str, key: &str, new_value: &str) -> String {
+    let mut out = String::with_capacity(content.len() + 32);
+    for segment in content.split_inclusive('\n') {
+        let (line, newline) = match segment.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (segment, ""),
+        };
+        if let Some((lhs, rhs)) = line.split_once(':') {
+            if lhs.trim() == key && !lhs.trim_start().starts_with('#') {
+                let rhs_trimmed = rhs.trim_start();
+                let (val_part, comment_part) = match rhs_trimmed.find(" #") {
+                    Some(idx) => (&rhs_trimmed[..idx], &rhs_trimmed[idx..]),
+                    None => (rhs_trimmed, ""),
+                };
+                let val_trimmed = val_part.trim();
+                let formatted = if val_trimmed.starts_with('"') && val_trimmed.ends_with('"') {
+                    format!("\"{new_value}\"")
+                } else if val_trimmed.starts_with('\'') && val_trimmed.ends_with('\'') {
+                    format!("'{new_value}'")
+                } else {
+                    new_value.to_string()
+                };
+                out.push_str(lhs);
+                out.push_str(": ");
+                out.push_str(&formatted);
+                out.push_str(comment_part);
+                out.push_str(newline);
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push_str(newline);
+    }
+    out
+}
+
+fn rewrite_yaml_file_listen_fields(
+    path: &std::path::Path,
+    replacements: &[(&str, String)],
+) -> Result<(), Status> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let original = std::fs::read_to_string(path)
+        .map_err(|e| Status::internal(format!("reading {}: {e}", path.display())))?;
+    let mut updated = original.clone();
+    for (key, value) in replacements {
+        updated = rewrite_yaml_listen_field(&updated, key, value);
+    }
+    if updated != original {
+        let tmp = path.with_extension("yaml.kcore-tmp");
+        std::fs::write(&tmp, updated)
+            .map_err(|e| Status::internal(format!("writing {}: {e}", tmp.display())))?;
+        std::fs::rename(&tmp, path).map_err(|e| {
+            Status::internal(format!(
+                "renaming {} to {}: {e}",
+                tmp.display(),
+                path.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn backup_node_config_files(
+    backup_dir: &std::path::Path,
+    files: &[(&str, &std::path::Path)],
+) -> Result<(), Status> {
+    std::fs::create_dir_all(backup_dir)
+        .map_err(|e| Status::internal(format!("creating {}: {e}", backup_dir.display())))?;
+    for (name, src) in files {
+        let dst = backup_dir.join(name);
+        let absent = backup_dir.join(format!("{name}.absent"));
+        if src.exists() {
+            std::fs::copy(src, &dst).map_err(|e| {
+                Status::internal(format!(
+                    "backing up {} to {}: {e}",
+                    src.display(),
+                    dst.display()
+                ))
+            })?;
+            let _ = std::fs::remove_file(&absent);
+        } else {
+            std::fs::write(&absent, b"")
+                .map_err(|e| Status::internal(format!("writing {}: {e}", absent.display())))?;
+            let _ = std::fs::remove_file(&dst);
+        }
+    }
+    Ok(())
+}
+
+fn read_confirmed_generation(path: &std::path::Path) -> u64 {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn write_confirmed_generation(path: &std::path::Path, generation: u64) -> Result<(), Status> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| Status::internal(format!("creating {}: {e}", parent.display())))?;
+    }
+    std::fs::write(path, format!("{generation}\n"))
+        .map_err(|e| Status::internal(format!("writing {}: {e}", path.display())))
 }
 
 async fn apply_disk_layout_impl(
@@ -6724,6 +7043,9 @@ impl proto::node_admin_server::NodeAdmin for AdminService {
         }
         let req = request.into_inner();
         validate_listen(&req.listen_interface, &req.listen_address)?;
+        if let Some(mgmt) = req.management.as_ref() {
+            validate_node_management_config(mgmt)?;
+        }
         if !req.raid_disks.is_empty() {
             if req.raid_disks.len() < 2 {
                 return Err(Status::invalid_argument(
@@ -6803,6 +7125,228 @@ impl proto::node_admin_server::NodeAdmin for AdminService {
             .map_err(|e| Status::internal(format!("task join: {e}")))?;
 
         resp.map(Response::new)
+    }
+
+    async fn get_install_state(
+        &self,
+        request: Request<proto::GetInstallStateRequest>,
+    ) -> Result<Response<proto::GetInstallStateResponse>, Status> {
+        auth::require_peer_insecure_ok(&request, &[CN_KCTL, CN_CONTROLLER_PREFIX])?;
+        let node_id = self
+            .pki
+            .as_ref()
+            .map(|p| p.cfg.node_id.clone())
+            .unwrap_or_default();
+        let resp = tokio::task::spawn_blocking(move || {
+            let state = if is_node_installed() {
+                proto::get_install_state_response::State::Installed
+            } else if is_install_to_disk_running() {
+                proto::get_install_state_response::State::Installing
+            } else {
+                proto::get_install_state_response::State::LiveInstaller
+            };
+            let install_log_path = newest_install_log_path(std::path::Path::new(INSTALL_LOG_DIR));
+            let hostname = std::fs::read_to_string("/etc/hostname")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            proto::GetInstallStateResponse {
+                state: state as i32,
+                install_log_path,
+                hostname,
+                node_id,
+            }
+        })
+        .await
+        .map_err(|e| Status::internal(format!("task join: {e}")))?;
+        Ok(Response::new(resp))
+    }
+
+    async fn apply_node_config(
+        &self,
+        request: Request<proto::ApplyNodeConfigRequest>,
+    ) -> Result<Response<proto::ApplyNodeConfigResponse>, Status> {
+        auth::require_peer(&request, &[CN_CONTROLLER_PREFIX])?;
+        let req = request.into_inner();
+        let mgmt = req
+            .management
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("management config is required"))?;
+        validate_node_management_config(mgmt)?;
+
+        if !is_node_installed() {
+            return Err(Status::failed_precondition(
+                "node is not installed; ApplyNodeConfig only runs on installed nodes",
+            ));
+        }
+
+        let _guard = self.apply_lock.lock().await;
+
+        let last_confirmed =
+            read_confirmed_generation(std::path::Path::new(NODE_CONFIG_GENERATION_PATH));
+        if req.generation <= last_confirmed {
+            return Err(Status::failed_precondition(format!(
+                "generation {} must be greater than last applied generation {}",
+                req.generation, last_confirmed
+            )));
+        }
+        if let Some(armed) = crate::system_update::read_node_config_guard() {
+            if req.generation <= armed.generation {
+                return Err(Status::failed_precondition(format!(
+                    "generation {} must be greater than in-flight generation {}",
+                    req.generation, armed.generation
+                )));
+            }
+        }
+
+        let generation = req.generation;
+        let node_json = KcoreNodeJson::from(mgmt);
+        let listen_ip = if node_json.management_address.is_empty() {
+            "0.0.0.0".to_string()
+        } else {
+            node_json.management_address.clone()
+        };
+
+        tokio::task::spawn_blocking(move || -> Result<(), Status> {
+            let backup_dir = PathBuf::from(NODE_CONFIG_BACKUP_ROOT).join(generation.to_string());
+            backup_node_config_files(
+                &backup_dir,
+                &[
+                    (
+                        "kcore-node.json",
+                        std::path::Path::new(KCORE_NODE_JSON_PATH),
+                    ),
+                    (
+                        "node-agent.yaml",
+                        std::path::Path::new(NODE_AGENT_YAML_PATH),
+                    ),
+                    (
+                        "controller.yaml",
+                        std::path::Path::new(CONTROLLER_YAML_PATH),
+                    ),
+                ],
+            )?;
+
+            let json_bytes = serde_json::to_string_pretty(&node_json)
+                .map_err(|e| Status::internal(format!("serializing kcore-node.json: {e}")))?;
+            let json_path = std::path::Path::new(KCORE_NODE_JSON_PATH);
+            if let Some(parent) = json_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| Status::internal(format!("creating {}: {e}", parent.display())))?;
+            }
+            let json_tmp = json_path.with_extension("json.kcore-tmp");
+            std::fs::write(&json_tmp, format!("{json_bytes}\n"))
+                .map_err(|e| Status::internal(format!("writing {}: {e}", json_tmp.display())))?;
+            std::fs::rename(&json_tmp, json_path).map_err(|e| {
+                Status::internal(format!(
+                    "renaming {} to {}: {e}",
+                    json_tmp.display(),
+                    json_path.display()
+                ))
+            })?;
+
+            rewrite_yaml_file_listen_fields(
+                std::path::Path::new(NODE_AGENT_YAML_PATH),
+                &[("listenAddr", format!("{listen_ip}:9091"))],
+            )?;
+            rewrite_yaml_file_listen_fields(
+                std::path::Path::new(CONTROLLER_YAML_PATH),
+                &[
+                    ("listenAddr", format!("{listen_ip}:9090")),
+                    ("httpListenAddr", format!("{listen_ip}:9092")),
+                ],
+            )?;
+
+            let (_, current_toplevel) = crate::system_update::current_generations();
+            crate::system_update::arm_node_config_guard(generation, &current_toplevel, &backup_dir)
+                .map_err(Status::internal)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| Status::internal(format!("task join: {e}")))??;
+
+        let script = "export PATH=\"/run/current-system/sw/bin:$PATH\"; \
+            nixos-rebuild test --flake /etc/nixos#kcore && \
+            nixos-rebuild switch --flake /etc/nixos#kcore && \
+            systemctl restart kcore-node-agent.service && \
+            if systemctl is-active --quiet kcore-controller.service 2>/dev/null; then \
+              systemctl restart kcore-controller.service; \
+            fi";
+
+        let _ = Command::new("systemctl")
+            .args(["stop", "kcore-node-config-rebuild.service"])
+            .output()
+            .await;
+        let _ = Command::new("systemctl")
+            .args(["reset-failed", "kcore-node-config-rebuild.service"])
+            .output()
+            .await;
+
+        let out = Command::new("systemd-run")
+            .args([
+                "--unit=kcore-node-config-rebuild",
+                "--collect",
+                "--property=Type=exec",
+                "--",
+                "bash",
+                "-c",
+                script,
+            ])
+            .output()
+            .await
+            .map_err(|e| Status::internal(format!("launching kcore-node-config-rebuild: {e}")))?;
+
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(Status::internal(format!(
+                "kcore-node-config-rebuild launch failed: {stderr}"
+            )));
+        }
+
+        info!(
+            generation,
+            "ApplyNodeConfig accepted; rebuild launched with {}s revert guard",
+            crate::system_update::NODE_CONFIG_GUARD_SECONDS
+        );
+
+        Ok(Response::new(proto::ApplyNodeConfigResponse {
+            accepted: true,
+            message: format!(
+                "node config generation {generation} accepted; switch guard armed for {}s",
+                crate::system_update::NODE_CONFIG_GUARD_SECONDS
+            ),
+        }))
+    }
+
+    async fn confirm_node_config(
+        &self,
+        request: Request<proto::ConfirmNodeConfigRequest>,
+    ) -> Result<Response<proto::ConfirmNodeConfigResponse>, Status> {
+        auth::require_peer(&request, &[CN_CONTROLLER_PREFIX])?;
+        let generation = request.into_inner().generation;
+        let disarmed = tokio::task::spawn_blocking(move || {
+            crate::system_update::disarm_node_config_guard(generation)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("task join: {e}")))?
+        .map_err(Status::internal)?;
+
+        match disarmed {
+            Some(_) => {
+                write_confirmed_generation(
+                    std::path::Path::new(NODE_CONFIG_GENERATION_PATH),
+                    generation,
+                )?;
+                info!(generation, "ConfirmNodeConfig disarmed switch guard");
+                Ok(Response::new(proto::ConfirmNodeConfigResponse {
+                    confirmed: true,
+                    message: format!("confirmed node config generation {generation}"),
+                }))
+            }
+            None => Ok(Response::new(proto::ConfirmNodeConfigResponse {
+                confirmed: false,
+                message: format!("no armed node config guard matching generation {generation}"),
+            })),
+        }
     }
 
     async fn prepare_system_update(
@@ -8637,6 +9181,7 @@ mod tests {
             listen_interface: String::new(),
             listen_address: String::new(),
             secrets_key_hex: String::new(),
+            management: None,
         };
 
         write_bootstrap_pki_at(&req, &cert_dir).expect("write certs");
@@ -8716,6 +9261,7 @@ mod tests {
             listen_interface: String::new(),
             listen_address: String::new(),
             secrets_key_hex: String::new(),
+            management: None,
         };
         write_bootstrap_pki_at(&req, &cert_dir).expect("noop cert write");
         assert!(
@@ -9247,6 +9793,7 @@ mod tests {
                 listen_interface: String::new(),
                 listen_address: String::new(),
                 secrets_key_hex: String::new(),
+                management: None,
             }),
         )
         .await
@@ -9293,6 +9840,7 @@ mod tests {
                 listen_interface: String::new(),
                 listen_address: String::new(),
                 secrets_key_hex: String::new(),
+                management: None,
             }),
         )
         .await
@@ -9376,6 +9924,7 @@ mod tests {
             listen_interface: String::new(),
             listen_address: String::new(),
             secrets_key_hex: String::new(),
+            management: None,
         };
         let args = build_install_command_args(&req).expect("should accept both flags");
         assert!(args.contains(&"--run-controller".to_string()));
@@ -9419,6 +9968,7 @@ mod tests {
             listen_interface: String::new(),
             listen_address: String::new(),
             secrets_key_hex: String::new(),
+            management: None,
         };
         let args = build_install_command_args(&req).expect("args");
         assert!(args.contains(&"--controller".to_string()));
@@ -9468,6 +10018,7 @@ mod tests {
             listen_interface: String::new(),
             listen_address: String::new(),
             secrets_key_hex: String::new(),
+            management: None,
         };
         let args = build_install_command_args(&req).expect("args");
         assert!(args.contains(&"--run-controller".to_string()));
@@ -9514,6 +10065,7 @@ mod tests {
             listen_interface: String::new(),
             listen_address: String::new(),
             secrets_key_hex: String::new(),
+            management: None,
         };
         let args = build_install_command_args(&req).expect("args");
         assert!(args.contains(&"--disable-vxlan".to_string()));
@@ -9528,6 +10080,151 @@ mod tests {
         assert!(validate_listen("eth1;rm", "10.10.5.2/24").is_err());
         assert!(validate_listen("eth1", "10.10.5.2").is_err());
         assert!(validate_listen("eth1", "255.255.255.255/32").is_err());
+    }
+
+    #[test]
+    fn build_install_command_args_with_management_config() {
+        let req = proto::InstallToDiskRequest {
+            os_disk: "/dev/sda".to_string(),
+            run_controller: true,
+            listen_interface: "eth1".to_string(),
+            listen_address: "10.10.5.2/24".to_string(),
+            management: Some(proto::NodeManagementConfig {
+                management_address: "57.128.232.65".to_string(),
+                ssh_listen_addresses: vec!["57.128.232.65".to_string(), "10.10.5.2".to_string()],
+                ssh_authorized_keys: vec!["ssh-ed25519 AAAA admin@laptop".to_string()],
+                ssh_password_authentication: Some(false),
+                interfaces: vec![proto::InterfaceAddress {
+                    name: "enp2s0f1np1".to_string(),
+                    cidrs: vec!["10.10.5.2/24".to_string()],
+                }],
+            }),
+            ..Default::default()
+        };
+        let args = build_install_command_args(&req).expect("args");
+        assert!(!args.contains(&"--listen-interface".to_string()));
+        assert!(!args.contains(&"--listen-address".to_string()));
+        let pairs: Vec<(&str, &str)> = args
+            .windows(2)
+            .map(|w| (w[0].as_str(), w[1].as_str()))
+            .collect();
+        assert!(pairs.contains(&("--management-address", "57.128.232.65")));
+        assert!(pairs.contains(&("--ssh-listen-address", "57.128.232.65")));
+        assert!(pairs.contains(&("--ssh-listen-address", "10.10.5.2")));
+        assert!(pairs.contains(&("--ssh-authorized-key", "ssh-ed25519 AAAA admin@laptop")));
+        assert!(pairs.contains(&("--ssh-password-auth", "false")));
+        assert!(pairs.contains(&("--interface-address", "enp2s0f1np1=10.10.5.2/24")));
+    }
+
+    #[test]
+    fn validate_node_management_config_rejects_bad_values() {
+        assert!(
+            validate_node_management_config(&proto::NodeManagementConfig {
+                management_address: "127.0.0.1".to_string(),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_node_management_config(&proto::NodeManagementConfig {
+                ssh_listen_addresses: vec!["not-an-ip".to_string()],
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_node_management_config(&proto::NodeManagementConfig {
+                ssh_authorized_keys: vec!["ssh-ed25519 AAAA\nnext".to_string()],
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_node_management_config(&proto::NodeManagementConfig {
+                interfaces: vec![proto::InterfaceAddress {
+                    name: "eth0;bad".to_string(),
+                    cidrs: vec!["10.10.5.2/24".to_string()],
+                }],
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_node_management_config(&proto::NodeManagementConfig {
+                interfaces: vec![proto::InterfaceAddress {
+                    name: "eth0".to_string(),
+                    cidrs: vec!["10.10.5.2/33".to_string()],
+                }],
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rewrite_yaml_listen_field_preserves_unknown_fields_and_formatting() {
+        let agent_yaml = "\
+nodeId: node-1
+listenAddr: \"0.0.0.0:9091\" # grpc
+customField: keep-me
+nested:
+  other: true
+";
+        let updated = rewrite_yaml_listen_field(agent_yaml, "listenAddr", "10.10.5.2:9091");
+        assert_eq!(
+            updated,
+            "\
+nodeId: node-1
+listenAddr: \"10.10.5.2:9091\" # grpc
+customField: keep-me
+nested:
+  other: true
+"
+        );
+
+        let controller_yaml = "\
+listenAddr: 0.0.0.0:9090
+pki:
+  httpListenAddr: 0.0.0.0:9092
+  caCertFile: /etc/kcore/certs/ca.crt
+";
+        let updated =
+            rewrite_yaml_listen_field(controller_yaml, "listenAddr", "57.128.232.65:9090");
+        let updated = rewrite_yaml_listen_field(&updated, "httpListenAddr", "57.128.232.65:9092");
+        assert_eq!(
+            updated,
+            "\
+listenAddr: 57.128.232.65:9090
+pki:
+  httpListenAddr: 57.128.232.65:9092
+  caCertFile: /etc/kcore/certs/ca.crt
+"
+        );
+    }
+
+    #[test]
+    fn kcore_node_json_serializes_camel_case_schema() {
+        let mgmt = proto::NodeManagementConfig {
+            management_address: "57.128.232.65".to_string(),
+            ssh_listen_addresses: vec!["57.128.232.65".to_string()],
+            ssh_authorized_keys: vec!["ssh-ed25519 AAAA admin@laptop".to_string()],
+            ssh_password_authentication: Some(false),
+            interfaces: vec![proto::InterfaceAddress {
+                name: "enp2s0f1np1".to_string(),
+                cidrs: vec!["10.10.5.2/24".to_string()],
+            }],
+        };
+        let v: serde_json::Value =
+            serde_json::to_value(KcoreNodeJson::from(&mgmt)).expect("json value");
+        assert_eq!(v["managementAddress"], "57.128.232.65");
+        assert_eq!(v["ssh"]["listenAddresses"][0], "57.128.232.65");
+        assert_eq!(
+            v["ssh"]["authorizedKeys"][0],
+            "ssh-ed25519 AAAA admin@laptop"
+        );
+        assert_eq!(v["ssh"]["passwordAuthentication"], false);
+        assert_eq!(v["interfaces"][0]["name"], "enp2s0f1np1");
+        assert_eq!(v["interfaces"][0]["cidrs"][0], "10.10.5.2/24");
     }
 
     #[test]
@@ -9595,6 +10292,7 @@ mod tests {
             listen_interface: String::new(),
             listen_address: String::new(),
             secrets_key_hex: String::new(),
+            management: None,
         };
         let args = build_install_command_args(&req).expect("args");
         assert!(args.contains(&"--raid-disk".to_string()));
@@ -9639,6 +10337,7 @@ mod tests {
             listen_interface: String::new(),
             listen_address: String::new(),
             secrets_key_hex: String::new(),
+            management: None,
         };
         let args = build_install_command_args(&req).expect("args");
         assert!(!args.contains(&"--data-disk".to_string()));
@@ -9681,6 +10380,7 @@ mod tests {
             listen_interface: String::new(),
             listen_address: String::new(),
             secrets_key_hex: String::new(),
+            management: None,
         };
         let args = build_install_command_args(&req).expect("args");
         assert!(args.contains(&"192.168.1.10:9090".to_string()));

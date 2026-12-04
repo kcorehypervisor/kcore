@@ -490,6 +490,7 @@ const EVT_VOLUME_SNAPSHOT_CREATE: &str = "volume_snapshot.create";
 const EVT_VOLUME_SNAPSHOT_DELETE: &str = "volume_snapshot.delete";
 const EVT_DISK_LAYOUT_CREATE: &str = "disk_layout.create";
 const EVT_DISK_LAYOUT_DELETE: &str = "disk_layout.delete";
+const EVT_NODE_SPEC_UPSERT: &str = "node_spec.upsert";
 const EVT_CLUSTER_UPDATE_CREATE: &str = "cluster_update.create";
 const EVT_CLUSTER_UPDATE_APPROVE: &str = "cluster_update.approve";
 const EVT_CLUSTER_UPDATE_CANCEL: &str = "cluster_update.cancel";
@@ -6463,6 +6464,185 @@ impl ControllerService {
             disk_layout: Some(disk_layout_to_proto(&stored)),
             action,
             changed_fields,
+        }))
+    }
+
+    fn node_spec_is_controller(spec_json: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(spec_json)
+            .ok()
+            .and_then(|v| v.get("controller")?.get("run")?.as_bool())
+            .unwrap_or(false)
+    }
+
+    fn node_spec_to_proto(row: &crate::db::NodeSpecRow) -> controller_proto::NodeSpecRecord {
+        controller_proto::NodeSpecRecord {
+            node_id: row.node_id.clone(),
+            generation: row.generation.max(0) as u64,
+            spec_json: row.spec_json.clone(),
+            observed_generation: row.observed_generation.max(0) as u64,
+            phase: row.phase.clone(),
+            message: row.message.clone(),
+        }
+    }
+
+    async fn plan_node_spec_impl(
+        &self,
+        req: controller_proto::PlanNodeSpecRequest,
+    ) -> Result<Response<controller_proto::PlanNodeSpecResponse>, Status> {
+        let node_id = req.node_id.trim().to_string();
+        if node_id.is_empty() {
+            return Err(Status::invalid_argument("node_id is required"));
+        }
+        let spec_json = req.spec_json.trim();
+        super::diff::validate_node_spec_json(spec_json).map_err(Status::invalid_argument)?;
+        if self
+            .db
+            .get_node(&node_id)
+            .map_err(|e| Status::internal(e.to_string()))?
+            .is_none()
+        {
+            return Err(Status::not_found(format!(
+                "node '{node_id}' is not registered"
+            )));
+        }
+
+        let existing = self
+            .db
+            .get_node_spec(&node_id)
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let node_is_controller = existing
+            .as_ref()
+            .map(|r| Self::node_spec_is_controller(&r.spec_json))
+            .unwrap_or_else(|| Self::node_spec_is_controller(spec_json));
+
+        let d = super::diff::diff_node_spec(
+            existing.as_ref().map(|r| r.spec_json.as_str()),
+            spec_json,
+            node_is_controller,
+        );
+        let ok = d.refused.is_empty();
+        let message = if ok {
+            String::new()
+        } else {
+            format!(
+                "cannot change immutable field(s) on node '{node_id}': {}",
+                d.refused.join(", ")
+            )
+        };
+        Ok(Response::new(controller_proto::PlanNodeSpecResponse {
+            action: d.action as i32,
+            generation: existing.map(|r| r.generation.max(0) as u64).unwrap_or(0),
+            changed_fields: d.changed,
+            refused_fields: d.refused,
+            ok,
+            message,
+        }))
+    }
+
+    async fn apply_node_spec_impl(
+        &self,
+        actor: &str,
+        req: controller_proto::ApplyNodeSpecRequest,
+    ) -> Result<Response<controller_proto::ApplyNodeSpecResponse>, Status> {
+        let node_id = req.node_id.trim().to_string();
+        if node_id.is_empty() {
+            return Err(Status::invalid_argument("node_id is required"));
+        }
+        let spec_json = req.spec_json.trim();
+        super::diff::validate_node_spec_json(spec_json).map_err(Status::invalid_argument)?;
+        if self
+            .db
+            .get_node(&node_id)
+            .map_err(|e| Status::internal(e.to_string()))?
+            .is_none()
+        {
+            return Err(Status::not_found(format!(
+                "node '{node_id}' is not registered"
+            )));
+        }
+
+        let existing = self
+            .db
+            .get_node_spec(&node_id)
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let node_is_controller = existing
+            .as_ref()
+            .map(|r| Self::node_spec_is_controller(&r.spec_json))
+            .unwrap_or_else(|| Self::node_spec_is_controller(spec_json));
+
+        let d = super::diff::diff_node_spec(
+            existing.as_ref().map(|r| r.spec_json.as_str()),
+            spec_json,
+            node_is_controller,
+        );
+        if !d.refused.is_empty() {
+            return Err(Status::invalid_argument(format!(
+                "cannot change immutable field(s) on node '{node_id}': {}",
+                d.refused.join(", ")
+            )));
+        }
+
+        if d.action == controller_proto::ApplyAction::Unchanged {
+            let generation = existing.map(|r| r.generation.max(0) as u64).unwrap_or(0);
+            return Ok(Response::new(controller_proto::ApplyNodeSpecResponse {
+                action: controller_proto::ApplyAction::Unchanged as i32,
+                generation,
+                changed_fields: Vec::new(),
+                message: String::new(),
+            }));
+        }
+
+        let stored = self
+            .db
+            .upsert_node_spec(&node_id, spec_json)
+            .map_err(|e| Status::internal(format!("upserting node spec: {e}")))?;
+
+        self.log_replication_event(
+            actor,
+            Some("ApplyNodeSpec"),
+            EVT_NODE_SPEC_UPSERT,
+            &format!("node-spec/{node_id}"),
+            serde_json::json!({
+                "nodeId": node_id,
+                "generation": stored.generation,
+                "specJson": spec_json,
+            }),
+        );
+
+        Ok(Response::new(controller_proto::ApplyNodeSpecResponse {
+            action: d.action as i32,
+            generation: stored.generation.max(0) as u64,
+            changed_fields: d.changed,
+            message: String::new(),
+        }))
+    }
+
+    async fn get_node_spec_impl(
+        &self,
+        req: controller_proto::GetNodeSpecRequest,
+    ) -> Result<Response<controller_proto::NodeSpecRecord>, Status> {
+        let node_id = req.node_id.trim();
+        if node_id.is_empty() {
+            return Err(Status::invalid_argument("node_id is required"));
+        }
+        let row = self
+            .db
+            .get_node_spec(node_id)
+            .map_err(|e| Status::internal(e.to_string()))?
+            .ok_or_else(|| Status::not_found(format!("node spec for '{node_id}' not found")))?;
+        Ok(Response::new(Self::node_spec_to_proto(&row)))
+    }
+
+    async fn list_node_specs_impl(
+        &self,
+    ) -> Result<Response<controller_proto::ListNodeSpecsResponse>, Status> {
+        let rows = self
+            .db
+            .list_node_specs()
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let nodes = rows.iter().map(Self::node_spec_to_proto).collect();
+        Ok(Response::new(controller_proto::ListNodeSpecsResponse {
+            nodes,
         }))
     }
 
@@ -18298,6 +18478,41 @@ impl controller_proto::controller_server::Controller for ControllerService {
         let actor = Self::audit_actor(&request);
         self.delete_disk_layout_impl(&actor, request.into_inner())
             .await
+    }
+
+    async fn plan_node_spec(
+        &self,
+        request: Request<controller_proto::PlanNodeSpecRequest>,
+    ) -> Result<Response<controller_proto::PlanNodeSpecResponse>, Status> {
+        self.require_operator(&request, OperatorRole::ReadOnly)?;
+        self.plan_node_spec_impl(request.into_inner()).await
+    }
+
+    async fn apply_node_spec(
+        &self,
+        request: Request<controller_proto::ApplyNodeSpecRequest>,
+    ) -> Result<Response<controller_proto::ApplyNodeSpecResponse>, Status> {
+        self.require_operator(&request, OperatorRole::ClusterAdmin)?;
+        let actor = Self::audit_actor(&request);
+        self.apply_node_spec_impl(&actor, request.into_inner())
+            .await
+    }
+
+    async fn get_node_spec(
+        &self,
+        request: Request<controller_proto::GetNodeSpecRequest>,
+    ) -> Result<Response<controller_proto::NodeSpecRecord>, Status> {
+        self.require_operator(&request, OperatorRole::ReadOnly)?;
+        self.get_node_spec_impl(request.into_inner()).await
+    }
+
+    async fn list_node_specs(
+        &self,
+        request: Request<controller_proto::ListNodeSpecsRequest>,
+    ) -> Result<Response<controller_proto::ListNodeSpecsResponse>, Status> {
+        self.require_operator(&request, OperatorRole::ReadOnly)?;
+        let _ = request.into_inner();
+        self.list_node_specs_impl().await
     }
 
     async fn plan_ceph_cluster(

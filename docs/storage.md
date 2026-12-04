@@ -74,25 +74,31 @@ kctl --node 57.128.232.65:9091 node install \
   --storage-backend filesystem
 ```
 
-YAML equivalent (`examples/errepi/cluster.yaml`):
+YAML equivalent (`examples/node/controller.yaml`):
 
 ```yaml
-kind: NodeInstall
+kind: Node
 metadata:
   name: pmv1c7xs-waw1
 spec:
-  node: 57.128.232.65:9091
-  runController: true
-  storageBackend: filesystem
-  raid:
-    level: 1
-    osSize: 100G
-    disks:
-      - /dev/nvme0n1
-      - /dev/nvme1n1
+  installer:
+    address: 57.128.232.65:9091
+    insecure: true
+  hostname: pmv1c7xs-waw1
+  controller:
+    run: true
+  disks:
+    raid:
+      level: 1
+      osSize: 100G
+      disks:
+        - /dev/nvme0n1
+        - /dev/nvme1n1
+  storage:
+    backend: filesystem
 ```
 
-`raid` cannot be combined with `osDisk` or `dataDisks`.
+`raid` cannot be combined with `osDisk` or `dataDisks`. (`kind: NodeInstall` is kept as a deprecated alias for one release.)
 
 Boot with a failed member:
 
@@ -164,6 +170,8 @@ kctl --node 192.168.40.105:9091 node install \
   --zfs-pool-name tank0 \
   --zfs-dataset-prefix kcore-
 ```
+
+The kcoreOS live ISO ships the ZFS kernel module and userland and loads it on demand when `--data-disk-mode zfs` (or `--storage-backend zfs`) is used, so no ISO rebuild is needed. The installer exports the pool before reboot so the installed host imports it cleanly.
 
 Notes:
 

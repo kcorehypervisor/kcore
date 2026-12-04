@@ -57,6 +57,7 @@ mod metrics_targets;
 mod net_policy;
 mod nixgen;
 mod node_client;
+mod node_reconciler;
 mod object_store_reconciler;
 mod object_store_spec;
 mod path_safety;
@@ -238,6 +239,7 @@ async fn main() -> anyhow::Result<()> {
             sub_ca: sub_ca.clone(),
         },
     );
+    node_reconciler::spawn_node_spec_reconciler(database.clone(), clients.clone());
     slurm_cluster_reconciler::spawn_slurm_cluster_reconciler(
         database.clone(),
         clients.clone(),

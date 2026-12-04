@@ -1561,6 +1561,134 @@ pub fn current_generations() -> (String, String) {
     )
 }
 
+pub const NODE_CONFIG_GUARD_STATE: &str = "/var/lib/kcore/node-config-guard.json";
+const NODE_CONFIG_GUARD_UNIT: &str = "kcore-node-config-guard";
+pub const NODE_CONFIG_GUARD_SECONDS: u64 = 300;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeConfigGuardState {
+    pub generation: u64,
+    pub previous_toplevel: String,
+    pub backup_dir: String,
+}
+
+/// Shell script for the day-2 node-config revert guard timer.
+/// Runs from PID 1 so it outlives node-agent restarts; if `state_file` is
+/// still present when the timer fires, it restores the backed-up config files,
+/// switches back to `previous`, and restarts the daemons.
+pub fn node_config_guard_script(previous: &str, backup_dir: &Path, state_file: &Path) -> String {
+    let dir = backup_dir.display();
+    let state = state_file.display();
+    format!(
+        r#"set -u
+[ -f "{state}" ] || exit 0
+rm -f "{state}"
+systemctl stop {NODE_CONFIG_GUARD_UNIT}.timer 2>/dev/null || true
+restore_file() {{
+  name="$1"
+  dest="$2"
+  if [ -f "{dir}/$name" ]; then
+    cp "{dir}/$name" "$dest.kcore-tmp" && mv -f "$dest.kcore-tmp" "$dest"
+  elif [ -e "{dir}/$name.absent" ]; then
+    rm -f "$dest"
+  fi
+}}
+restore_file "kcore-node.json" "/etc/nixos/kcore-node.json"
+restore_file "node-agent.yaml" "/etc/kcore/node-agent.yaml"
+restore_file "controller.yaml" "/etc/kcore/controller.yaml"
+nix-env -p {SYSTEM_PROFILE} --set {previous}
+{previous}/bin/switch-to-configuration switch
+systemctl restart kcore-node-agent.service 2>/dev/null || true
+if systemctl is-active --quiet kcore-controller.service 2>/dev/null; then
+  systemctl restart kcore-controller.service 2>/dev/null || true
+fi
+"#
+    )
+}
+
+/// Read the currently armed node-config guard state, if any.
+pub fn read_node_config_guard() -> Option<NodeConfigGuardState> {
+    let raw = fs::read_to_string(NODE_CONFIG_GUARD_STATE).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Arm a 300-second revert guard for `ApplyNodeConfig`.
+pub fn arm_node_config_guard(
+    generation: u64,
+    previous_toplevel: &str,
+    backup_dir: &Path,
+) -> Result<(), String> {
+    if previous_toplevel.is_empty() {
+        return Err("cannot tell which generation is running; refusing to switch".into());
+    }
+    let state_path = Path::new(NODE_CONFIG_GUARD_STATE);
+    if let Some(parent) = state_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    }
+    let state = NodeConfigGuardState {
+        generation,
+        previous_toplevel: previous_toplevel.to_string(),
+        backup_dir: backup_dir.display().to_string(),
+    };
+    let json = serde_json::to_string_pretty(&state)
+        .map_err(|e| format!("serializing node-config guard state: {e}"))?;
+    fs::write(state_path, json).map_err(|e| format!("writing {NODE_CONFIG_GUARD_STATE}: {e}"))?;
+
+    stop_node_config_guard_unit();
+    let tools = resolved(Path::new("/run/current-system/sw"));
+    let script = node_config_guard_script(previous_toplevel, backup_dir, state_path);
+    let status = Command::new("systemd-run")
+        .args([
+            &format!("--unit={NODE_CONFIG_GUARD_UNIT}"),
+            &format!("--on-active={NODE_CONFIG_GUARD_SECONDS}"),
+            "--timer-property=AccuracySec=1s",
+            &format!("--setenv=PATH={tools}/bin"),
+            "--collect",
+            &format!("{tools}/bin/sh"),
+            "-c",
+            &script,
+        ])
+        .status()
+        .map_err(|e| format!("systemd-run: {e}"))?;
+    if !status.success() {
+        let _ = fs::remove_file(state_path);
+        return Err("could not arm the node-config switch guard".into());
+    }
+    Ok(())
+}
+
+fn stop_node_config_guard_unit() {
+    let _ = Command::new("systemctl")
+        .args([
+            "stop",
+            &format!("{NODE_CONFIG_GUARD_UNIT}.timer"),
+            &format!("{NODE_CONFIG_GUARD_UNIT}.service"),
+        ])
+        .status();
+    let _ = Command::new("systemctl")
+        .args(["reset-failed", &format!("{NODE_CONFIG_GUARD_UNIT}.service")])
+        .status();
+}
+
+/// Disarm the node-config guard if it is armed for `generation`.
+/// Returns `Ok(Some(state))` when disarmed, `Ok(None)` when no guard is armed
+/// or the armed generation does not match.
+pub fn disarm_node_config_guard(generation: u64) -> Result<Option<NodeConfigGuardState>, String> {
+    let Some(state) = read_node_config_guard() else {
+        return Ok(None);
+    };
+    if state.generation != generation {
+        return Ok(None);
+    }
+    stop_node_config_guard_unit();
+    let _ = fs::remove_file(NODE_CONFIG_GUARD_STATE);
+    if !state.backup_dir.is_empty() {
+        let _ = fs::remove_dir_all(&state.backup_dir);
+    }
+    Ok(Some(state))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

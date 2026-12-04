@@ -437,6 +437,162 @@ fn rules_match(
     stored_keys == incoming_keys
 }
 
+// ---------- NodeSpec ----------
+
+/// Result of diffing a stored canonical `Node` spec JSON against an incoming one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeSpecDiff {
+    pub action: controller_proto::ApplyAction,
+    pub changed: Vec<String>,
+    pub refused: Vec<String>,
+}
+
+const NODE_SPEC_ALLOWED_TOP_KEYS: &[&str] = &[
+    "hostname",
+    "dcId",
+    "controller",
+    "disks",
+    "storage",
+    "management",
+    "ssh",
+    "network",
+];
+
+/// Validate that `spec_json` is a JSON object whose top-level keys are valid
+/// canonical `Node` spec keys (excluding `installer`).
+pub fn validate_node_spec_json(spec_json: &str) -> Result<serde_json::Value, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(spec_json).map_err(|e| format!("invalid spec_json: {e}"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "spec_json must be a JSON object".to_string())?;
+    for key in obj.keys() {
+        if !NODE_SPEC_ALLOWED_TOP_KEYS.contains(&key.as_str()) {
+            return Err(format!("unknown or disallowed field in spec_json: '{key}'"));
+        }
+    }
+    Ok(value)
+}
+
+fn collect_changed_paths(
+    prefix: &str,
+    old: Option<&serde_json::Value>,
+    new: Option<&serde_json::Value>,
+    out: &mut Vec<String>,
+) {
+    match (old, new) {
+        (Some(a), Some(b)) if a == b => {}
+        (Some(serde_json::Value::Object(a)), Some(serde_json::Value::Object(b))) => {
+            let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
+            keys.sort();
+            keys.dedup();
+            for key in keys {
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                collect_changed_paths(&path, a.get(key), b.get(key), out);
+            }
+        }
+        (Some(serde_json::Value::Object(a)), None) => {
+            let mut keys: Vec<&String> = a.keys().collect();
+            keys.sort();
+            for key in keys {
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                collect_changed_paths(&path, a.get(key), None, out);
+            }
+        }
+        (None, Some(serde_json::Value::Object(b))) => {
+            let mut keys: Vec<&String> = b.keys().collect();
+            keys.sort();
+            for key in keys {
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                collect_changed_paths(&path, None, b.get(key), out);
+            }
+        }
+        _ => {
+            if !prefix.is_empty() {
+                out.push(prefix.to_string());
+            }
+        }
+    }
+}
+
+fn is_node_spec_field_refused(path: &str, node_is_controller: bool) -> bool {
+    if path == "hostname"
+        || path == "disks"
+        || path.starts_with("disks.")
+        || path == "storage"
+        || path.starts_with("storage.")
+        || path == "controller"
+        || path == "controller.run"
+        || path == "controller.join"
+        || path.starts_with("controller.")
+    {
+        return true;
+    }
+    if node_is_controller && path == "management.address" {
+        return true;
+    }
+    false
+}
+
+/// Compare an optional stored canonical `Node` spec JSON against an incoming
+/// one, classifying changed paths into mutable (`changed`) and immutable
+/// (`refused`) according to `docs/node-resource.md`.
+pub fn diff_node_spec(
+    old_json: Option<&str>,
+    new_json: &str,
+    node_is_controller: bool,
+) -> NodeSpecDiff {
+    let Some(old_str) = old_json else {
+        return NodeSpecDiff {
+            action: controller_proto::ApplyAction::Created,
+            changed: Vec::new(),
+            refused: Vec::new(),
+        };
+    };
+
+    let old_val: serde_json::Value =
+        serde_json::from_str(old_str).unwrap_or(serde_json::Value::Null);
+    let new_val: serde_json::Value =
+        serde_json::from_str(new_json).unwrap_or(serde_json::Value::Null);
+
+    let mut raw_paths = Vec::new();
+    collect_changed_paths("", Some(&old_val), Some(&new_val), &mut raw_paths);
+
+    let mut changed = Vec::new();
+    let mut refused = Vec::new();
+    for path in raw_paths {
+        if is_node_spec_field_refused(&path, node_is_controller) {
+            refused.push(path);
+        } else {
+            changed.push(path);
+        }
+    }
+
+    let action = if changed.is_empty() && refused.is_empty() {
+        controller_proto::ApplyAction::Unchanged
+    } else {
+        controller_proto::ApplyAction::Updated
+    };
+
+    NodeSpecDiff {
+        action,
+        changed,
+        refused,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -929,6 +1085,139 @@ mod tests {
             diff.is_unchanged(),
             "TCP vs tcp must compare equal, got {diff:?}"
         );
+    }
+
+    fn base_node_spec_json(controller_run: bool) -> String {
+        serde_json::json!({
+            "hostname": "node-1",
+            "dcId": "WAW1",
+            "controller": {
+                "run": controller_run,
+                "join": if controller_run { vec![] } else { vec!["10.0.0.1:9090"] }
+            },
+            "disks": {
+                "raid": {
+                    "level": 1,
+                    "osSize": "100G",
+                    "disks": ["/dev/nvme0n1", "/dev/nvme1n1"]
+                }
+            },
+            "storage": {
+                "backend": "zfs",
+                "zfsPoolName": "tank0",
+                "zfsDatasetPrefix": "kcore-"
+            },
+            "management": {
+                "address": "57.128.232.65"
+            },
+            "ssh": {
+                "listenAddresses": ["57.128.232.65"],
+                "authorizedKeys": ["ssh-ed25519 AAAA admin@laptop"],
+                "passwordAuthentication": false
+            },
+            "network": {
+                "interfaces": [
+                    { "name": "enp2s0f1np1", "addresses": ["10.10.5.2/24"] }
+                ]
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn node_spec_created_when_no_old() {
+        let new = base_node_spec_json(false);
+        let d = diff_node_spec(None, &new, false);
+        assert_eq!(d.action, controller_proto::ApplyAction::Created);
+        assert!(d.changed.is_empty());
+        assert!(d.refused.is_empty());
+    }
+
+    #[test]
+    fn node_spec_unchanged_when_identical() {
+        let spec = base_node_spec_json(false);
+        let d = diff_node_spec(Some(&spec), &spec, false);
+        assert_eq!(d.action, controller_proto::ApplyAction::Unchanged);
+        assert!(d.changed.is_empty());
+        assert!(d.refused.is_empty());
+    }
+
+    #[test]
+    fn node_spec_allows_mutable_fields() {
+        let old = base_node_spec_json(false);
+        let mut v: serde_json::Value = serde_json::from_str(&old).unwrap();
+        v["dcId"] = serde_json::json!("FRA1");
+        v["management"]["address"] = serde_json::json!("10.10.5.2");
+        v["ssh"]["listenAddresses"] = serde_json::json!(["57.128.232.65", "10.10.5.2"]);
+        v["ssh"]["authorizedKeys"] = serde_json::json!(["ssh-ed25519 BBBB ops@host"]);
+        v["ssh"]["passwordAuthentication"] = serde_json::json!(true);
+        v["network"]["interfaces"] = serde_json::json!([
+            { "name": "enp2s0f1np1", "addresses": ["10.10.5.9/24"] }
+        ]);
+        let new = v.to_string();
+
+        let d = diff_node_spec(Some(&old), &new, false);
+        assert_eq!(d.action, controller_proto::ApplyAction::Updated);
+        assert!(d.refused.is_empty());
+        assert_eq!(
+            d.changed,
+            vec![
+                "dcId",
+                "management.address",
+                "network.interfaces",
+                "ssh.authorizedKeys",
+                "ssh.listenAddresses",
+                "ssh.passwordAuthentication",
+            ]
+        );
+    }
+
+    #[test]
+    fn node_spec_refuses_immutable_fields() {
+        let old = base_node_spec_json(false);
+        let mut v: serde_json::Value = serde_json::from_str(&old).unwrap();
+        v["hostname"] = serde_json::json!("node-2");
+        v["disks"]["raid"]["disks"] = serde_json::json!(["/dev/nvme0n1", "/dev/nvme2n1"]);
+        v["storage"]["zfsPoolName"] = serde_json::json!("tank1");
+        v["controller"]["run"] = serde_json::json!(true);
+        v["controller"]["join"] = serde_json::json!([]);
+        let new = v.to_string();
+
+        let d = diff_node_spec(Some(&old), &new, false);
+        assert_eq!(d.action, controller_proto::ApplyAction::Updated);
+        assert!(d.changed.is_empty());
+        assert_eq!(
+            d.refused,
+            vec![
+                "controller.join",
+                "controller.run",
+                "disks.raid.disks",
+                "hostname",
+                "storage.zfsPoolName",
+            ]
+        );
+    }
+
+    #[test]
+    fn node_spec_refuses_management_address_on_controller() {
+        let old = base_node_spec_json(true);
+        let mut v: serde_json::Value = serde_json::from_str(&old).unwrap();
+        v["management"]["address"] = serde_json::json!("10.10.5.2");
+        let new = v.to_string();
+
+        let d = diff_node_spec(Some(&old), &new, true);
+        assert_eq!(d.action, controller_proto::ApplyAction::Updated);
+        assert!(d.changed.is_empty());
+        assert_eq!(d.refused, vec!["management.address"]);
+    }
+
+    #[test]
+    fn validate_node_spec_rejects_installer_and_invalid_json() {
+        assert!(validate_node_spec_json("not json").is_err());
+        assert!(validate_node_spec_json("[]").is_err());
+        assert!(validate_node_spec_json(r#"{"installer":{"address":"1.2.3.4:9091"}}"#).is_err());
+        assert!(validate_node_spec_json(r#"{"unknown":1}"#).is_err());
+        assert!(validate_node_spec_json(&base_node_spec_json(false)).is_ok());
     }
 }
 

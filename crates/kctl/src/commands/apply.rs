@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalManifestKind {
     Cluster,
+    Node,
     NodeInstall,
 }
 
@@ -81,6 +82,7 @@ pub fn classify_documents(documents: &[String]) -> Result<Vec<ClassifiedManifest
 fn local_manifest_kind(kind: &str) -> Option<LocalManifestKind> {
     match kind.to_ascii_lowercase().as_str() {
         "cluster" => Some(LocalManifestKind::Cluster),
+        "node" => Some(LocalManifestKind::Node),
         "nodeinstall" | "node-install" | "node_install" => Some(LocalManifestKind::NodeInstall),
         _ => None,
     }
@@ -113,6 +115,7 @@ pub const SUPPORTED_KINDS: &[&str] = &[
     "WafPolicy",
     "NodeVgpu",
     "Cluster",
+    "Node",
     "NodeInstall",
 ];
 
@@ -721,13 +724,14 @@ mod proptests {
         #[test]
         fn local_manifest_kind_aliases(
             base in prop::sample::select(vec![
-                "cluster", "nodeinstall", "node-install", "node_install",
+                "cluster", "node", "nodeinstall", "node-install", "node_install",
             ]),
             uppercase in any::<bool>(),
         ) {
             let s = if uppercase { base.to_uppercase() } else { base.to_string() };
             let expected = match base {
                 "cluster" => Some(LocalManifestKind::Cluster),
+                "node" => Some(LocalManifestKind::Node),
                 _ => Some(LocalManifestKind::NodeInstall),
             };
             prop_assert_eq!(local_manifest_kind(&s), expected);
@@ -737,7 +741,7 @@ mod proptests {
         #[test]
         fn local_manifest_kind_none_for_unknown(s in "[a-zA-Z0-9_-]{1,16}") {
             let lower = s.to_ascii_lowercase();
-            if !matches!(lower.as_str(), "cluster" | "nodeinstall" | "node-install" | "node_install") {
+            if !matches!(lower.as_str(), "cluster" | "node" | "nodeinstall" | "node-install" | "node_install") {
                 prop_assert_eq!(local_manifest_kind(&s), None);
             }
         }

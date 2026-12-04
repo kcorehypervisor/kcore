@@ -651,6 +651,9 @@ pub async fn install_from_manifest(file: &str, config_path: &Path) -> Result<()>
 }
 
 pub async fn install_from_manifest_str(content: &str, config_path: &Path) -> Result<()> {
+    eprintln!(
+        "Warning: kind: NodeInstall is deprecated and will be removed in the next release; use kind: Node instead."
+    );
     let manifest: NodeInstallManifest =
         serde_yaml::from_str(content).context("parsing NodeInstall manifest")?;
 
@@ -706,6 +709,7 @@ pub async fn install_from_manifest_str(content: &str, config_path: &Path) -> Res
         node_id_from_manifest.as_deref(),
         &listen_interface,
         &listen_address,
+        None,
         config_path,
     )
     .await
@@ -752,6 +756,7 @@ fn resolve_install_disks(
     Ok((os_disk, spec.data_disks.clone(), Vec::new(), String::new()))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn install(
     info: &ConnectionInfo,
     controller_info: Option<&ConnectionInfo>,
@@ -774,6 +779,7 @@ pub async fn install(
     node_id: Option<&str>,
     listen_interface: &str,
     listen_address: &str,
+    management: Option<node_proto::NodeManagementConfig>,
     config_path: &Path,
 ) -> Result<()> {
     let join_controllers = validate_install_controller_mode(join_controllers, run_controller)?;
@@ -783,10 +789,16 @@ pub async fn install(
     // controller address must name that IP. Without a listen address, keep the
     // host the install was sent to.
     let listen_ip = listen_address.split('/').next().unwrap_or_default();
-    let node_host = if listen_ip.is_empty() {
-        pki::host_from_address(&info.address).map_err(|e| anyhow::anyhow!("node address: {e}"))?
-    } else {
+    let mgmt_ip = management
+        .as_ref()
+        .map(|m| m.management_address.trim())
+        .filter(|s| !s.is_empty());
+    let node_host = if !listen_ip.is_empty() {
         listen_ip.to_string()
+    } else if let Some(ip) = mgmt_ip {
+        ip.to_string()
+    } else {
+        pki::host_from_address(&info.address).map_err(|e| anyhow::anyhow!("node address: {e}"))?
     };
 
     let effective_node_id = node_id
@@ -929,6 +941,7 @@ pub async fn install(
             } else {
                 String::new()
             },
+            management,
         })
         .await?
         .into_inner();

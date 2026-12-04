@@ -843,6 +843,7 @@ fn apply_replication_event(
         | "auth_token.revoke"
         | "disk_layout.create"
         | "disk_layout.delete"
+        | "node_spec.upsert"
         | "volume.create"
         | "volume.delete"
         | "volume.attach"
@@ -2288,6 +2289,14 @@ fn apply_head_to_domain(db: &Database, head: &ReplicationResourceHeadRow) -> Res
             let _ = db
                 .delete_disk_layout(name)
                 .map_err(|e| format!("delete disk layout {name}: {e}"))?;
+            Ok(())
+        }
+        "node_spec.upsert" => {
+            let node_id = required_str(&body, "nodeId", &head.resource_key)?;
+            let spec_json = required_str(&body, "specJson", &head.resource_key)?;
+            let generation = body.get("generation").and_then(Value::as_i64).unwrap_or(1);
+            db.upsert_node_spec_with_generation(node_id, generation, spec_json)
+                .map_err(|e| format!("upsert node spec {node_id}: {e}"))?;
             Ok(())
         }
         "postgresql.create" | "postgresql.update" => {

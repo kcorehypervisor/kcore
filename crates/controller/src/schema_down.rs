@@ -470,6 +470,11 @@ ALTER TABLE workloads DROP COLUMN placement_json;
 ALTER TABLE nodes DROP COLUMN boot_id;",
         irreversible: false,
     },
+    SchemaDown {
+        version: 82,
+        sql: "DROP TABLE IF EXISTS node_specs;",
+        irreversible: false,
+    },
 ];
 
 #[cfg(test)]

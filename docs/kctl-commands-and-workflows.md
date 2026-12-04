@@ -279,15 +279,51 @@ as a NixOS configuration; only a manifest with no `kind:` at all is treated that
 way. The routed kinds are VM, Container, Network, SshKey, SecurityGroup,
 PostgreSQL, DiskLayout, CephCluster, SharedFilesystem, ObjectStore, ObjectUser,
 KubernetesCluster, ClusterUpdate, SlurmCluster, IngressGateway, IngressRoute,
-WafPolicy, NodeVgpu, Cluster, NodeInstall, Volume, SnapshotPolicy and Operator. Each has a parsed example under
+WafPolicy, NodeVgpu, Cluster, Node, NodeInstall (deprecated; use `Node`),
+Volume, SnapshotPolicy and Operator. Each has a parsed example under
 `examples/`.
+
+A `kind: Node` manifest installs a node from the live ISO when it is not yet
+registered, or reconciles mutable configuration (`dcId`, `management.address` on
+agent-only nodes, `ssh.*`, `network.interfaces`) when it is already installed.
+`kctl diff -f` calls `PlanNodeSpec` and refuses changes to immutable fields
+(`hostname`, `disks`, `storage`, `controller.run`, `controller.join`, and
+`management.address` on controllers). `kctl apply -f` stores a new generation
+via `ApplyNodeSpec`, and the controller reconciles it to the node with a 300 s
+revert guard. See [node-resource.md](./node-resource.md) for the full contract.
+
+```yaml
+kind: Node
+metadata:
+  name: node-01
+spec:
+  installer:
+    address: 192.168.40.105:9091
+    insecure: true
+  hostname: node-01
+  dcId: DC1
+  controller:
+    run: false
+    join: [192.168.40.100:9090]
+  disks:
+    osDisk: /dev/sda
+  ssh:
+    listenAddresses: [192.168.40.105]
+    authorizedKeys: ["ssh-ed25519 AAAA... admin@laptop"]
+    passwordAuthentication: false
+```
+
+```bash
+kctl diff  -f node.yaml   # PlanNodeSpec: reports changes or refused immutable fields
+kctl apply -f node.yaml   # installs from live ISO, or stores a new generation
+```
 
 A `kind: Cluster` manifest can declare `spec.version`, `spec.update` (including
 `reboot`), and `spec.nodes`. Apply creates PKI when needed, installs live-ISO
 nodes, skips registered ones, and calls `SetClusterVersion`. `--dry-run` prints
 the per-node plan. Prefer that over separate `kctl create cluster` plus
-`NodeInstall` plus `kctl update version set`. `NodeInstall` remains for one-off
-installs.
+`Node` plus `kctl update version set`. `kind: NodeInstall` remains as a
+deprecated alias for `Node` for one release.
 
 `Volume`, `SnapshotPolicy` and `Operator` follow the controller's own rules.
 A volume is immutable, so applying one that exists reports it and changes
