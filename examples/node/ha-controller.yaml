@@ -1,0 +1,16 @@
+kind: Node
+metadata:
+  name: kvm-node-105
+spec:
+  installer:
+    address: 192.168.40.105:9091
+    insecure: true
+  dcId: DC1
+  controller:
+    run: true
+    join:
+      - 192.168.40.107:9090
+  disks:
+    osDisk: /dev/sda
+  storage:
+    backend: lvm

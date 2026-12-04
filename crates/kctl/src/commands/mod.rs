@@ -17,6 +17,7 @@ pub mod kubernetes;
 pub mod migrate_session;
 pub mod network;
 pub mod node;
+pub mod node_resource;
 pub mod object_store;
 pub mod object_user;
 pub mod operation;

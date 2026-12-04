@@ -251,7 +251,17 @@
               inherit (pkgs) lib;
               nixosSystem = inputs.nixpkgs.lib.nixosSystem;
             };
+            iso-zfs-eval = import ./tests/iso-zfs-eval.nix {
+              inherit pkgs;
+              inherit (pkgs) lib;
+              isoConfig = inputs.self.nixosConfigurations.kcore-iso.config;
+            };
             containers-module-eval = import ./tests/containers-module-eval.nix {
+              inherit pkgs;
+              inherit (pkgs) lib;
+              nixosSystem = inputs.nixpkgs.lib.nixosSystem;
+            };
+            node-module-eval = import ./tests/node-module-eval.nix {
               inherit pkgs;
               inherit (pkgs) lib;
               nixosSystem = inputs.nixpkgs.lib.nixosSystem;
@@ -524,6 +534,35 @@
                   )
                 ]
                 ++ builtins.filter builtins.pathExists (map (name: root + "/${name}") hostFiles)
+                ++ lib.optional (builtins.pathExists (root + "/kcore-node.json")) (
+                  let
+                    raw = builtins.fromJSON (builtins.readFile (root + "/kcore-node.json"));
+                    ifaces = builtins.listToAttrs (
+                      map (iface: {
+                        inherit (iface) name;
+                        value = {
+                          cidrs = iface.cidrs or [ ];
+                        };
+                      }) (raw.interfaces or [ ])
+                    );
+                  in
+                  {
+                    imports = [ ./modules/kcore-node.nix ];
+                    kcore.node = {
+                      managementAddress =
+                        let
+                          addr = raw.managementAddress or "";
+                        in
+                        if addr == "" then "0.0.0.0" else addr;
+                      ssh = {
+                        listenAddresses = raw.ssh.listenAddresses or [ ];
+                        authorizedKeys = raw.ssh.authorizedKeys or [ ];
+                        passwordAuthentication = raw.ssh.passwordAuthentication or true;
+                      };
+                      interfaces = ifaces;
+                    };
+                  }
+                )
                 ++ modules;
               };
           };
@@ -546,6 +585,7 @@
                 services.kcore.version = lib.mkDefault kcoreVersion;
               };
             kcore-provisioning = ./modules/kcore-provisioning.nix;
+            kcore-node = ./modules/kcore-node.nix;
           };
 
           nixosConfigurations =
@@ -554,6 +594,7 @@
               # the per-target modules below.
               kcoreInstallerModule =
                 {
+                  config,
                   pkgs,
                   lib,
                   ...
@@ -605,6 +646,11 @@
                   # mdadm's udev rules.
                   boot.swraid.enable = true;
                   boot.swraid.mdadmConf = "PROGRAM ${pkgs.util-linux}/bin/logger";
+
+                  # ZFS is in the image but not loaded at boot and not in
+                  # boot.supportedFilesystems. install-to-disk runs modprobe zfs only
+                  # for --data-disk-mode zfs. The module is built for this kernel.
+                  boot.extraModulePackages = [ config.boot.kernelPackages.${pkgs.zfs.kernelModuleAttribute} ];
 
                   networking.hostName = "kvm-node";
                   networking.useDHCP = true;
@@ -672,6 +718,7 @@
                     pkgs.parted
                     pkgs.lvm2
                     pkgs.mdadm
+                    pkgs.zfs
                     pkgs.rsync
                     pkgs.cryptsetup
                     pkgs.tpm2-tools
@@ -699,6 +746,11 @@
                                                                 OS_PARTITION_SIZE="100G"
                                                                 LISTEN_INTERFACE=""
                                                                 LISTEN_ADDRESS=""
+                                                                MANAGEMENT_ADDRESS=""
+                                                                SSH_LISTEN_ADDRESSES=()
+                                                                SSH_AUTHORIZED_KEYS=()
+                                                                SSH_PASSWORD_AUTH="true"
+                                                                INTERFACE_ADDRESSES=()
                                                                 INSTALL_HOSTNAME=""
                                                                 INSTALL_NODE_ID=""
                                                                 DATA_DISK_MODE="filesystem"
@@ -766,6 +818,26 @@
                                                                       LISTEN_ADDRESS="''${2:-}"
                                                                       shift 2
                                                                       ;;
+                                                                    --management-address)
+                                                                      MANAGEMENT_ADDRESS="''${2:-}"
+                                                                      shift 2
+                                                                      ;;
+                                                                    --ssh-listen-address)
+                                                                      SSH_LISTEN_ADDRESSES+=("''${2:-}")
+                                                                      shift 2
+                                                                      ;;
+                                                                    --ssh-authorized-key)
+                                                                      SSH_AUTHORIZED_KEYS+=("''${2:-}")
+                                                                      shift 2
+                                                                      ;;
+                                                                    --ssh-password-auth)
+                                                                      SSH_PASSWORD_AUTH="''${2:-}"
+                                                                      shift 2
+                                                                      ;;
+                                                                    --interface-address)
+                                                                      INTERFACE_ADDRESSES+=("''${2:-}")
+                                                                      shift 2
+                                                                      ;;
                                                                     --disable-vxlan)
                                                                       DISABLE_VXLAN="true"
                                                                       shift
@@ -808,7 +880,7 @@
                                                                       ;;
                                                                     *)
                                                                       echo "Unknown argument: $1"
-                                                                      echo "Usage: install-to-disk [--disk /dev/sda] [--data-disk /dev/nvme0n1] [--raid-disk /dev/nvme0n1]... [--os-partition-size 100G] [--listen-interface eth1 --listen-address 10.10.5.2/24] [--hostname HOSTNAME] [--node-id ID] [--data-disk-mode filesystem|lvm|zfs] [--lvm-vg-name VG] [--lvm-lv-prefix PREFIX] [--zfs-pool-name POOL] [--zfs-dataset-prefix PREFIX] [--recovery-key-output /path/file.txt] [--controller 192.168.40.135[:9090]]... [--dc-id DC1] [--run-controller] [--disable-vxlan] [--luks-method tpm2|key-file] [--yes --wipe --non-interactive --reboot]"
+                                                                      echo "Usage: install-to-disk [--disk /dev/sda] [--data-disk /dev/nvme0n1] [--raid-disk /dev/nvme0n1]... [--os-partition-size 100G] [--management-address IPV4] [--ssh-listen-address IPV4]... [--ssh-authorized-key KEY]... [--ssh-password-auth true|false] [--interface-address NIC=CIDR]... [--listen-interface eth1 --listen-address 10.10.5.2/24] [--hostname HOSTNAME] [--node-id ID] [--data-disk-mode filesystem|lvm|zfs] [--lvm-vg-name VG] [--lvm-lv-prefix PREFIX] [--zfs-pool-name POOL] [--zfs-dataset-prefix PREFIX] [--recovery-key-output /path/file.txt] [--controller 192.168.40.135[:9090]]... [--dc-id DC1] [--run-controller] [--disable-vxlan] [--luks-method tpm2|key-file] [--yes --wipe --non-interactive --reboot]"
                                                                       exit 1
                                                                       ;;
                                                                   esac
@@ -981,48 +1053,90 @@
                                                                 done
                                                                 RAID_DISKS=("''${NORMALIZED_RAID_DISKS[@]}")
 
-                                                                # Management listen pair: written into the installed NixOS config, so validate
-                                                                # strictly. The NIC must exist here and must not be the default-route NIC
-                                                                # (checked again once the default route is known).
+                                                                validate_ipv4() {
+                                                                  local ip="$1"
+                                                                  local label="$2"
+                                                                  if [[ ! "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+                                                                    echo "Error: $label must be a valid IPv4 address (got $ip)"
+                                                                    exit 1
+                                                                  fi
+                                                                  local _o1 _o2 _o3 _o4 _o
+                                                                  IFS=. read -r _o1 _o2 _o3 _o4 <<< "$ip"
+                                                                  for _o in "$_o1" "$_o2" "$_o3" "$_o4"; do
+                                                                    if [ "$_o" -gt 255 ]; then
+                                                                      echo "Error: $label octet out of range: $ip"
+                                                                      exit 1
+                                                                    fi
+                                                                  done
+                                                                  case "$ip" in
+                                                                    0.0.0.0|127.*|255.255.255.255|22[4-9].*|23[0-9].*|24[0-9].*|25[0-5].*)
+                                                                      echo "Error: $label $ip must be a unicast IPv4 address (not 0.0.0.0, loopback, multicast, or broadcast)"
+                                                                      exit 1
+                                                                      ;;
+                                                                  esac
+                                                                }
+
+                                                                if [ "$SSH_PASSWORD_AUTH" != "true" ] && [ "$SSH_PASSWORD_AUTH" != "false" ]; then
+                                                                  echo "Error: --ssh-password-auth must be true or false (got $SSH_PASSWORD_AUTH)"
+                                                                  exit 1
+                                                                fi
+
+                                                                # Legacy --listen-interface / --listen-address pair maps to
+                                                                # --management-address plus one --interface-address entry.
                                                                 if [ -n "$LISTEN_INTERFACE" ] || [ -n "$LISTEN_ADDRESS" ]; then
                                                                   if [ -z "$LISTEN_INTERFACE" ] || [ -z "$LISTEN_ADDRESS" ]; then
                                                                     echo "Error: --listen-interface and --listen-address must be given together"
                                                                     exit 1
                                                                   fi
-                                                                  if [[ ! "$LISTEN_INTERFACE" =~ ^[A-Za-z0-9._-]{1,15}$ ]]; then
-                                                                    echo "Error: invalid --listen-interface: $LISTEN_INTERFACE"
-                                                                    exit 1
-                                                                  fi
-                                                                  if [[ ! "$LISTEN_ADDRESS" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]]; then
-                                                                    echo "Error: --listen-address must be IPv4 CIDR, e.g. 10.10.5.2/24 (got $LISTEN_ADDRESS)"
-                                                                    exit 1
-                                                                  fi
                                                                   LISTEN_IP="''${LISTEN_ADDRESS%/*}"
-                                                                  LISTEN_PREFIX="''${LISTEN_ADDRESS#*/}"
-                                                                  IFS=. read -r _o1 _o2 _o3 _o4 <<< "$LISTEN_IP"
-                                                                  for _o in "$_o1" "$_o2" "$_o3" "$_o4"; do
-                                                                    if [ "$_o" -gt 255 ]; then
-                                                                      echo "Error: --listen-address octet out of range: $LISTEN_IP"
-                                                                      exit 1
-                                                                    fi
-                                                                  done
-                                                                  if [ "$LISTEN_PREFIX" -lt 1 ] || [ "$LISTEN_PREFIX" -gt 32 ]; then
-                                                                    echo "Error: --listen-address prefix must be 1-32 (got $LISTEN_PREFIX)"
+                                                                  if [ -z "$MANAGEMENT_ADDRESS" ]; then
+                                                                    MANAGEMENT_ADDRESS="$LISTEN_IP"
+                                                                  fi
+                                                                  INTERFACE_ADDRESSES+=("$LISTEN_INTERFACE=$LISTEN_ADDRESS")
+                                                                  if [ "''${#SSH_LISTEN_ADDRESSES[@]}" -eq 0 ]; then
+                                                                    SSH_LISTEN_ADDRESSES=("$LISTEN_IP")
+                                                                  fi
+                                                                fi
+
+                                                                CONFIGURED_IFACE_IPS=()
+                                                                for _entry in "''${INTERFACE_ADDRESSES[@]}"; do
+                                                                  if [[ "$_entry" != *=* ]]; then
+                                                                    echo "Error: --interface-address must be NIC=CIDR (got $_entry)"
                                                                     exit 1
                                                                   fi
-                                                                  case "$LISTEN_IP" in
-                                                                    0.0.0.0|127.*|255.255.255.255|22[4-9].*|23[0-9].*)
-                                                                      echo "Error: --listen-address $LISTEN_IP must be a unicast management address"
-                                                                      exit 1
-                                                                      ;;
-                                                                  esac
-                                                                  if [ ! -e "/sys/class/net/$LISTEN_INTERFACE" ]; then
-                                                                    echo "Error: --listen-interface $LISTEN_INTERFACE does not exist on this host"
+                                                                  _nic="''${_entry%%=*}"
+                                                                  _cidr="''${_entry#*=}"
+                                                                  if [[ ! "$_nic" =~ ^[A-Za-z0-9._-]{1,15}$ ]]; then
+                                                                    echo "Error: invalid interface name in --interface-address: $_nic"
+                                                                    exit 1
+                                                                  fi
+                                                                  if [ ! -e "/sys/class/net/$_nic" ]; then
+                                                                    echo "Error: interface $_nic in --interface-address does not exist on this host"
                                                                     ip -o link show | awk -F': ' '{print "  available: " $2}'
                                                                     exit 1
                                                                   fi
-                                                                  echo "Management listen: $LISTEN_ADDRESS on $LISTEN_INTERFACE (node-agent, controller, dashboard, sshd)"
+                                                                  if [[ ! "$_cidr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]]; then
+                                                                    echo "Error: --interface-address CIDR must be IPv4/prefix, e.g. 10.10.5.2/24 (got $_cidr)"
+                                                                    exit 1
+                                                                  fi
+                                                                  _ip="''${_cidr%/*}"
+                                                                  _prefix="''${_cidr#*/}"
+                                                                  validate_ipv4 "$_ip" "--interface-address"
+                                                                  if [ "$_prefix" -lt 1 ] || [ "$_prefix" -gt 32 ]; then
+                                                                    echo "Error: --interface-address prefix must be 1-32 (got $_prefix)"
+                                                                    exit 1
+                                                                  fi
+                                                                  CONFIGURED_IFACE_IPS+=("$_ip")
+                                                                done
+
+                                                                if [ -n "$MANAGEMENT_ADDRESS" ]; then
+                                                                  validate_ipv4 "$MANAGEMENT_ADDRESS" "--management-address"
+                                                                  echo "Management plane address: $MANAGEMENT_ADDRESS (node-agent, controller, dashboard, metrics, CRL)"
                                                                 fi
+
+                                                                for _ssh_addr in "''${SSH_LISTEN_ADDRESSES[@]}"; do
+                                                                  validate_ipv4 "$_ssh_addr" "--ssh-listen-address"
+                                                                done
 
                                                                 if [ "''${#RAID_DISKS[@]}" -gt 0 ]; then
                                                                   if [ "''${#RAID_DISKS[@]}" -lt 2 ]; then
@@ -1464,6 +1578,10 @@
                       DISKOEOF
                                                                 fi
 
+                                                                if [ "$DATA_DISK_MODE" = "zfs" ]; then
+                                                                  modprobe zfs || { echo "Error: ZFS kernel module failed to load"; exit 1; }
+                                                                fi
+
                                                                 echo "Running disko (partition, format, mount)..."
                                                                 disko --mode format,mount --root-mountpoint /mnt /tmp/disko-config.nix
 
@@ -1546,11 +1664,6 @@
                                                                   echo "WARNING: no default route detected; defaulting gateway interface to eno1"
                                                                   GATEWAY_INTERFACE="eno1"
                                                                 fi
-                                                                if [ -n "$LISTEN_INTERFACE" ] && [ "$LISTEN_INTERFACE" = "$GATEWAY_INTERFACE" ]; then
-                                                                  echo "Error: --listen-interface $LISTEN_INTERFACE carries the default route and is bridged into br0."
-                                                                  echo "  Use a separate NIC for the management plane (for example the vRack NIC)."
-                                                                  exit 1
-                                                                fi
                                                                 if [[ "$EXTERNAL_IP" == 10.240.* ]]; then
                                                                   INTERNAL_GATEWAY_IP="10.241.0.1"
                                                                 fi
@@ -1560,6 +1673,31 @@
                                                                   echo "  Fix networking before installing, or set the IP manually."
                                                                   exit 1
                                                                 fi
+
+                                                                # Every management or SSH listen address must belong to this node:
+                                                                # either the default-route bridge address (EXTERNAL_IP on br0) or an
+                                                                # address configured via --interface-address.
+                                                                check_node_owns_ip() {
+                                                                  local addr="$1"
+                                                                  local label="$2"
+                                                                  if [ "$addr" = "$EXTERNAL_IP" ]; then
+                                                                    return 0
+                                                                  fi
+                                                                  local _cip
+                                                                  for _cip in "''${CONFIGURED_IFACE_IPS[@]}"; do
+                                                                    if [ "$addr" = "$_cip" ]; then
+                                                                      return 0
+                                                                    fi
+                                                                  done
+                                                                  echo "Error: $label $addr is neither the default-route address ($EXTERNAL_IP) nor configured via --interface-address"
+                                                                  exit 1
+                                                                }
+                                                                if [ -n "$MANAGEMENT_ADDRESS" ]; then
+                                                                  check_node_owns_ip "$MANAGEMENT_ADDRESS" "--management-address"
+                                                                fi
+                                                                for _ssh_addr in "''${SSH_LISTEN_ADDRESSES[@]}"; do
+                                                                  check_node_owns_ip "$_ssh_addr" "--ssh-listen-address"
+                                                                done
 
                                                                 # Auto-generate hostname and nodeId if not provided
                                                                 if [ -z "$INSTALL_HOSTNAME" ]; then
@@ -1573,13 +1711,13 @@
                                                                   RECOVERY_KEY_OUTPUT="/var/log/kcore/recovery-keys/$INSTALL_NODE_ID-$(date +%Y%m%d%H%M%S).txt"
                                                                 fi
 
-                                                                # Management plane bind address. Without --listen-address the
+                                                                # Management plane bind address. Without --management-address the
                                                                 # services keep their previous all-interfaces binding.
                                                                 LISTEN_HOST="0.0.0.0"
                                                                 CONTROL_HOST="$EXTERNAL_IP"
-                                                                if [ -n "$LISTEN_INTERFACE" ]; then
-                                                                  LISTEN_HOST="$LISTEN_IP"
-                                                                  CONTROL_HOST="$LISTEN_IP"
+                                                                if [ -n "$MANAGEMENT_ADDRESS" ]; then
+                                                                  LISTEN_HOST="$MANAGEMENT_ADDRESS"
+                                                                  CONTROL_HOST="$MANAGEMENT_ADDRESS"
                                                                 fi
 
                                                                 # Controller is opt-in only. By default, install as node-agent that joins an existing controller.
@@ -1709,35 +1847,17 @@
                       VMSEOF
 
                                                                 # Build firewall and ordering blocks before configuration.nix heredoc
-                                                                EXTRA_TCP_PORTS=""
                                                                 EXTRA_UDP_PORTS=""
                                                                 NODE_AGENT_AFTER='"network-online.target"'
                                                                 if [ "$RUN_CONTROLLER" = "true" ]; then
-                                                                  EXTRA_TCP_PORTS="9090 9443"
                                                                   NODE_AGENT_AFTER='"network-online.target" "kcore-controller.service"'
                                                                 fi
                                                                 if [ "$DISABLE_VXLAN" != "true" ]; then
                                                                   EXTRA_UDP_PORTS="4789"
                                                                 fi
 
-                                                                # Firewall: with a management NIC, the management ports open on that
-                                                                # NIC only. VXLAN (UDP 4789) stays global, as before.
-                                                                GLOBAL_TCP_PORTS="22 9091 $EXTRA_TCP_PORTS"
-                                                                LISTEN_FIREWALL_BLOCK=""
-                                                                LISTEN_NIC_BLOCK=""
-                                                                METRICS_LISTEN=":8428"
-                                                                if [ -n "$LISTEN_INTERFACE" ]; then
-                                                                  LISTEN_FIREWALL_BLOCK="networking.firewall.interfaces.\"$LISTEN_INTERFACE\".allowedTCPPorts = [ $GLOBAL_TCP_PORTS ];"
-                                                                  GLOBAL_TCP_PORTS=""
-                                                                  LISTEN_NIC_BLOCK="networking.interfaces.\"$LISTEN_INTERFACE\" = {
-                                                                    useDHCP = false;
-                                                                    ipv4.addresses = [ { address = \"$LISTEN_IP\"; prefixLength = $LISTEN_PREFIX; } ];
-                                                                  };"
-                                                                  METRICS_LISTEN="$LISTEN_IP:8428"
-                                                                fi
-
-                                                                # node_exporter scrape allowlist: known controller IPs + this node's /24.
-                                                                # Never open 9100 on allowedTCPPorts (world-reachable).
+                                                                # node_exporter scrape allowlist: known controller IPs + this node's /24
+                                                                # and any configured interface subnets. Never open 9100 globally.
                                                                 METRICS_SCRAPE_SOURCES="\"127.0.0.1\""
                                                                 _METRICS_SEEN="|127.0.0.1|"
                                                                 for ctrl in "''${CONTROLLER_ENDPOINTS[@]}"; do
@@ -1751,17 +1871,23 @@
                                                                   _LAN_CIDR="''${BASH_REMATCH[1]}.''${BASH_REMATCH[2]}.''${BASH_REMATCH[3]}.0/24"
                                                                   if [[ "$_METRICS_SEEN" != *"|$_LAN_CIDR|"* ]]; then
                                                                     METRICS_SCRAPE_SOURCES="$METRICS_SCRAPE_SOURCES \"$_LAN_CIDR\""
+                                                                    _METRICS_SEEN="$_METRICS_SEEN$_LAN_CIDR|"
                                                                   fi
                                                                 fi
-                                                                if [ -n "$LISTEN_INTERFACE" ]; then
-                                                                  # Network address of the management subnet, e.g. 10.10.5.0/24.
-                                                                  IFS=. read -r _a _b _c _d <<< "$LISTEN_IP"
+                                                                for _entry in "''${INTERFACE_ADDRESSES[@]}"; do
+                                                                  _cidr="''${_entry#*=}"
+                                                                  _ip="''${_cidr%/*}"
+                                                                  _prefix="''${_cidr#*/}"
+                                                                  IFS=. read -r _a _b _c _d <<< "$_ip"
                                                                   _ip_int=$(( (_a << 24) | (_b << 16) | (_c << 8) | _d ))
-                                                                  _mask=$(( (0xFFFFFFFF << (32 - LISTEN_PREFIX)) & 0xFFFFFFFF ))
+                                                                  _mask=$(( (0xFFFFFFFF << (32 - _prefix)) & 0xFFFFFFFF ))
                                                                   _net=$(( _ip_int & _mask ))
-                                                                  _LISTEN_CIDR="$(( (_net >> 24) & 255 )).$(( (_net >> 16) & 255 )).$(( (_net >> 8) & 255 )).$(( _net & 255 ))/$LISTEN_PREFIX"
-                                                                  METRICS_SCRAPE_SOURCES="$METRICS_SCRAPE_SOURCES \"$_LISTEN_CIDR\""
-                                                                fi
+                                                                  _IFACE_CIDR="$(( (_net >> 24) & 255 )).$(( (_net >> 16) & 255 )).$(( (_net >> 8) & 255 )).$(( _net & 255 ))/$_prefix"
+                                                                  if [[ "$_METRICS_SEEN" != *"|$_IFACE_CIDR|"* ]]; then
+                                                                    METRICS_SCRAPE_SOURCES="$METRICS_SCRAPE_SOURCES \"$_IFACE_CIDR\""
+                                                                    _METRICS_SEEN="$_METRICS_SEEN$_IFACE_CIDR|"
+                                                                  fi
+                                                                done
                                                                 if [ "$RUN_CONTROLLER" = "true" ]; then
                                                                   METRICS_SERVER_ENABLE="true"
                                                                 else
@@ -1918,6 +2044,40 @@
                                                                 if [ "$RUN_CONTROLLER" = "true" ]; then
                                                                   RUN_CONTROLLER_NIX="true"
                                                                 fi
+                                                                echo "Writing /mnt/etc/nixos/kcore-node.json..."
+                                                                if [ "''${#SSH_LISTEN_ADDRESSES[@]}" -gt 0 ]; then
+                                                                  _SSH_LISTEN_JSON=$(printf '%s\n' "''${SSH_LISTEN_ADDRESSES[@]}" | jq -R 'select(length > 0)' | jq -s '.')
+                                                                else
+                                                                  _SSH_LISTEN_JSON="[]"
+                                                                fi
+                                                                if [ "''${#SSH_AUTHORIZED_KEYS[@]}" -gt 0 ]; then
+                                                                  _SSH_KEYS_JSON=$(printf '%s\n' "''${SSH_AUTHORIZED_KEYS[@]}" | jq -R 'select(length > 0)' | jq -s '.')
+                                                                elif [ -f /root/.ssh/authorized_keys ]; then
+                                                                  _SSH_KEYS_JSON=$(jq -R 'select(length > 0)' /root/.ssh/authorized_keys | jq -s '.')
+                                                                else
+                                                                  _SSH_KEYS_JSON="[]"
+                                                                fi
+                                                                if [ "''${#INTERFACE_ADDRESSES[@]}" -gt 0 ]; then
+                                                                  _IFACES_JSON=$(printf '%s\n' "''${INTERFACE_ADDRESSES[@]}" | jq -R 'select(length > 0) | split("=") | {name: .[0], cidr: .[1]}' | jq -s 'group_by(.name) | map({name: .[0].name, cidrs: map(.cidr)})')
+                                                                else
+                                                                  _IFACES_JSON="[]"
+                                                                fi
+                                                                jq -n \
+                                                                  --arg mgmt "$MANAGEMENT_ADDRESS" \
+                                                                  --argjson sshListen "$_SSH_LISTEN_JSON" \
+                                                                  --argjson sshKeys "$_SSH_KEYS_JSON" \
+                                                                  --argjson sshPassAuth "$SSH_PASSWORD_AUTH" \
+                                                                  --argjson ifaces "$_IFACES_JSON" \
+                                                                  '{
+                                                                    managementAddress: $mgmt,
+                                                                    ssh: {
+                                                                      listenAddresses: $sshListen,
+                                                                      authorizedKeys: $sshKeys,
+                                                                      passwordAuthentication: $sshPassAuth
+                                                                    },
+                                                                    interfaces: $ifaces
+                                                                  }' > /mnt/etc/nixos/kcore-node.json
+
                                                                 echo "Writing node identity..."
                                                                 cat > /mnt/etc/nixos/node.nix <<NIXEOF
                       { pkgs, lib, ... }:
@@ -1935,44 +2095,31 @@
                         networking.bridges.br0.interfaces = [ "$GATEWAY_INTERFACE" ];
                         networking.interfaces.br0.useDHCP = true;
                         networking.interfaces."$GATEWAY_INTERFACE".useDHCP = false;
-                        $LISTEN_NIC_BLOCK
                         networking.dhcpcd.extraConfig = "timeout 60";
                         networking.firewall.enable = true;
-                        networking.firewall.allowedTCPPorts = [ $GLOBAL_TCP_PORTS ];
-                        $LISTEN_FIREWALL_BLOCK
                         networking.firewall.allowedUDPPorts = [ $EXTRA_UDP_PORTS ];
 
                         kcore.metrics = {
                           enable = true;
-                          listenAddress = "$LISTEN_HOST";
                           allowedScrapeSources = [ $METRICS_SCRAPE_SOURCES ];
                           server.enable = $METRICS_SERVER_ENABLE;
-                          server.listenAddress = "$METRICS_LISTEN";
                         };
 
                         users.users.root = {
                           initialPassword = "kcore";
-                          openssh.authorizedKeys.keys = [
-                      $SSH_KEYS
-                          ];
                         };
                         users.mutableUsers = true;
 
                         services.openssh = {
                           enable = true;
-                          listenAddresses = [ { addr = "$LISTEN_HOST"; port = 22; } ];
                           settings = {
                             PermitRootLogin = "yes";
-                            PasswordAuthentication = true;
                           };
                         };
 
                         services.kcore.nodeAgent.enable = true;
                         services.kcore.controller.enable = $RUN_CONTROLLER_NIX;
                         services.kcore.dashboard.enable = $RUN_CONTROLLER_NIX;
-                        services.kcore.dashboard.listenAddress = "$LISTEN_HOST:9443";
-                        # 9443 is already in the management port list above.
-                        services.kcore.dashboard.openFirewall = false;
                         services.kcore.console.enable = true;
 
                         system.stateVersion = "25.05";
@@ -2074,6 +2221,11 @@
                                                                 fi
 
                                                                 echo ""
+                                                                if [ "$DATA_DISK_MODE" = "zfs" ]; then
+                                                                  # The pool was imported under the live ISO hostid. Export it so the
+                                                                  # installed system, with its own networking.hostId, imports it at boot.
+                                                                  zpool export -a || { echo "Error: could not export ZFS pool"; exit 1; }
+                                                                fi
                                                                 echo "======================================================"
                                                                 echo "  Installation complete!"
                                                                 echo "======================================================"
@@ -2083,9 +2235,9 @@
                                                                 echo "  Password: kcore"
                                                                 echo ""
                                                                 echo "Disk encryption: LUKS2 ($LUKS_METHOD)"
-                                                                if [ -n "$LISTEN_INTERFACE" ]; then
-                                                                  echo "Management plane after reboot: $LISTEN_ADDRESS on $LISTEN_INTERFACE"
-                                                                  echo "  node-agent $LISTEN_IP:9091, sshd $LISTEN_IP:22 (controller/dashboard when enabled)"
+                                                                if [ -n "$MANAGEMENT_ADDRESS" ]; then
+                                                                  echo "Management plane after reboot: $MANAGEMENT_ADDRESS"
+                                                                  echo "  node-agent $MANAGEMENT_ADDRESS:9091 (controller/dashboard/metrics/CRL when enabled)"
                                                                 fi
                                                                 echo ""
                                                                 if [ "$RUN_CONTROLLER" = "true" ]; then

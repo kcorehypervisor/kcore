@@ -545,6 +545,7 @@ async fn apply_node(
         Some(&node.name),
         "",
         "",
+        None,
         config_path,
     )
     .await?;

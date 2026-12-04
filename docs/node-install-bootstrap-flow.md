@@ -10,9 +10,11 @@ Install a node from live ISO to disk and ensure that, after reboot:
 - certificate trust is anchored in the selected cluster CA
 
 The preferred operator path is a declarative `kind: Cluster` (or Terraform
-`kcore_cluster`) that lists nodes and a desired `version`. Apply probes the live
+`kcore_cluster`) that lists nodes and a desired `version`, or a `kind: Node`
+manifest (see [node-resource.md](./node-resource.md)). Apply probes the live
 ISO, installs missing nodes, and sets the cluster version. `kctl node install`
-and `kind: NodeInstall` remain for one-off installs. The agent refuses
+remains for one-off installs, and `kind: NodeInstall` is kept as a deprecated
+alias for `kind: Node` for one release. The agent refuses
 `InstallToDisk` unless it is running in live-ISO mode, so an mTLS call cannot
 overwrite `/etc/kcore/certs` on an already-installed node.
 
@@ -49,7 +51,7 @@ Expected local layout on the operator machine:
    - optional `--os-partition-size` when using RAID (default `100G`)
    - `--run-controller` for controller nodes, or `--join-controller host:9090` for agent-only nodes
    - optional datacenter id (`dcId`, default `DC1`)
-   - multi-document YAML (`kind: Cluster` then `kind: NodeInstall`) via `kctl apply -f` (see `examples/errepi/cluster.yaml`)
+   - multi-document YAML (`kind: Cluster` then `kind: Node`, or deprecated `kind: NodeInstall`) via `kctl apply -f` (see `examples/node/` and `examples/errepi/cluster.yaml`)
 5. `kctl` prepares install PKI payload:
    - **Controller node**: loads CA, sub-CA from disk; generates a **fresh controller cert** with CN `kcore-controller-{host}` and a node cert signed by root CA.
    - **Agent-only node**: calls `IssueNodeBootstrapCert` RPC on the target controller, which signs a node cert using its sub-CA. The root CA is loaded from disk.
@@ -102,61 +104,81 @@ flowchart TD
   tlsReady --> healthy["Node reachable<br/>ready for reconciliation"]
 ```
 
-## Management listen address (NIC selection)
+## Management, SSH, and interface configuration
 
 By default the installed node-agent, controller, dashboard and sshd bind to
 all addresses (`0.0.0.0`), and the firewall opens their ports on every NIC.
-On a server with a public NIC and a private (vRack) NIC, the management plane
-should listen on the private address only. Name the NIC and its static IPv4
-CIDR in the NodeInstall spec or on the CLI:
+To pin the management plane, SSH listeners, SSH keys, or static NIC addresses,
+declare them in a `kind: Node` manifest (see [node-resource.md](./node-resource.md))
+or pass the install flags on the CLI:
 
 ```yaml
-kind: NodeInstall
+kind: Node
 metadata:
   name: pmv1c7xs-waw1
 spec:
-  node: 57.128.232.65:9091          # live ISO, reached on its public IP for the install
-  runController: true
-  listen:
-    interface: eth1                  # NIC that carries the management plane after install
-    address: 10.10.5.2/24            # static IPv4 CIDR on that NIC
-  raid:
-    level: 1
-    disks: [/dev/nvme0n1, /dev/nvme1n1]
+  installer:
+    address: 57.128.232.65:9091
+    insecure: true
+  hostname: pmv1c7xs-waw1
+  controller:
+    run: true
+  disks:
+    raid:
+      level: 1
+      disks: [/dev/nvme0n1, /dev/nvme1n1]
+  management:
+    address: 57.128.232.65
+  ssh:
+    listenAddresses: [57.128.232.65, 10.10.5.2]
+    authorizedKeys: ["ssh-ed25519 AAAA... admin@laptop"]
+    passwordAuthentication: false
+  network:
+    interfaces:
+      - name: enp2s0f1np1
+        addresses: [10.10.5.2/24]
 ```
 
 ```bash
 kctl --node 57.128.232.65:9091 node install ... \
-  --listen-interface eth1 --listen-address 10.10.5.2/24
+  --management-address 57.128.232.65 \
+  --ssh-listen-address 57.128.232.65 \
+  --ssh-listen-address 10.10.5.2 \
+  --ssh-authorized-key "ssh-ed25519 AAAA... admin@laptop" \
+  --ssh-password-auth false \
+  --interface-address enp2s0f1np1=10.10.5.2/24
 ```
 
-Both fields are required together. Unknown fields are rejected.
+Install flags:
 
-What changes on the installed system:
+- `--management-address <ip>`: management plane bind address (empty means all interfaces)
+- `--ssh-listen-address <ip>` (repeatable): addresses `sshd` listens on
+- `--ssh-authorized-key <key>` (repeatable): root SSH authorized keys
+- `--ssh-password-auth true|false`: enable or disable SSH password authentication
+- `--interface-address <NIC=CIDR>` (repeatable): static IPv4/IPv6 CIDR assigned to a NIC
 
-- `networking.interfaces.<interface>` is static with `<address>`. It is not
-  bridged into `br0`, so the default-route NIC keeps its role for VMs.
-- The node-agent (`listenAddr`, 9091), controller (`listenAddr`, 9090), its
-  web listener (`services.kcore.dashboard.listenAddress`, 9443), its CRL/OCSP
-  endpoint (`pki.httpListenAddr`, 9092), VictoriaMetrics (8428) and
-  node_exporter (9100) bind to `<address>`. The controller dials its own
-  node-agent on that address too.
-- `sshd` listens on `<address>:22` only.
-- `networking.firewall.interfaces.<interface>` opens 22, 9091 and the controller
-  ports on that NIC. The global TCP allowlist is empty. VXLAN (UDP 4789) stays
-  global, as before.
-- The node certificate and the controller certificate are issued for
-  `<address>`, the IP the controller dials. Node rotation keeps that SAN.
-- `kctl` records `<address>:9090` as the controller in the local context after
-  install, so later commands go over the management network.
+The legacy `--listen-interface` and `--listen-address` flags still work and
+map to the new fields (`--interface-address`, `--management-address`, and
+`--ssh-listen-address`).
 
-The interface must not be the default-route NIC: the installer refuses it
-because that NIC is bridged into `br0`. The live ISO keeps listening on all
-addresses during the install; the restriction applies after the reboot.
+Every management or SSH address must belong to the node: either the
+default-route bridge address (`br0`) or an address configured via
+`--interface-address` / `network.interfaces`. The interface that carries the
+default route is allowed to host the management plane.
 
-Reaching a node afterwards means reaching its management network (for example
-through a vRack-connected host or VPN). Without that route, `kctl` can no
-longer reach it.
+How it is applied on the installed system:
+
+- The installer writes `/etc/nixos/kcore-node.json` with the management, SSH,
+  and interface configuration.
+- `modules/kcore-node.nix` reads `/etc/nixos/kcore-node.json` and configures
+  `sshd` `listenAddresses`, root `authorizedKeys`, `PasswordAuthentication`,
+  static interface addresses, per-interface firewall ports, and `listenAddr`
+  for the dashboard, metrics, and CRL services.
+- The node agent also rewrites `listenAddr` in `/etc/kcore/node-agent.yaml` and
+  `/etc/kcore/controller.yaml`.
+- The live ISO keeps listening on all addresses during the install; the
+  configuration applies after reboot. Day-2 updates to mutable fields go through
+  `kind: Node` reconciliation (see [node-resource.md](./node-resource.md)).
 
 The installed system boots with systemd-boot from an ESP, so the live ISO must
 be booted in UEFI mode (on OVH, the KVM virtual media boot). `install-to-disk`
@@ -194,7 +216,7 @@ The artifact includes metadata (`nodeId`, disk/root UUID, creation timestamp) an
 | lvm | GPT, LVM PV, VG (named per `--lvm-vg-name`, default `vg_kcore`) |
 | zfs | GPT, ZFS partition, zpool (named per `--zfs-pool-name`, default `tank0`) |
 
-VGs and zpools are **created at install time** by disko. LVs / zvols are created later by `node-agent` on demand.
+VGs and zpools are **created at install time** by disko. The live ISO ships the ZFS kernel module and userland and loads it on demand only when `--data-disk-mode zfs` (or `--storage-backend zfs`) is used. LVs / zvols are created later by `node-agent` on demand.
 
 ```mermaid
 flowchart TD

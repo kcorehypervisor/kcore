@@ -27,7 +27,7 @@ The clients are `kctl` (commands and `apply -f` manifests), the Terraform provid
 | Ingress gateway, route, WAF policy | yes | `IngressGateway`, `IngressRoute`, `WafPolicy` | `kcore_ingress_gateway`, `kcore_ingress_route`, `kcore_waf_policy` | `ingress-gateway`, `ingress-route`, `waf-policy` | yes | `examples/ingress` |
 | vGPU host (NVIDIA, Intel, AMD) | yes | `NodeVgpu` | `kcore_vgpu_host` | `node-vgpu` | node actions | `examples/vgpu` |
 | Operator and roles | yes | `Operator` | `kcore_operator` | `operator`, role operations | yes | `examples/operator` |
-| Node | yes | `NodeInstall` (legacy), or `Cluster` `spec.nodes` | `kcore_node` (deprecated), or `kcore_cluster` `node` blocks | `node` (read, delete), node operations | yes | `examples/node-install`, `examples/cluster` |
+| Node | yes | `Node` (`NodeInstall` deprecated), or `Cluster` `spec.nodes` | `kcore_node` (client of `Node`; day-2 spec reconciliation pending), or `kcore_cluster` `node` blocks | `node` (read, delete), `installToDisk` (client of `Node`; day-2 `PlanNodeSpec`/`ApplyNodeSpec` typed tools pending), node operations | yes | `examples/node`, `examples/cluster` |
 | Cluster | yes | `Cluster` (version, nodes, update policy) | `kcore_cluster` | `cluster` | n/a | `examples/cluster` |
 
 ## What changed in this reconciliation

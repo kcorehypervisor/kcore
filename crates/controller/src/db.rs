@@ -380,6 +380,17 @@ pub struct DiskLayoutStatusRow {
     pub last_transition_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeSpecRow {
+    pub node_id: String,
+    pub generation: i64,
+    pub spec_json: String,
+    pub observed_generation: i64,
+    pub phase: String,
+    pub message: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct CephClusterRow {
     pub name: String,
@@ -991,7 +1002,7 @@ fn insert_outbox_on(
 }
 
 /// Schema version written by [`Database::migrate`].
-pub const SCHEMA_VERSION: i32 = 81;
+pub const SCHEMA_VERSION: i32 = 82;
 
 /// Oldest schema a previous controller binary can still open after this release.
 /// Versions 57 and 59 only add `node_host_status`. Version 58 is unused so a
@@ -1304,6 +1315,15 @@ impl Database {
                 refusal_reason TEXT NOT NULL DEFAULT '',
                 message TEXT NOT NULL DEFAULT '',
                 last_transition_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE TABLE IF NOT EXISTS node_specs (
+                node_id TEXT PRIMARY KEY,
+                generation INTEGER NOT NULL,
+                spec_json TEXT NOT NULL,
+                observed_generation INTEGER NOT NULL DEFAULT 0,
+                phase TEXT NOT NULL DEFAULT 'pending',
+                message TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             );",
         )?;
 
@@ -2799,6 +2819,20 @@ impl Database {
                     secret_ct TEXT NOT NULL,
                     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
                  );",
+            )?;
+        }
+
+        if version < 82 {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS node_specs (
+                    node_id TEXT PRIMARY KEY,
+                    generation INTEGER NOT NULL,
+                    spec_json TEXT NOT NULL,
+                    observed_generation INTEGER NOT NULL DEFAULT 0,
+                    phase TEXT NOT NULL DEFAULT 'pending',
+                    message TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );",
             )?;
         }
 
@@ -5260,6 +5294,162 @@ impl Database {
                 layout_nix: row.get(3)?,
                 evacuate: row.get::<_, i32>(4)? != 0,
                 created_at: row.get(5)?,
+                updated_at: row.get(6)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn get_node_spec(&self, node_id: &str) -> Result<Option<NodeSpecRow>, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT node_id, generation, spec_json, observed_generation, phase, message, updated_at
+             FROM node_specs WHERE node_id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![node_id], |row| {
+            Ok(NodeSpecRow {
+                node_id: row.get(0)?,
+                generation: row.get(1)?,
+                spec_json: row.get(2)?,
+                observed_generation: row.get(3)?,
+                phase: row.get(4)?,
+                message: row.get(5)?,
+                updated_at: row.get(6)?,
+            })
+        })?;
+        rows.next().transpose()
+    }
+
+    pub fn list_node_specs(&self) -> Result<Vec<NodeSpecRow>, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT node_id, generation, spec_json, observed_generation, phase, message, updated_at
+             FROM node_specs ORDER BY node_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(NodeSpecRow {
+                node_id: row.get(0)?,
+                generation: row.get(1)?,
+                spec_json: row.get(2)?,
+                observed_generation: row.get(3)?,
+                phase: row.get(4)?,
+                message: row.get(5)?,
+                updated_at: row.get(6)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Insert a new node spec with `generation = 1`, or update an existing one
+    /// by bumping `generation = generation + 1` and resetting `phase = 'pending'`.
+    pub fn upsert_node_spec(
+        &self,
+        node_id: &str,
+        spec_json: &str,
+    ) -> Result<NodeSpecRow, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO node_specs (node_id, generation, spec_json, observed_generation, phase, message, updated_at)
+             VALUES (?1, 1, ?2, 0, 'pending', '', datetime('now'))
+             ON CONFLICT(node_id) DO UPDATE SET
+               generation = node_specs.generation + 1,
+               spec_json = excluded.spec_json,
+               phase = 'pending',
+               message = '',
+               updated_at = datetime('now')",
+            params![node_id, spec_json],
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT node_id, generation, spec_json, observed_generation, phase, message, updated_at
+             FROM node_specs WHERE node_id = ?1",
+        )?;
+        stmt.query_row(params![node_id], |row| {
+            Ok(NodeSpecRow {
+                node_id: row.get(0)?,
+                generation: row.get(1)?,
+                spec_json: row.get(2)?,
+                observed_generation: row.get(3)?,
+                phase: row.get(4)?,
+                message: row.get(5)?,
+                updated_at: row.get(6)?,
+            })
+        })
+    }
+
+    /// Upsert a node spec with an explicit generation (used by replication replay).
+    pub fn upsert_node_spec_with_generation(
+        &self,
+        node_id: &str,
+        generation: i64,
+        spec_json: &str,
+    ) -> Result<NodeSpecRow, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO node_specs (node_id, generation, spec_json, observed_generation, phase, message, updated_at)
+             VALUES (?1, ?2, ?3, 0, 'pending', '', datetime('now'))
+             ON CONFLICT(node_id) DO UPDATE SET
+               generation = excluded.generation,
+               spec_json = excluded.spec_json,
+               phase = 'pending',
+               message = '',
+               updated_at = datetime('now')",
+            params![node_id, generation, spec_json],
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT node_id, generation, spec_json, observed_generation, phase, message, updated_at
+             FROM node_specs WHERE node_id = ?1",
+        )?;
+        stmt.query_row(params![node_id], |row| {
+            Ok(NodeSpecRow {
+                node_id: row.get(0)?,
+                generation: row.get(1)?,
+                spec_json: row.get(2)?,
+                observed_generation: row.get(3)?,
+                phase: row.get(4)?,
+                message: row.get(5)?,
+                updated_at: row.get(6)?,
+            })
+        })
+    }
+
+    pub fn set_node_spec_status(
+        &self,
+        node_id: &str,
+        observed_generation: i64,
+        phase: &str,
+        message: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let rows = conn.execute(
+            "UPDATE node_specs
+             SET observed_generation = ?2,
+                 phase = ?3,
+                 message = ?4,
+                 updated_at = datetime('now')
+             WHERE node_id = ?1",
+            params![node_id, observed_generation, phase, message],
+        )?;
+        Ok(rows > 0)
+    }
+
+    pub fn list_node_specs_needing_reconcile(&self) -> Result<Vec<NodeSpecRow>, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT node_id, generation, spec_json, observed_generation, phase, message, updated_at
+             FROM node_specs
+             WHERE observed_generation < generation
+               AND phase != 'refused'
+               AND phase != 'reverted'
+             ORDER BY node_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(NodeSpecRow {
+                node_id: row.get(0)?,
+                generation: row.get(1)?,
+                spec_json: row.get(2)?,
+                observed_generation: row.get(3)?,
+                phase: row.get(4)?,
+                message: row.get(5)?,
                 updated_at: row.get(6)?,
             })
         })?;
@@ -12944,6 +13134,54 @@ mod proptests {
         let keys = db.list_guest_ops_keys().unwrap();
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].0, "n1");
+    }
+
+    #[test]
+    fn node_specs_round_trip() {
+        let db = Database::open(":memory:").expect("db");
+        assert!(db.get_node_spec("n1").unwrap().is_none());
+        assert!(db.list_node_specs().unwrap().is_empty());
+
+        let first = db
+            .upsert_node_spec("n1", r#"{"hostname":"n1","dcId":"WAW1"}"#)
+            .unwrap();
+        assert_eq!(first.node_id, "n1");
+        assert_eq!(first.generation, 1);
+        assert_eq!(first.observed_generation, 0);
+        assert_eq!(first.phase, "pending");
+        assert_eq!(first.message, "");
+
+        let loaded = db.get_node_spec("n1").unwrap().unwrap();
+        assert_eq!(loaded.generation, 1);
+        assert_eq!(loaded.spec_json, r#"{"hostname":"n1","dcId":"WAW1"}"#);
+
+        let pending = db.list_node_specs_needing_reconcile().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].node_id, "n1");
+
+        assert!(db.set_node_spec_status("n1", 1, "applied", "ok").unwrap());
+        let applied = db.get_node_spec("n1").unwrap().unwrap();
+        assert_eq!(applied.observed_generation, 1);
+        assert_eq!(applied.phase, "applied");
+        assert_eq!(applied.message, "ok");
+        assert!(db.list_node_specs_needing_reconcile().unwrap().is_empty());
+
+        let second = db
+            .upsert_node_spec("n1", r#"{"hostname":"n1","dcId":"FRA1"}"#)
+            .unwrap();
+        assert_eq!(second.generation, 2);
+        assert_eq!(second.observed_generation, 1);
+        assert_eq!(second.phase, "pending");
+        assert_eq!(db.list_node_specs_needing_reconcile().unwrap().len(), 1);
+
+        assert!(db
+            .set_node_spec_status("n1", 1, "reverted", "timed out")
+            .unwrap());
+        assert!(db.list_node_specs_needing_reconcile().unwrap().is_empty());
+
+        let all = db.list_node_specs().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].phase, "reverted");
     }
 }
 
