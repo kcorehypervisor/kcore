@@ -9665,6 +9665,14 @@ impl controller_proto::controller_server::Controller for ControllerService {
             volume: Some(self.volume_info_from_row(&vol, None)),
         }))
     }
+    async fn get_api_info(
+        &self,
+        request: Request<crate::api_proto::GetApiInfoRequest>,
+    ) -> Result<Response<crate::api_proto::ApiInfo>, Status> {
+        let _ = request;
+        Ok(Response::new(crate::api_info::build_api_info()))
+    }
+
     async fn register_node(
         &self,
         request: Request<controller_proto::RegisterNodeRequest>,
@@ -15312,12 +15320,23 @@ impl controller_proto::controller_server::Controller for ControllerService {
         self.record_issued_cert(&chain_pem, &req.node_id);
         info!(node_id = %req.node_id, host = %node_host, "renewed node certificate via sub-CA");
 
-        Ok(Response::new(controller_proto::RenewNodeCertResponse {
+        let mut response = Response::new(controller_proto::RenewNodeCertResponse {
             success: true,
             cert_pem: chain_pem,
             key_pem,
             message: format!("certificate renewed for node '{}'", req.node_id),
-        }))
+        });
+        let trailer = kcore_api::deprecated_trailer(
+            "kcore.controller.Controller.RenewNodeCert",
+            Some("0.11.0"),
+            false,
+        );
+        if let Ok(value) = tonic::metadata::MetadataValue::try_from(trailer.as_str()) {
+            response
+                .metadata_mut()
+                .insert(kcore_api::META_DEPRECATED, value);
+        }
+        Ok(response)
     }
 
     async fn issue_node_bootstrap_cert(

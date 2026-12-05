@@ -7,7 +7,7 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 src="$here/../../proto"
 dst="$here/../packages/server/proto"
-protos=(controller.proto node.proto vault_install.proto)
+protos=(api.proto controller.proto node.proto vault_install.proto)
 
 check=false
 case "${1:-}" in

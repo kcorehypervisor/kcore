@@ -1,0 +1,58 @@
+# Deprecation ledger for the API compatibility contract.
+# See docs/api-compatibility.md.
+
+[[item]]
+symbol = "kcore.node.NodeAdmin.ApplyDiskoLayout"
+kind = "rpc"
+since = "0.8.0"
+replacement = "kcore.node.NodeAdmin.ApplyDiskLayout"
+removed_in = "0.11.0"
+
+[[item]]
+symbol = "kcore.node.ApplyDiskoLayoutRequest"
+kind = "message"
+since = "0.8.0"
+replacement = "kcore.node.ApplyDiskLayoutRequest"
+removed_in = "0.11.0"
+
+[[item]]
+symbol = "kcore.node.ApplyDiskoLayoutResponse"
+kind = "message"
+since = "0.8.0"
+replacement = "kcore.node.ApplyDiskLayoutResponse"
+removed_in = "0.11.0"
+
+[[item]]
+symbol = "kcore.controller.Controller.RenewNodeCert"
+kind = "rpc"
+since = "0.9.1"
+replacement = "kcore.controller.Controller.SignNodeCsr"
+removed_in = "0.11.0"
+
+[[item]]
+symbol = "kind:NodeInstall"
+kind = "manifest"
+since = "0.8.0"
+replacement = "kind:Node"
+removed_in = "0.11.0"
+
+[[item]]
+symbol = "kctl node apply-disko"
+kind = "cli"
+since = "0.8.0"
+replacement = "kctl node apply-disk"
+removed_in = "0.11.0"
+
+[[item]]
+symbol = "kctl start"
+kind = "cli"
+since = "0.1.0"
+replacement = "kctl set vm --state running"
+permanent = true
+
+[[item]]
+symbol = "kctl stop"
+kind = "cli"
+since = "0.1.0"
+replacement = "kctl set vm --state stopped"
+permanent = true

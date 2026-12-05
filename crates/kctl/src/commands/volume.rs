@@ -623,7 +623,7 @@ pub async fn export(
 }
 
 async fn export_blocks(
-    client: &mut controller_proto::controller_client::ControllerClient<tonic::transport::Channel>,
+    client: &mut controller_proto::controller_client::ControllerClient<crate::client::MetaChannel>,
     lease_id: &str,
     extents: &[controller_proto::VolumeExtent],
     block_size: i32,

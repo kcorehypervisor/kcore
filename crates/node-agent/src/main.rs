@@ -73,6 +73,13 @@ fn install_fips_crypto_provider() {
         .expect("failed to install FIPS crypto provider");
 }
 
+mod api_version_ix;
+
+pub mod api_proto {
+    #![allow(clippy::result_large_err, clippy::double_must_use)]
+    tonic::include_proto!("kcore.api");
+}
+
 pub mod proto {
     #![allow(clippy::result_large_err, clippy::double_must_use)]
     tonic::include_proto!("kcore.node");
@@ -178,23 +185,32 @@ async fn main() -> anyhow::Result<()> {
     loop {
         let limiter = rate_limit::RateLimiter::from_config(&cfg.rate_limit);
         let compute_svc = InterceptedService::new(
-            proto::node_compute_server::NodeComputeServer::with_interceptor(
-                grpc::ComputeService::new(vm_client.clone()),
-                pki::revocation::interceptor(revocation.clone()),
+            InterceptedService::new(
+                proto::node_compute_server::NodeComputeServer::with_interceptor(
+                    grpc::ComputeService::new(vm_client.clone()),
+                    pki::revocation::interceptor(revocation.clone()),
+                ),
+                api_version_ix::interceptor(),
             ),
             limiter.interceptor(),
         );
         let info_svc = InterceptedService::new(
-            proto::node_info_server::NodeInfoServer::with_interceptor(
-                grpc::InfoService::new(cfg.node_id.clone()),
-                pki::revocation::interceptor(revocation.clone()),
+            InterceptedService::new(
+                proto::node_info_server::NodeInfoServer::with_interceptor(
+                    grpc::InfoService::new(cfg.node_id.clone()),
+                    pki::revocation::interceptor(revocation.clone()),
+                ),
+                api_version_ix::interceptor(),
             ),
             limiter.interceptor(),
         );
         let container_svc = InterceptedService::new(
-            proto::node_container_server::NodeContainerServer::with_interceptor(
-                grpc::ContainerService::with_storage_config(cfg.storage.clone()),
-                pki::revocation::interceptor(revocation.clone()),
+            InterceptedService::new(
+                proto::node_container_server::NodeContainerServer::with_interceptor(
+                    grpc::ContainerService::with_storage_config(cfg.storage.clone()),
+                    pki::revocation::interceptor(revocation.clone()),
+                ),
+                api_version_ix::interceptor(),
             ),
             limiter.interceptor(),
         );
@@ -202,18 +218,21 @@ async fn main() -> anyhow::Result<()> {
         // first and wrapped in revocation, then the rate limit.
         let admin_svc = InterceptedService::new(
             InterceptedService::new(
-                proto::node_admin_server::NodeAdminServer::new(
-                    grpc::AdminService::new_with_storage(
-                        cfg.nix_config_path.clone(),
-                        cfg.vm_socket_dir.clone(),
-                        storage.clone(),
-                        live_migrate_state.clone(),
+                InterceptedService::new(
+                    proto::node_admin_server::NodeAdminServer::new(
+                        grpc::AdminService::new_with_storage(
+                            cfg.nix_config_path.clone(),
+                            cfg.vm_socket_dir.clone(),
+                            storage.clone(),
+                            live_migrate_state.clone(),
+                        )
+                        .with_pki(cfg.clone(), reload.clone()),
                     )
-                    .with_pki(cfg.clone(), reload.clone()),
-                )
-                .max_decoding_message_size(1024 * 1024 * 1024)
-                .max_encoding_message_size(64 * 1024 * 1024),
-                pki::revocation::interceptor(revocation.clone()),
+                    .max_decoding_message_size(1024 * 1024 * 1024)
+                    .max_encoding_message_size(64 * 1024 * 1024),
+                    pki::revocation::interceptor(revocation.clone()),
+                ),
+                api_version_ix::interceptor(),
             ),
             limiter.interceptor(),
         );
@@ -238,9 +257,12 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         let storage_svc = InterceptedService::new(
-            proto::node_storage_server::NodeStorageServer::with_interceptor(
-                storage_service,
-                pki::revocation::interceptor(revocation.clone()),
+            InterceptedService::new(
+                proto::node_storage_server::NodeStorageServer::with_interceptor(
+                    storage_service,
+                    pki::revocation::interceptor(revocation.clone()),
+                ),
+                api_version_ix::interceptor(),
             ),
             limiter.interceptor(),
         );

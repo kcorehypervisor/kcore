@@ -61,7 +61,7 @@ cluster.
 | Authorization | RBAC with Roles, ClusterRoles, and bindings. Per-resource, per-verb granularity (e.g., "this service account can only list pods in namespace X"). | Flat operator RBAC on controller management RPCs (`read-only` < `vm-admin` < `cluster-admin`). Node and peer-controller machine identities remain CN-prefix based. |
 | Audit logging | Built-in audit log pipeline recording request metadata, response codes, and actor identity. Configurable verbosity levels. | Append-only `audit_events` for mutating controller RPCs and console session opens (`AttachVmConsole`), with actor, action, resource, and timestamp; query via `ListAuditEvents` / `kctl audit`. |
 | Admission control | Validating and mutating admission webhooks that can intercept any API request before persistence. | Validation happens inside gRPC handlers. No pluggable admission mechanism. |
-| API versioning | Strict versioning (v1, v1beta1) with deprecation policy and conversion webhooks. | Protobuf fields are added in a backward-compatible way but there is no formal version negotiation or compatibility contract. |
+| API versioning | Strict versioning (v1, v1beta1) with deprecation policy and conversion webhooks. | One protobuf generation with an n-2 skew window, `GetApiInfo` negotiation, `buf breaking` in CI, and a deprecation ledger. No conversion webhooks; see [api-compatibility.md](./api-compatibility.md). |
 
 ---
 
@@ -187,6 +187,7 @@ stale data can miss new revocations, it can never invent them.
   an operator to adjudicate. An operator approves a *node* once, not each of
   its certificates.
 - **Admission webhooks** -- no plugin ecosystem to justify the abstraction.
-- **API versioning** -- single codebase with all components deployed
-  together; protocol compatibility is maintained through additive protobuf
-  changes.
+- **Kubernetes-style API groups / conversion webhooks** -- kcore keeps one
+  protobuf generation and an n-2 skew contract
+  ([api-compatibility.md](./api-compatibility.md)) instead of per-resource
+  stored versions and conversion webhooks.

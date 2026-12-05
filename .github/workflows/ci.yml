@@ -17,6 +17,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -42,6 +44,11 @@ jobs:
         with:
           tool: cargo-audit
 
+      - name: Install buf
+        uses: bufbuild/buf-setup-action@v1
+        with:
+          version: "1.47.2"
+
       - name: Check formatting
         run: cargo fmt --check
 
@@ -50,6 +57,18 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace
+
+      - name: Proto breaking changes
+        run: |
+          # FILE rules catch renumbers and JSON name changes against main.
+          git fetch origin main --depth=1 || true
+          buf breaking proto --against '.git#branch=origin/main,subdir=proto'
+
+      - name: Proto lint
+        run: buf lint proto
+
+      - name: API contract checks
+        run: bash scripts/check-api-contract.sh
 
       # Speeds up `cargo audit` by reusing the cloned rustsec/advisory-db; the
       # tool still fetches updates on each run when the remote has new commits.
@@ -120,6 +139,9 @@ jobs:
       # and builds the static files the controller serves.
       - name: Dashboard build
         run: nix build --no-link -L .#kcore-dashboard
+
+      - name: MCP protos in sync
+        run: nix build --no-link .#checks.x86_64-linux.mcp-protos-in-sync
 
   gitleaks:
     runs-on: ubuntu-latest

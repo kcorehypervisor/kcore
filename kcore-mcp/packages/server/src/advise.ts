@@ -852,6 +852,15 @@ export function normalizeDesired(input: {
     doc = parsed as Record<string, unknown>;
   }
 
+  if (doc && "apiVersion" in doc) {
+    const apiVersion = typeof doc.apiVersion === "string" ? doc.apiVersion.trim() : "";
+    if (apiVersion !== "kcore.io/v1" && apiVersion !== "kcore.io/v1beta1") {
+      return {
+        kindError: `unsupported apiVersion '${apiVersion || "(empty)"}'. Use kcore.io/v1.`,
+      };
+    }
+  }
+
   const yamlKind = typeof doc?.kind === "string" ? doc.kind : undefined;
   const kind = findKind(input.kind) ?? findKind(yamlKind) ?? findKind(inferKind(input.intent));
   if (!kind) {

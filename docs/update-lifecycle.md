@@ -244,12 +244,18 @@ of migration is the pattern.
   versions for a while.
 - Cloud Hypervisor live migration goes from older to newer, within its own
   n-2 promise. kcore never migrates a VM from a newer node to an older one.
-- Proto changes are checked in CI with `buf breaking` against `main`.
+- Proto and client skew rules live in
+  [api-compatibility.md](./api-compatibility.md): `buf breaking` against
+  `main`, `GetApiInfo`, call metadata, and the feature catalog so mixed
+  clients do not silently drop fields.
 - A NixOS VM test boots three nodes on release N-2, and another on N-1, and
   updates them to N one by one, so every mixed state in the window is
   exercised. It runs on persisted
   controller state, and it covers a node joining on the new version. The SOSP
-  study says this one test would catch most upgrade bugs.
+  study says this one test would catch most upgrade bugs. When that test
+  exists it also asserts that an N client refuses a feature the N-2 server
+  does not advertise, and that an N-3 client is rejected once enforcement is
+  on.
 
 ### 6. Ordering and gates know about Ceph and HA
 

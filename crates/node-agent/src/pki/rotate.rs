@@ -338,7 +338,9 @@ pub async fn rotate_once(
                 continue;
             }
         };
-        let mut client = controller_proto::controller_client::ControllerClient::new(channel);
+        let mut client = controller_proto::controller_client::ControllerClient::new(
+            crate::api_version_ix::stamp_controller(channel),
+        );
         match client
             .sign_node_csr(controller_proto::SignNodeCsrRequest {
                 node_id: cfg.node_id.clone(),

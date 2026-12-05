@@ -1,3 +1,4 @@
+apiVersion: kcore.io/v1
 kind: Node
 metadata:
   name: kvm-node-151

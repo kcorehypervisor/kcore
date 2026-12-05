@@ -13,6 +13,11 @@ pub mod render;
 pub mod routeros;
 pub mod store;
 
+pub mod api_proto {
+    #![allow(clippy::result_large_err, clippy::double_must_use)]
+    tonic::include_proto!("kcore.api");
+}
+
 pub mod proto {
     // Generated tonic stubs trip the same lints as the other kcore protos.
     #![allow(clippy::result_large_err, clippy::double_must_use)]

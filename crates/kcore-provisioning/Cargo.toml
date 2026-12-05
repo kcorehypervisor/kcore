@@ -5,6 +5,7 @@ edition = "2021"
 description = "Multi-network PowerDNS and Kea provisioner"
 
 [dependencies]
+kcore-api = { path = "../kcore-api" }
 anyhow = "1.0.102"
 clap = { version = "4", features = ["derive"] }
 prost = "0.13"

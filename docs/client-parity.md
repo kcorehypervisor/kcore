@@ -79,3 +79,13 @@ These belong to node agents, the gateway agent, the backup vault, or a console s
 - **Terraform actions.** Migrate, drain, cordon, approve, reboot, backup, restore, certificate rotation and revocation are one-shot actions, not state, so they stay as `kctl` commands. Terraform has no data source for the vault or for block-level backup state.
 - **Dashboard.** No view for block-level backup methods, which the vault uses.
 - **Lab validation.** The Slurm and ingress paths have not been applied on the lab cluster. Intel and AMD vGPU have not run on real hardware.
+
+
+## API compatibility
+
+Manifests use `apiVersion: kcore.io/v1` (see [api-compatibility.md](./api-compatibility.md)).
+`kctl`, YAML apply, MCP, and the Terraform provider must reject an unknown
+`apiVersion`. The Terraform provider checks `GetApiInfo` before applying a
+field whose feature the controller does not advertise; that check is required
+in the provider repository before the release that flips warn-mode skew to
+reject.

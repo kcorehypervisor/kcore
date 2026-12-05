@@ -5,9 +5,14 @@ package kcore.controller;
 option go_package = "github.com/kcore/kcore/api/controller";
 
 import "google/protobuf/timestamp.proto";
+import "api.proto";
 
 // Controller service - orchestrates VMs across nodes
 service Controller {
+  // API compatibility identity. Exempt from the version interceptor.
+  // See docs/api-compatibility.md.
+  rpc GetApiInfo(kcore.api.GetApiInfoRequest) returns (kcore.api.ApiInfo);
+
   // Node registration and heartbeat
   rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
@@ -113,7 +118,9 @@ service Controller {
   // DEPRECATED: ships a controller-generated private key over the wire. Use
   // SignNodeCsr, which keeps the node private key on the node. Kept so older
   // node-agents keep renewing until they are upgraded.
-  rpc RenewNodeCert(RenewNodeCertRequest) returns (RenewNodeCertResponse);
+  rpc RenewNodeCert(RenewNodeCertRequest) returns (RenewNodeCertResponse) {
+    option deprecated = true;
+  }
   // Bootstrap a node cert/key pair signed by controller sub-CA for fresh installs.
   rpc IssueNodeBootstrapCert(IssueNodeBootstrapCertRequest) returns (IssueNodeBootstrapCertResponse);
   rpc RotateSubCa(RotateSubCaRequest) returns (RotateSubCaResponse);
