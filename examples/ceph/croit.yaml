@@ -1,0 +1,24 @@
+# An external Ceph cluster managed through croit Storage Platform.
+# The token file is read on the controller host and is never stored in kcore.
+# With access: write, kcore can create the pool and client.kcore key in croit.
+kind: CephCluster
+metadata:
+  name: croit-san
+spec:
+  size: 3
+  minSize: 2
+  external:
+    mode: external
+    provider: croit
+    uiUrl: https://croit-mgmt/
+    monHosts: "192.168.47.2:6789,192.168.47.3:6789,192.168.47.4:6789"
+    pool: kcore-vms
+    clientName: client.kcore
+    clients:
+      - node-105
+      - node-107
+      - node-119
+    croit:
+      apiUrl: https://croit-mgmt/api
+      tokenFile: /run/credentials/kcore-controller/croit-api-token
+      access: write

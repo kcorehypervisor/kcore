@@ -439,6 +439,7 @@ fn network_from_proto(proto: &ProtoNetwork) -> Result<Network, RpcStatus> {
             })
             .collect(),
         dhcp_enabled: proto.dhcp_enabled,
+        dhcp_owner: proto.dhcp_owner.clone(),
         valid_lifetime: if proto.valid_lifetime == 0 {
             1800
         } else {
@@ -466,6 +467,7 @@ fn network_to_proto(network: &Network) -> ProtoNetwork {
             })
             .collect(),
         dhcp_enabled: network.dhcp_enabled,
+        dhcp_owner: network.dhcp_owner.clone(),
         valid_lifetime: network.valid_lifetime,
         next_server: network.next_server.clone(),
         boot_file_name: network.boot_file_name.clone(),
@@ -482,6 +484,7 @@ fn reservation_from_proto(proto: &ProtoReservation) -> Result<Reservation, RpcSt
         hostname: proto.hostname.clone(),
         comment: proto.comment.clone(),
         static_lease: proto.static_lease,
+        ignored: proto.ignored,
     })
 }
 
@@ -493,6 +496,7 @@ fn reservation_to_proto(reservation: &Reservation) -> ProtoReservation {
         hostname: reservation.hostname.clone(),
         comment: reservation.comment.clone(),
         static_lease: reservation.static_lease,
+        ignored: reservation.ignored,
     }
 }
 

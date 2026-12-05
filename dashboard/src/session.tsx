@@ -8,6 +8,7 @@ type Session = {
   operator: string;
   role: string;
   roles: string[];
+  permissions: string[];
   method: string;
   expiresAt: string;
   logout: () => Promise<void>;
@@ -91,6 +92,7 @@ export function SessionGate({ children }: { children: ReactNode }) {
     operator: String(who.operator ?? ""),
     role: String(who.effective_role ?? ""),
     roles: Array.isArray(who.roles) ? who.roles.map(String) : [],
+    permissions: Array.isArray(who.permissions) ? who.permissions.map(String) : [],
     method: String(who.method ?? ""),
     expiresAt: String(who.expires_at ?? ""),
     logout,
