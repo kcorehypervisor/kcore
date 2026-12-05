@@ -79,7 +79,7 @@ export function buildApply(kind: ResourceKind, spec: Record<string, unknown>): R
         })),
       ];
     case "node":
-      throw new InputError("node is read-only; use kcore_read, or the approve-node and delete-node operations");
+      return [{ target: "controller", method: "applyNodeSpec", request: nodeSpecRequest(spec) }];
     case "volume":
       return [{ target: "controller", method: "createVolume", request: volumeRequest(spec) }];
     case "volume-snapshot":
@@ -318,6 +318,9 @@ export function buildPlanCall(kind: ResourceKind, spec: Record<string, unknown>,
   }
   if (kind.id === "postgresql-cluster") {
     return { target: "controller", method: "planPostgresqlCluster", request: postgresqlClusterPlan(spec) };
+  }
+  if (kind.id === "node") {
+    return { target: "controller", method: "planNodeSpec", request: nodeSpecRequest(spec, name) };
   }
   return buildRead(kind, name ?? (typeof spec.name === "string" ? spec.name : undefined));
 }
@@ -594,22 +597,132 @@ export function bootstrapCertRequest(spec: Record<string, unknown>): { nodeId: s
 
 function installCall(spec: Record<string, unknown>): RpcCall {
   const boot = bootstrapCertRequest(spec);
-  const backend = opt(spec, "storageBackend");
+  const backend = opt(spec, "storageBackend") ?? opt(asRecord(spec.storage) ?? {}, "backend");
+  const ctrlObj = asRecord(spec.controller);
+  const runController = boolish(spec.runController) || boolish(ctrlObj?.run);
+  const joinController = opt(spec, "joinController");
+  const rawControllers = stringArray(spec.controllers).length > 0
+    ? stringArray(spec.controllers)
+    : stringArray(ctrlObj?.join);
+  const controllers = rawControllers.length > 0
+    ? rawControllers.map((addr) => assertAddress(addr, "controller"))
+    : joinController
+      ? [assertAddress(joinController, "join controller")]
+      : [];
+  if (!runController && controllers.length === 0) {
+    throw new InputError("joinController is required unless runController is true");
+  }
+  const raidObj = asRecord(asRecord(spec.disks)?.raid);
+  const raidDisks = (stringArray(spec.raidDisks).length > 0 ? stringArray(spec.raidDisks) : stringArray(raidObj?.disks))
+    .map((d) => assertDisk(d, "RAID disk"));
+  const osPartitionSize = opt(spec, "osPartitionSize") ?? opt(raidObj ?? {}, "osSize") ?? "";
+  const osDisk = raidDisks.length > 0
+    ? (opt(spec, "osDisk") ? assertDisk(opt(spec, "osDisk")!, "OS disk") : "")
+    : assertDisk(required(spec, "osDisk", "OS disk"), "OS disk");
+  const management = nodeManagementConfig(spec);
+  const request: Record<string, unknown> = {
+    osDisk,
+    dataDisks: disks(spec),
+    controller: controllers[0] ?? "",
+    controllers,
+    runController,
+    storageBackend: backend ? backendEnum(backend) : "STORAGE_BACKEND_TYPE_UNSPECIFIED",
+    disableVxlan: boolish(spec.disableVxlan),
+    dcId: opt(spec, "dcId") ? assertName(opt(spec, "dcId")!, "datacenter") : "",
+    nodeId: boot.nodeId,
+    hostname: opt(spec, "hostname") ?? "",
+  };
+  if (raidDisks.length > 0) {
+    request.raidDisks = raidDisks;
+    if (osPartitionSize) request.osPartitionSize = osPartitionSize;
+  }
+  if (management) {
+    request.management = management;
+  }
   return {
     target: "node",
     method: "installToDisk",
     address: boot.address,
-    request: {
-      osDisk: assertDisk(required(spec, "osDisk", "OS disk"), "OS disk"),
-      dataDisks: disks(spec),
-      controller: assertAddress(required(spec, "joinController", "join controller"), "join controller"),
-      controllers: [assertAddress(required(spec, "joinController", "join controller"), "join controller")],
-      storageBackend: backend ? backendEnum(backend) : "STORAGE_BACKEND_TYPE_UNSPECIFIED",
-      disableVxlan: boolish(spec.disableVxlan),
-      dcId: opt(spec, "dcId") ? assertName(opt(spec, "dcId")!, "datacenter") : "",
-      nodeId: boot.nodeId,
-      hostname: opt(spec, "hostname") ?? "",
-    },
+    request,
+  };
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+function stringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === "string" && item.trim() !== "").map((item) => item.trim());
+}
+
+function nodeManagementConfig(spec: Record<string, unknown>): Record<string, unknown> | undefined {
+  const mgmt = asRecord(spec.management);
+  const ssh = asRecord(spec.ssh);
+  const net = asRecord(spec.network);
+  const managementAddress = opt(mgmt ?? {}, "address") ?? opt(spec, "managementAddress") ?? "";
+  const sshListenAddresses = stringArray(ssh?.listenAddresses).length > 0
+    ? stringArray(ssh?.listenAddresses)
+    : stringArray(spec.sshListenAddresses);
+  const sshAuthorizedKeys = stringArray(ssh?.authorizedKeys).length > 0
+    ? stringArray(ssh?.authorizedKeys)
+    : stringArray(spec.sshAuthorizedKeys);
+  const rawPassAuth = ssh?.passwordAuthentication !== undefined ? ssh.passwordAuthentication : spec.sshPasswordAuthentication;
+  const rawIfaces = Array.isArray(net?.interfaces) ? net.interfaces : Array.isArray(spec.interfaces) ? spec.interfaces : [];
+  const interfaces = rawIfaces
+    .map((entry) => asRecord(entry))
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry.name === "string" && entry.name.trim() !== ""))
+    .map((entry) => ({
+      name: (entry.name as string).trim(),
+      cidrs: stringArray(entry.addresses).length > 0 ? stringArray(entry.addresses) : stringArray(entry.cidrs),
+    }));
+
+  if (
+    !managementAddress &&
+    sshListenAddresses.length === 0 &&
+    sshAuthorizedKeys.length === 0 &&
+    rawPassAuth === undefined &&
+    interfaces.length === 0
+  ) {
+    return undefined;
+  }
+  const out: Record<string, unknown> = {
+    managementAddress,
+    sshListenAddresses,
+    sshAuthorizedKeys,
+    interfaces,
+  };
+  if (rawPassAuth !== undefined) {
+    out.sshPasswordAuthentication = boolish(rawPassAuth);
+  }
+  return out;
+}
+
+function sortKeysDeep(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortKeysDeep);
+  if (value && typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(obj).sort()) {
+      if (obj[key] !== undefined) sorted[key] = sortKeysDeep(obj[key]);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+function nodeSpecRequest(spec: Record<string, unknown>, name?: string): { nodeId: string; specJson: string } {
+  const rawId = name ?? opt(spec, "nodeId") ?? opt(spec, "name");
+  if (!rawId) throw new InputError("nodeId (or name) is required for kind: Node");
+  const nodeId = assertName(rawId, "node id");
+  const body: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(spec)) {
+    if (k === "installer" || k === "nodeId" || k === "name") continue;
+    body[k] = v;
+  }
+  return {
+    nodeId,
+    specJson: JSON.stringify(sortKeysDeep(body)),
   };
 }
 
