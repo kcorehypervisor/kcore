@@ -8507,9 +8507,10 @@ impl ControllerService {
         if self.external_failover_held_off(node_id) {
             return Ok(NodeDrainOutcome {
                 migrated: 0,
-                errors: vec![format!(
+                errors: vec![
                     "automatic failover held off: external Ceph client key has not proven blocklist caps"
-                )],
+                        .to_string(),
+                ],
             });
         }
         // A fence hold keeps `lost_at` after the host heartbeats again, so the
