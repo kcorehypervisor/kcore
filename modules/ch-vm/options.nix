@@ -484,6 +484,16 @@ in
       description = "Ceph RBD pool used for VM disks when storageBackend = ceph.";
     };
 
+    rbdUser = lib.mkOption {
+      type = lib.types.str;
+      default = "";
+      description = ''
+        Cephx entity for rbd CLI calls (without the client. prefix). Empty means
+        the default identity from /etc/ceph (usually client.admin, or client.kcore
+        when that keyring is present).
+      '';
+    };
+
     virtualMachines = lib.mkOption {
       type = lib.types.attrsOf vmSubmodule;
       default = { };

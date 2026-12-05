@@ -259,6 +259,10 @@ service NodeAdmin {
   // Write /etc/ceph/ceph.conf and the client keyring for an external Ceph
   // cluster on a node that is not one of kcore's own Ceph members.
   rpc ApplyCephClientConfig(ApplyCephClientConfigRequest) returns (ApplyCephClientConfigResponse);
+  // Remove the external client conf and keyring written by ApplyCephClientConfig.
+  rpc ClearCephClientConfig(ClearCephClientConfigRequest) returns (ClearCephClientConfigResponse);
+  // Whether the configured client can run `ceph osd blocklist ls` (failover fence).
+  rpc ProbeCephFenceCaps(ProbeCephFenceCapsRequest) returns (ProbeCephFenceCapsResponse);
   // Mark an OSD out and report whether every PG is active+clean. Does not
   // purge; the controller calls PurgeCephOsd once the drain is clean.
   rpc DrainCephOsd(DrainCephOsdRequest) returns (DrainCephOsdResponse);
@@ -1687,11 +1691,13 @@ message CheckCephOkToStopResponse {
 message ApplyCephClientConfigRequest {
   // Comma-separated mon_host list.
   string mon_hosts = 1;
-  // cephx entity, e.g. client.admin.
+  // cephx entity, e.g. client.kcore.
   string client_name = 2;
   // Keyring body for client_name. Written 0600.
   string keyring = 3;
   string fsid = 4;
+  // RBD pool this node should create/map volumes in. Written under /etc/kcore.
+  string pool = 5;
 }
 
 message ApplyCephClientConfigResponse {
@@ -1699,6 +1705,22 @@ message ApplyCephClientConfigResponse {
   string message = 2;
   // False when the files already held this content.
   bool changed = 3;
+}
+
+message ClearCephClientConfigRequest {}
+
+message ClearCephClientConfigResponse {
+  bool success = 1;
+  string message = 2;
+  bool changed = 3;
+}
+
+message ProbeCephFenceCapsRequest {}
+
+message ProbeCephFenceCapsResponse {
+  // True when `ceph osd blocklist ls` succeeds with the configured client.
+  bool blocklist_ok = 1;
+  string detail = 2;
 }
 
 message DrainCephOsdRequest {

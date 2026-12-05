@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -590,6 +590,22 @@ impl pb::auth_server::Auth for AuthService {
             .get_operator_credentials(&operator)
             .map_err(db_err)?
             .unwrap_or_default();
+        let mut permissions: BTreeSet<String> = crate::permissions::role_permissions(effective)
+            .iter()
+            .map(|permission| permission.as_str().to_string())
+            .collect();
+        if auth::web_identity(&request)
+            .and_then(|identity| identity.max_role)
+            .is_none()
+        {
+            permissions.extend(
+                self.db
+                    .list_operator_grants(&operator)
+                    .map_err(db_err)?
+                    .into_iter()
+                    .map(|grant| grant.permission),
+            );
+        }
         Ok(Response::new(pb::WhoAmIResponse {
             operator,
             method: method as i32,
@@ -599,6 +615,7 @@ impl pb::auth_server::Auth for AuthService {
             password_set: !creds.password_hash.is_empty(),
             token_id,
             expires_at: ts(expires_at),
+            permissions: permissions.into_iter().collect(),
         }))
     }
 

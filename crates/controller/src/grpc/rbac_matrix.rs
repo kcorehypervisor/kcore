@@ -64,15 +64,23 @@ pub(crate) static CONTROLLER_OPERATOR_RPC_BEFORE_RENEW: &[(&str, &str)] = &[
     ("DetachSecurityGroup", "vm-admin"),
     ("ListNodes", "read-only"),
     ("GetNode", "read-only"),
+    ("ListGpus", "read-only"),
+    ("ListPciDevices", "read-only"),
+    ("ConfigureNodeVgpu", "cluster-admin"),
+    ("GetNodeVgpu", "read-only"),
+    ("RebootNode", "cluster-admin"),
     ("CreateSshKey", "vm-admin"),
     ("DeleteSshKey", "vm-admin"),
     ("ListSshKeys", "read-only"),
     ("GetSshKey", "read-only"),
     ("DrainNode", "cluster-admin"),
+    ("SetNodeMaintenance", "cluster-admin"),
     ("CordonNode", "cluster-admin"),
     ("UncordonNode", "cluster-admin"),
     ("DeleteNode", "cluster-admin"),
     ("GetClusterHealth", "read-only"),
+    ("GetHaStatus", "read-only"),
+    ("ListHaEvents", "read-only"),
     ("BackupCluster", "cluster-admin"),
     ("RestoreCluster", "cluster-admin"),
     ("MigrateVm", "vm-admin"),
@@ -96,6 +104,19 @@ pub(crate) static CONTROLLER_OPERATOR_RPC_AFTER_RENEW: &[(&str, &str)] = &[
     ("GetNetworkOverview", "read-only"),
     ("GetStorageOverview", "read-only"),
     ("ListVolumes", "read-only"),
+    ("GetVolume", "read-only"),
+    // docs/backup.md explicitly grants CreateVolume to backup-operator.
+    ("CreateVolume", "backup-operator"),
+    ("AttachVolume", "vm-admin"),
+    ("DetachVolume", "vm-admin"),
+    ("ResizeVolume", "vm-admin"),
+    ("FormatVolume", "vm-admin"),
+    ("MountVolume", "vm-admin"),
+    ("UnmountVolume", "vm-admin"),
+    ("EncryptVolume", "vm-admin"),
+    ("ListVmOperations", "read-only"),
+    ("GetVmOperation", "read-only"),
+    ("CancelVmOperation", "vm-admin"),
     ("CreateVolumeSnapshot", "backup-operator"),
     ("ListVolumeSnapshots", "read-only"),
     ("DeleteVolumeSnapshot", "backup-operator"),
@@ -111,10 +132,13 @@ pub(crate) static CONTROLLER_OPERATOR_RPC_AFTER_RENEW: &[(&str, &str)] = &[
     ("FreezeVmFilesystems", "backup-operator"),
     ("PrepareInstantRecovery", "backup-operator"),
     ("FinalizeInstantRecovery", "backup-operator"),
-    ("CreateVolume", "backup-operator"),
     ("DeleteVolume", "backup-operator"),
     ("ConvertVmStorage", "vm-admin"),
     ("CopyVolumeToCluster", "vm-admin"),
+    ("CreateSnapshotPolicy", "vm-admin"),
+    ("GetSnapshotPolicy", "read-only"),
+    ("ListSnapshotPolicies", "read-only"),
+    ("DeleteSnapshotPolicy", "vm-admin"),
     ("CreateDiskLayout", "cluster-admin"),
     ("GetDiskLayout", "read-only"),
     ("ListDiskLayouts", "read-only"),
@@ -124,6 +148,7 @@ pub(crate) static CONTROLLER_OPERATOR_RPC_AFTER_RENEW: &[(&str, &str)] = &[
     ("ApplyNodeSpec", "cluster-admin"),
     ("GetNodeSpec", "read-only"),
     ("ListNodeSpecs", "read-only"),
+    ("PlanCephCluster", "cluster-admin"),
     ("CreateCephCluster", "cluster-admin"),
     ("GetCephCluster", "read-only"),
     ("ListCephClusters", "read-only"),
@@ -210,7 +235,28 @@ pub(crate) static CONTROLLER_OPERATOR_RPC_AFTER_RENEW: &[(&str, &str)] = &[
     ("GetOperator", "cluster-admin"),
     ("GrantOperatorRole", "cluster-admin"),
     ("RevokeOperatorRole", "cluster-admin"),
+    ("GrantOperatorPermission", "cluster-admin"),
+    ("RevokeOperatorPermission", "cluster-admin"),
+    ("ListOperatorGrants", "cluster-admin"),
     ("IssueOperatorCert", "cluster-admin"),
+    ("PlanKubernetesCluster", "cluster-admin"),
+    ("CreateKubernetesCluster", "cluster-admin"),
+    ("UpdateKubernetesCluster", "cluster-admin"),
+    ("GetKubernetesCluster", "read-only"),
+    ("ListKubernetesClusters", "read-only"),
+    ("DeleteKubernetesCluster", "cluster-admin"),
+    ("ScaleKubernetesCluster", "cluster-admin"),
+    ("GetKubernetesClusterHealth", "read-only"),
+    ("GetKubernetesCertificates", "read-only"),
+    ("RotateKubernetesCertificates", "cluster-admin"),
+    ("RotateKubernetesCa", "cluster-admin"),
+    ("RotateKubernetesEncryption", "cluster-admin"),
+    ("CreateKubernetesBackup", "cluster-admin"),
+    ("ListKubernetesBackups", "read-only"),
+    ("DeleteKubernetesBackup", "cluster-admin"),
+    ("RestoreKubernetesBackup", "cluster-admin"),
+    ("RollbackKubernetesUpgrade", "cluster-admin"),
+    ("ReplaceKubernetesNode", "cluster-admin"),
     ("RotateNodeCerts", "cluster-admin"),
     ("ListCertificates", "read-only"),
     ("RevokeCertificate", "cluster-admin"),
@@ -323,6 +369,14 @@ pub(crate) fn controller_operator_rbac_pairs() -> Vec<(&'static str, OperatorRol
         .collect()
 }
 
+/// Matrix lookup for handler checks. New handlers must add their RPC here
+/// before calling `require_operator`.
+pub(crate) fn required_role(rpc: &str) -> Option<OperatorRole> {
+    controller_operator_rbac_pairs()
+        .into_iter()
+        .find_map(|(method, role)| (method == rpc).then_some(role))
+}
+
 /// `(rpc, identity_label, min_role)` for `ControllerAdmin`.
 pub(crate) fn controller_admin_rbac_pairs() -> Vec<(&'static str, &'static str, OperatorRole)> {
     CONTROLLER_ADMIN_RPC_ACL
@@ -368,6 +422,66 @@ mod tests {
             v.len() >= 60,
             "compliance ACL unexpectedly short (got {})",
             v.len()
+        );
+    }
+
+    fn snake_to_rpc(name: &str) -> String {
+        name.split('_')
+            .map(|part| {
+                let mut chars = part.chars();
+                chars
+                    .next()
+                    .map(|first| first.to_ascii_uppercase().to_string() + chars.as_str())
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_controller_require_operator_call_is_in_matrix() {
+        // Submodule RPC adapters delegate through helper names (for example
+        // `pg_plan_rpc`) rather than protobuf method names; their public rows
+        // are curated above. This scan covers the main Controller trait impl.
+        let sources = [include_str!("controller.rs")];
+        let mut missing = Vec::new();
+        let mut mismatched = Vec::new();
+        for source in sources {
+            let mut current_fn = "";
+            for line in source.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("async fn ") {
+                    current_fn = rest.split('(').next().unwrap_or_default();
+                }
+                let Some(rest) =
+                    trimmed.strip_prefix("self.require_operator(&request, OperatorRole::")
+                else {
+                    continue;
+                };
+                let role_name = rest.split(')').next().unwrap_or_default();
+                let rpc = snake_to_rpc(current_fn);
+                let actual = match role_name {
+                    "ReadOnly" => OperatorRole::ReadOnly,
+                    "BackupOperator" => OperatorRole::BackupOperator,
+                    "VmAdmin" => OperatorRole::VmAdmin,
+                    "ClusterAdmin" => OperatorRole::ClusterAdmin,
+                    other => panic!("unknown role {other} at {rpc}"),
+                };
+                match required_role(&rpc) {
+                    None => missing.push(rpc),
+                    Some(declared) if declared != actual => {
+                        mismatched.push((rpc, declared, actual));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "RPCs missing from RBAC matrix: {missing:?}"
+        );
+        assert!(
+            mismatched.is_empty(),
+            "handler roles differ from RBAC matrix: {mismatched:?}"
         );
     }
 

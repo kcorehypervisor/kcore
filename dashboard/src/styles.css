@@ -24,6 +24,7 @@ html, body, #root { height: 100%; }
 body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--font); font-size: 14px; line-height: 1.45; }
 a { color: inherit; text-decoration: none; }
 button, input, select, textarea, summary { font: inherit; color: inherit; }
+.secret-input { -webkit-text-security: disc; }
 button, summary.ghost {
   background: var(--bg);
   border: 1px solid var(--line);

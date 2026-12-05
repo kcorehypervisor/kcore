@@ -8,6 +8,7 @@ autoexamples = false
 
 [dependencies]
 kcore-postgresql = { path = "../kcore-postgresql" }
+kcore-croit = { path = "../kcore-croit" }
 anyhow = "1.0.102"
 kcore-gpu = { path = "../kcore-gpu" }
 kcore-sanitize = { path = "../kcore-sanitize" }

@@ -190,15 +190,20 @@ export function percent(used: number, total: number): number {
  */
 export function cephPools(specValue: unknown, capacityValue: unknown): Row[] {
   const spec = record(specValue);
+  const external = record(spec.external);
   const usage = new Map(rows(record(capacityValue).pools).map((pool) => [String(pool.name), pool]));
   const declared = rows(spec.pools);
-  const wanted = declared.length ? declared : [{ name: "kcore-vms", application: "rbd", size: spec.size, min_size: spec.min_size }];
+  const wanted = declared.length
+    ? declared
+    : external.pool
+      ? [{ name: external.pool, application: "rbd" }]
+      : [{ name: "kcore-vms", application: "rbd", size: spec.size, min_size: spec.min_size }];
   const out: Row[] = wanted.map((pool) => {
     const used = usage.get(String(pool.name));
     usage.delete(String(pool.name));
     return {
       name: pool.name,
-      managed: declared.length ? "spec" : "default",
+      managed: declared.length ? "spec" : external.pool ? "external" : "default",
       application: pool.application || "rbd",
       pool_type: pool.pool_type || "replicated",
       replicas: replicas(pool.size || spec.size, pool.min_size || spec.min_size),

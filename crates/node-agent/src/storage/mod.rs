@@ -547,31 +547,47 @@ impl CephAdapter {
             .map(|c| c.image_features.trim().to_string())
             .filter(|f| !f.is_empty())
             .unwrap_or_else(|| std::env::var("KCORE_RBD_IMAGE_FEATURES").unwrap_or_default());
+        let pool = crate::rbd_nbd::configured_client_pool()
+            .or_else(|| cfg.ceph.as_ref().map(|c| c.pool.clone()))
+            .unwrap_or_else(|| "kcore-vms".to_string());
         Self {
             cache_policy,
             image_features,
-            pool: cfg
-                .ceph
-                .as_ref()
-                .map(|c| c.pool.clone())
-                .unwrap_or_else(|| "kcore-vms".to_string()),
+            pool,
             image_cache_dir: PathBuf::from(&cfg.image_cache_dir),
         }
     }
 
     fn image<'a>(&self, handle: &'a str) -> Result<&'a str, StorageError> {
-        handle
-            .strip_prefix(&format!("{}/", self.pool))
-            .ok_or_else(|| {
-                StorageError::new(
-                    ErrorKind::InvalidArgument,
-                    format!(
-                        "Ceph handle must be {}/<image> or {}/<namespace>/<image>",
-                        self.pool, self.pool
-                    ),
-                )
-            })
+        split_pool_image(handle, &self.pool).map(|(_, image)| image)
     }
+}
+
+fn split_pool_image<'a>(
+    handle: &'a str,
+    default_pool: &str,
+) -> Result<(&'a str, &'a str), StorageError> {
+    if let Some(rest) = handle
+        .strip_prefix(default_pool)
+        .and_then(|tail| tail.strip_prefix('/'))
+    {
+        if rest.is_empty() {
+            return Err(StorageError::new(
+                ErrorKind::InvalidArgument,
+                format!("Ceph handle must be {default_pool}/<image>"),
+            ));
+        }
+        return Ok((&handle[..default_pool.len()], rest));
+    }
+    handle
+        .split_once('/')
+        .filter(|(pool, image)| !pool.is_empty() && !image.is_empty())
+        .ok_or_else(|| {
+            StorageError::new(
+                ErrorKind::InvalidArgument,
+                format!("Ceph handle must be <pool>/<image>; preferred pool is {default_pool}"),
+            )
+        })
 }
 
 impl StorageAdapter for CephAdapter {
@@ -604,10 +620,16 @@ impl StorageAdapter for CephAdapter {
         } else {
             self.image_features.as_str()
         };
+        let pool = req
+            .parameters
+            .get("rbd_pool")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.pool.as_str());
         let spec = if namespace.is_empty() {
-            format!("{}/{}", self.pool, image)
+            format!("{pool}/{image}")
         } else {
-            format!("{}/{}/{}", self.pool, namespace, image)
+            format!("{pool}/{namespace}/{image}")
         };
         let create_args = [
             "create",
@@ -664,17 +686,16 @@ impl StorageAdapter for CephAdapter {
 
     fn attach_volume(&self, req: AttachVolumeRequest) -> Result<(), StorageError> {
         validate_attach_request(&req)?;
-        let image = self.image(&req.backend_handle)?;
-        crate::rbd_nbd::map_with_policy(&self.pool, image, &self.cache_policy)
+        let (pool, image) = split_pool_image(&req.backend_handle, &self.pool)?;
+        crate::rbd_nbd::map_with_policy(pool, image, &self.cache_policy)
             .map(|_| ())
             .map_err(|e| StorageError::new(ErrorKind::Internal, e))
     }
 
     fn detach_volume(&self, req: DetachVolumeRequest) -> Result<(), StorageError> {
         validate_detach_request(&req)?;
-        let image = self.image(&req.backend_handle)?;
-        crate::rbd_nbd::unmap(&self.pool, image)
-            .map_err(|e| StorageError::new(ErrorKind::Internal, e))
+        let (pool, image) = split_pool_image(&req.backend_handle, &self.pool)?;
+        crate::rbd_nbd::unmap(pool, image).map_err(|e| StorageError::new(ErrorKind::Internal, e))
     }
 
     fn ensure_image(&self, req: EnsureImageRequest) -> Result<EnsureImageResult, StorageError> {

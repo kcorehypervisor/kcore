@@ -46,6 +46,13 @@ pub struct Database {
     conn: Arc<Mutex<Connection>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperatorGrantRow {
+    pub operator_name: String,
+    pub permission: String,
+    pub scope: String,
+}
+
 /// Node statuses an operator set on purpose. Only `UncordonNode` clears
 /// them: a re-register (agent restart, reboot, controller failover) or a
 /// heartbeat must never put a drained node back into scheduling.
@@ -655,6 +662,8 @@ pub struct VolumeRow {
     pub host_node_id: String,
     pub fs_type: String,
     pub mount_point: String,
+    /// CephCluster that owns this volume's pool. Empty for legacy rows.
+    pub ceph_cluster: String,
     pub created_at: String,
 }
 
@@ -708,6 +717,7 @@ impl VolumeRow {
             host_node_id: String::new(),
             fs_type: String::new(),
             mount_point: String::new(),
+            ceph_cluster: String::new(),
             created_at: String::new(),
         }
     }
@@ -738,6 +748,7 @@ impl VolumeRow {
             host_node_id: String::new(),
             fs_type: String::new(),
             mount_point: String::new(),
+            ceph_cluster: String::new(),
             created_at: String::new(),
         }
     }
@@ -1002,7 +1013,7 @@ fn insert_outbox_on(
 }
 
 /// Schema version written by [`Database::migrate`].
-pub const SCHEMA_VERSION: i32 = 82;
+pub const SCHEMA_VERSION: i32 = 84;
 
 /// Oldest schema a previous controller binary can still open after this release.
 /// Versions 57 and 59 only add `node_host_status`. Version 58 is unused so a
@@ -2834,6 +2845,35 @@ impl Database {
                     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
                 );",
             )?;
+        }
+
+        if version < 83 {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS operator_grants (
+                    operator TEXT NOT NULL REFERENCES operators(name) ON DELETE CASCADE,
+                    permission TEXT NOT NULL,
+                    scope TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (operator, permission, scope)
+                );",
+            )?;
+        }
+
+        if version < 84 {
+            add_column_if_missing(&conn, "volumes", "ceph_cluster", "TEXT NOT NULL DEFAULT ''")?;
+            // Backfill from the only healthy / first CephCluster when exactly one exists.
+            let _: Result<(), rusqlite::Error> = (|| {
+                let name: String = conn.query_row(
+                    "SELECT name FROM ceph_clusters ORDER BY name LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                conn.execute(
+                    "UPDATE volumes SET ceph_cluster = ?1
+                     WHERE storage_class = 'ceph' AND TRIM(ceph_cluster) = ''",
+                    params![name],
+                )?;
+                Ok(())
+            })();
         }
 
         const CURRENT_VERSION: i32 = SCHEMA_VERSION;
@@ -6401,15 +6441,15 @@ impl Database {
                 storage_class, attach_state, serial, source_json,
                 guest_format_json, generation, parent_snapshot_id,
                 guest_visible_bytes, guest_checked_at, encrypted, wrapped_dek,
-                host_node_id, fs_type, mount_point,
+                host_node_id, fs_type, mount_point, ceph_cluster,
                 created_at
              )
              VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                 ?16, ?17, ?18, ?19,
-                ?20, ?21, ?22,
-                COALESCE(NULLIF(?23, ''), datetime('now'))
+                ?20, ?21, ?22, ?23,
+                COALESCE(NULLIF(?24, ''), datetime('now'))
              )
              ON CONFLICT(id) DO UPDATE SET
                name=excluded.name,
@@ -6432,7 +6472,8 @@ impl Database {
                wrapped_dek=excluded.wrapped_dek,
                host_node_id=excluded.host_node_id,
                fs_type=excluded.fs_type,
-               mount_point=excluded.mount_point",
+               mount_point=excluded.mount_point,
+               ceph_cluster=excluded.ceph_cluster",
             params![
                 row.id,
                 row.name,
@@ -6456,6 +6497,7 @@ impl Database {
                 row.host_node_id,
                 row.fs_type,
                 row.mount_point,
+                row.ceph_cluster,
                 row.created_at
             ],
         )?;
@@ -6486,7 +6528,8 @@ impl Database {
             host_node_id: r.get(19)?,
             fs_type: r.get(20)?,
             mount_point: r.get(21)?,
-            created_at: r.get(22)?,
+            ceph_cluster: r.get(22)?,
+            created_at: r.get(23)?,
         })
     }
 
@@ -6494,7 +6537,8 @@ impl Database {
         "SELECT id, name, vm_id, role, slot, pool, image, size_bytes,
             storage_class, attach_state, serial, source_json, guest_format_json,
             generation, parent_snapshot_id, guest_visible_bytes, guest_checked_at,
-            encrypted, wrapped_dek, host_node_id, fs_type, mount_point, created_at
+            encrypted, wrapped_dek, host_node_id, fs_type, mount_point, ceph_cluster,
+            created_at
          FROM volumes";
 
     /// Root volume for a VM (attach_state may still be attached). None when the
@@ -8048,6 +8092,55 @@ impl Database {
             params![operator_name, role],
         )?;
         Ok(n > 0)
+    }
+
+    pub fn grant_operator_permission(
+        &self,
+        operator_name: &str,
+        permission: &str,
+        scope: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO operator_grants (operator, permission, scope) VALUES (?1, ?2, ?3)
+             ON CONFLICT(operator, permission, scope) DO NOTHING",
+            params![operator_name, permission, scope],
+        )?;
+        Ok(())
+    }
+
+    pub fn revoke_operator_permission(
+        &self,
+        operator_name: &str,
+        permission: &str,
+        scope: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let n = conn.execute(
+            "DELETE FROM operator_grants
+             WHERE operator = ?1 AND permission = ?2 AND scope = ?3",
+            params![operator_name, permission, scope],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn list_operator_grants(
+        &self,
+        operator_name: &str,
+    ) -> Result<Vec<OperatorGrantRow>, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT operator, permission, scope FROM operator_grants
+             WHERE operator = ?1 ORDER BY permission, scope",
+        )?;
+        let rows = stmt.query_map(params![operator_name], |row| {
+            Ok(OperatorGrantRow {
+                operator_name: row.get(0)?,
+                permission: row.get(1)?,
+                scope: row.get(2)?,
+            })
+        })?;
+        rows.collect()
     }
 
     pub fn touch_operator_updated(&self, name: &str) -> Result<(), rusqlite::Error> {
@@ -11983,6 +12076,7 @@ mod tests {
             host_node_id: String::new(),
             fs_type: String::new(),
             mount_point: String::new(),
+            ceph_cluster: String::new(),
             created_at: String::new(),
         }
     }
@@ -13085,6 +13179,28 @@ mod proptests {
             prop_assert!(db.list_operator_role_strings(&name).unwrap().is_empty());
             prop_assert!(db.get_operator_row(&name).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn operator_permission_grants_round_trip_and_cascade() {
+        let db = Database::open(":memory:").expect("open db");
+        db.create_operator("alice").expect("create operator");
+        db.grant_operator_permission("alice", "ceph.member.remove", "ceph:prod")
+            .expect("grant");
+        db.grant_operator_permission("alice", "ceph.member.remove", "ceph:prod")
+            .expect("idempotent grant");
+        let grants = db.list_operator_grants("alice").expect("list");
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].scope, "ceph:prod");
+        assert!(db
+            .revoke_operator_permission("alice", "ceph.member.remove", "ceph:prod")
+            .expect("revoke"));
+        assert!(db.list_operator_grants("alice").expect("list").is_empty());
+
+        db.grant_operator_permission("alice", "volume.create", "")
+            .expect("grant");
+        db.delete_operator("alice").expect("delete operator");
+        assert!(db.list_operator_grants("alice").expect("list").is_empty());
     }
 
     #[test]

@@ -66,6 +66,7 @@ pub fn merge_routeros(catalog: &mut Catalog, document: &str, target: &str) -> Re
                 dns_servers: dns_servers.clone(),
                 pools: Vec::new(),
                 dhcp_enabled: false,
+                dhcp_owner: String::new(),
                 valid_lifetime: extra.lifetime,
                 next_server: String::new(),
                 boot_file_name: String::new(),
@@ -117,6 +118,7 @@ pub fn merge_routeros(catalog: &mut Catalog, document: &str, target: &str) -> Re
             hostname: lease.hostname,
             comment: lease.comment,
             static_lease: lease.static_lease,
+            ignored: false,
         });
     }
     assign_hostnames(&mut imported);
@@ -168,6 +170,7 @@ fn upsert_target(
         dns_servers: dns_servers.to_vec(),
         pools: active.pools.clone(),
         dhcp_enabled: !interface.is_empty(),
+        dhcp_owner: String::new(),
         valid_lifetime: active.lifetime,
         next_server: active.next_server.clone(),
         boot_file_name: active.boot_file_name.clone(),
@@ -705,6 +708,7 @@ mod tests {
                 dns_servers: vec!["192.168.40.10".into()],
                 pools: vec![],
                 dhcp_enabled: true,
+                dhcp_owner: String::new(),
                 valid_lifetime: 86400,
                 next_server: String::new(),
                 boot_file_name: String::new(),

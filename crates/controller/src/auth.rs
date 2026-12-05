@@ -2,6 +2,7 @@ use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
 use tonic::{Request, Status};
 
 use crate::db::Database;
+use crate::permissions::{self, Permission};
 
 pub const CN_KCTL: &str = "kctl";
 pub const CN_NODE_PREFIX: &str = "kcore-node-";
@@ -303,6 +304,52 @@ pub fn controller_operator_role<T>(
     let peer = classify_management_peer(&cn)?;
     let role = effective_operator_role(db, &peer, bootstrap_kctl)?;
     Ok(apply_token_cap(request, role))
+}
+
+/// Authorize a scoped storage action through either a built-in role bundle or
+/// an explicit operator grant.
+#[allow(clippy::result_large_err)]
+pub fn require_controller_permission<T>(
+    request: &Request<T>,
+    db: &Database,
+    tls_active: bool,
+    bootstrap_kctl: bool,
+    permission: Permission,
+    scope: &str,
+) -> Result<(), Status> {
+    let cn = match peer_cn(request) {
+        Some(cn) => cn,
+        None => {
+            deny_unparseable_cn_when_tls(tls_active)?;
+            return Ok(());
+        }
+    };
+    let peer = classify_management_peer(&cn)?;
+    let effective = apply_token_cap(request, effective_operator_role(db, &peer, bootstrap_kctl)?);
+    if permissions::role_has_permission(effective, permission) {
+        return Ok(());
+    }
+
+    // A capped API token cannot regain capabilities through operator grants.
+    if web_identity(request).and_then(|web| web.max_role).is_none() {
+        if let ManagementPeer::NamedOperator(name) = peer {
+            let grants = db
+                .list_operator_grants(&name)
+                .map_err(|e| Status::internal(format!("list operator grants: {e}")))?;
+            if grants.iter().any(|grant| {
+                grant.permission == permission.as_str()
+                    && permissions::scope_covers(&grant.scope, scope)
+            }) {
+                return Ok(());
+            }
+        }
+    }
+
+    Err(Status::permission_denied(format!(
+        "identity '{cn}' lacks permission {} for scope '{}'",
+        permission.as_str(),
+        scope
+    )))
 }
 
 /// Authorize `ControllerAdmin` RPCs (historically CN=kctl only — never peer controllers).

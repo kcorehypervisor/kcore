@@ -54,12 +54,60 @@ pub fn map_tuning(cache_policy: &str) -> &'static [&'static str] {
 
 /// Keyring `EnsureCephClientKey` writes for `client.kcore` on each member.
 pub const CLIENT_KCORE_KEYRING: &str = "/etc/ceph/ceph.client.kcore.keyring";
+/// Written by `ApplyCephClientConfig` for an external cluster's cephx entity.
+pub const CLIENT_NAME_FILE: &str = "/etc/kcore/ceph-client-name";
+/// Written by `ApplyCephClientConfig` for the RBD pool this node should use.
+pub const CLIENT_POOL_FILE: &str = "/etc/kcore/ceph-client-pool";
 
-/// `-n client.kcore` once that keyring is on this host, so day-to-day rbd
-/// commands run with the pool-scoped key instead of `client.admin`. Empty
-/// otherwise: callers keep using the admin key until the keyring arrives.
+/// `-n <entity>` once a pool-scoped keyring is on this host. Prefer the
+/// external-client marker, then `client.kcore`. Empty otherwise: callers keep
+/// using the admin key until a keyring arrives.
 pub fn client_args() -> &'static [&'static str] {
+    if let Some(name) = configured_client_name() {
+        if name == "client.kcore" {
+            return client_args_for(Path::new(CLIENT_KCORE_KEYRING));
+        }
+        if name == "client.admin" {
+            // Default ceph identity; no -n needed.
+            return &[];
+        }
+        let keyring = Path::new("/etc/ceph").join(format!("ceph.{name}.keyring"));
+        if keyring.is_file() {
+            return client_args_cached(&name);
+        }
+    }
     client_args_for(Path::new(CLIENT_KCORE_KEYRING))
+}
+
+fn configured_client_name() -> Option<String> {
+    let name = std::fs::read_to_string(CLIENT_NAME_FILE).ok()?;
+    let name = name.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn client_args_cached(name: &str) -> &'static [&'static str] {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Option<(String, &'static [&'static str])>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((ref cached, args)) = *guard {
+        if cached == name {
+            return args;
+        }
+    }
+    let args: &'static [&'static str] = Box::leak(
+        vec![
+            "-n" as &'static str,
+            Box::leak(name.to_string().into_boxed_str()) as &'static str,
+        ]
+        .into_boxed_slice(),
+    );
+    *guard = Some((name.to_string(), args));
+    args
 }
 
 pub fn client_args_for(keyring: &Path) -> &'static [&'static str] {
@@ -67,6 +115,17 @@ pub fn client_args_for(keyring: &Path) -> &'static [&'static str] {
         &["-n", "client.kcore"]
     } else {
         &[]
+    }
+}
+
+/// Pool for new volumes on an external-client node, else `None`.
+pub fn configured_client_pool() -> Option<String> {
+    let pool = std::fs::read_to_string(CLIENT_POOL_FILE).ok()?;
+    let pool = pool.trim();
+    if pool.is_empty() {
+        None
+    } else {
+        Some(pool.to_string())
     }
 }
 

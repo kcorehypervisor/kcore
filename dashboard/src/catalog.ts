@@ -47,7 +47,7 @@ import {
   type Values,
 } from "./forms";
 
-export type FieldKind = "text" | "number" | "bool" | "json" | "secret" | "multiline" | "file" | "select";
+export type FieldKind = "text" | "number" | "bool" | "json" | "secret" | "secret-multiline" | "multiline" | "file" | "select";
 
 export type Field = {
   name: string;
@@ -57,6 +57,8 @@ export type Field = {
   placeholder?: string;
   /** Allowed values for a select field. */
   options?: string[];
+  /** Show this field only when the current form values match. */
+  visible?: (values: Values) => boolean;
 };
 
 /** A result the UI must keep on screen: keys, tokens, and downloads. */
@@ -72,6 +74,8 @@ export type Action = {
   preload?: boolean;
   /** Opens the in-browser console instead of calling an RPC. */
   console?: boolean;
+  /** Hide actions that do not apply to a particular row. */
+  visible?: (row: Row) => boolean;
   run: (v: Values) => Promise<unknown>;
 };
 
@@ -108,6 +112,7 @@ const num = (name: string, label: string, required = false, placeholder?: string
 const bool = (name: string, label: string): Field => ({ name, label, kind: "bool", required: false });
 const list = (name: string, label: string, required = false): Field => ({ name, label, kind: "json", required });
 const secret = (name: string, label: string, required = true): Field => ({ name, label, kind: "secret", required });
+const secretLong = (name: string, label: string, required = false): Field => ({ name, label, kind: "secret-multiline", required });
 const long = (name: string, label: string, required = false): Field => ({ name, label, kind: "multiline", required });
 const file = (name: string, label: string): Field => ({ name, label, kind: "file", required: true });
 
@@ -400,6 +405,35 @@ function cephRecovery(v: Values): Init<typeof CephRecoverySpecSchema> | undefine
 }
 
 function cephCluster(v: Values): Init<typeof CephClusterSchema> {
+  const external = text(v, "mode") === "external";
+  if (external) {
+    const clientKeyring = text(v, "client_keyring");
+    const croitWritesKey = text(v, "provider") === "croit" && text(v, "croit_access") === "write";
+    if (!fromRow(v) && !clientKeyring && !croitWritesKey) throw new FormError("Client keyring is required unless croit write access will create it");
+    return {
+      name: required(v, "name"),
+      spec: {
+        external: {
+          monHosts: required(v, "mon_hosts"),
+          pool: required(v, "pool"),
+          clientKeyring,
+          clientName: required(v, "client_name"),
+          mode: "external",
+          provider: text(v, "provider") || "generic",
+          uiUrl: text(v, "ui_url"),
+          clients: strings(v, "clients"),
+          croit:
+            text(v, "provider") === "croit"
+              ? {
+                  apiUrl: required(v, "croit_api_url"),
+                  tokenFile: required(v, "croit_token_file"),
+                  access: oneOf(v, "croit_access", ["read", "write"]) || "read",
+                }
+              : undefined,
+        },
+      },
+    };
+  }
   const nodes = cephNodes(v);
   if (!nodes.length) throw new FormError("nodes is required");
   return {
@@ -425,6 +459,8 @@ function cephCluster(v: Values): Init<typeof CephClusterSchema> {
 
 function cephForm(row: Row): Values {
   const spec = (row.spec ?? {}) as Row;
+  const external = (spec.external ?? {}) as Row;
+  const croit = (external.croit ?? {}) as Row;
   const nodes = Array.isArray(spec.nodes) ? (spec.nodes as Row[]) : [];
   const pools = Array.isArray(spec.pools) ? (spec.pools as Row[]) : [];
   const recovery = (spec.recovery ?? {}) as Row;
@@ -432,6 +468,16 @@ function cephForm(row: Row): Values {
   const positive = (value: unknown) => (typeof value === "number" && value > 0 ? value : undefined);
   return {
     name: row.name,
+    mode: Object.keys(external).length ? "external" : "managed",
+    mon_hosts: external.mon_hosts,
+    pool: external.pool,
+    client_name: external.client_name,
+    provider: external.provider,
+    ui_url: external.ui_url,
+    clients: external.clients,
+    croit_api_url: croit.api_url,
+    croit_token_file: croit.token_file,
+    croit_access: croit.access,
     fsid: spec.fsid,
     public_network: spec.public_network,
     cluster_network: spec.cluster_network,
@@ -458,12 +504,17 @@ function cephForm(row: Row): Values {
 
 /** The list row with the typed health lifted, so the table can show it next to the phase. */
 function cephClusterRow(row: Row): Row {
+  const spec = (row.spec ?? {}) as Row;
+  const external = (spec.external ?? {}) as Row;
   const status = (row.status ?? {}) as Row;
   const health = (status.typed_health ?? {}) as Row;
   const flags = Array.isArray(health.flags) ? (health.flags as string[]) : [];
   const total = typeof health.osd_total === "number" ? health.osd_total : 0;
   return {
     ...flatten(row),
+    mode: Object.keys(external).length ? "external" : "managed",
+    provider: Object.keys(external).length ? external.provider || "generic" : "kcore",
+    ui_url: external.ui_url || null,
     health_status: health.health_status || null,
     osds: total ? `${health.osd_up ?? 0}/${total} up, ${health.osd_in ?? 0} in` : null,
     flags: [...new Set([...(health.noout ? ["noout"] : []), ...(health.norebalance ? ["norebalance"] : []), ...flags])],
@@ -491,6 +542,16 @@ async function cephMembersOf(cluster: unknown): Promise<Row> {
   } catch (error) {
     return { cluster_error: (error as Error).message };
   }
+}
+
+async function refuseServiceOnExternalCeph(clusterName: string): Promise<void> {
+  const clusters = rowsOf(await controller.listCephClusters({}), "ceph_clusters");
+  const cluster = clusters.find((row) => row.name === clusterName);
+  const external = ((cluster?.spec as Row | undefined)?.external ?? {}) as Row;
+  if (!Object.keys(external).length) return;
+  const ui = typeof external.ui_url === "string" ? external.ui_url : "";
+  const destination = ui ? ` Open the storage UI at ${ui}.` : " Open the external storage system's croit UI.";
+  throw new FormError(`Shared filesystems and object stores cannot be created by kcore on an external Ceph cluster.${destination}`);
 }
 
 function k8sNode(item: Values, defaultRole: string) {
@@ -722,7 +783,12 @@ const k8sFields: Field[] = [
   bool("schedule_on_control_plane", "Schedule on control plane"),
 ];
 
-const cephFields: Field[] = [
+const managedCeph = (values: Values) => text(values, "mode") !== "external";
+const externalCeph = (values: Values) => text(values, "mode") === "external";
+const croitCeph = (values: Values) => externalCeph(values) && text(values, "provider") === "croit";
+const onlyWhen = (field: Field, visible: (values: Values) => boolean): Field => ({ ...field, visible });
+
+const cephManagedFields: Field[] = [
   f("public_network", "Public network", true),
   list("nodes", "Nodes and OSD devices", true),
   f("cluster_network", "Cluster network"),
@@ -741,7 +807,42 @@ const cephFields: Field[] = [
   num("scrub_begin_hour", "Scrub begin hour", false, "0-23"),
   num("scrub_end_hour", "Scrub end hour", false, "0-23"),
   f("nearfull_percent", "Nearfull ratio %", false, "85"),
+].map((field) => onlyWhen(field, managedCeph));
+
+const cephExternalFields: Field[] = [
+  onlyWhen(f("mon_hosts", "Monitor hosts", true, "10.0.0.10:6789,10.0.0.11:6789"), externalCeph),
+  onlyWhen(f("pool", "RBD pool", true), externalCeph),
+  onlyWhen(f("client_name", "Ceph client name", true, "client.kcore"), externalCeph),
+  onlyWhen(secretLong("client_keyring", "Client keyring (required unless croit creates it)"), externalCeph),
+  onlyWhen(pick("provider", "Provider", ["generic", "croit"], true), externalCeph),
+  onlyWhen(f("ui_url", "Storage UI URL", false, "https://croit.example.com"), externalCeph),
+  onlyWhen(f("clients", "Client nodes", false, "node ids, comma separated"), externalCeph),
+  onlyWhen(f("croit_api_url", "croit API URL", true, "https://croit.example.com/api"), croitCeph),
+  onlyWhen(f("croit_token_file", "croit token file", true, "/run/keys/croit-api-token"), croitCeph),
+  onlyWhen(pick("croit_access", "croit access", ["read", "write"], true), croitCeph),
 ];
+
+const cephFields: Field[] = [pick("mode", "Mode", ["managed", "external"], true), ...cephManagedFields, ...cephExternalFields];
+
+function isExternalCephRow(row: Row): boolean {
+  if (text(row, "mode") === "external") return true;
+  const spec = (row.spec ?? {}) as Row;
+  const external = (spec.external ?? {}) as Row;
+  return Object.keys(external).length > 0;
+}
+
+function safeStorageUiUrl(value: unknown): string {
+  const raw = typeof value === "string" ? value : "";
+  if (!raw) throw new FormError("No storage UI URL is configured");
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new FormError("The storage UI URL is invalid");
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") throw new FormError("The storage UI URL must use HTTP or HTTPS");
+  return url.toString();
+}
 
 export const RESOURCES: Resource[] = [
   {
@@ -1230,26 +1331,38 @@ export const RESOURCES: Resource[] = [
     inspect: async (key) => {
       const cluster = rowOf(await controller.getCephCluster({ name: key }));
       const row = (cluster.ceph_cluster ?? {}) as Row;
-      const [capacity, consumers] = await Promise.allSettled([controller.getCephClusterCapacity({ name: key }), cephConsumers(key)]);
+      const external = (((row.spec ?? {}) as Row).external ?? {}) as Row;
+      const [capacity, consumers, dashboard] = await Promise.allSettled([
+        controller.getCephClusterCapacity({ name: key }),
+        cephConsumers(key),
+        Object.keys(external).length ? Promise.resolve(null) : controller.getCephDashboardCredentials({ name: key }),
+      ]);
       const detail: Row = { ...row, ...(consumers.status === "fulfilled" ? consumers.value : {}) };
       if (capacity.status === "fulfilled") detail.capacity = rowOf(capacity.value);
       else detail.capacity_error = (capacity.reason as Error).message;
+      if (dashboard.status === "fulfilled" && dashboard.value?.url) detail.dashboard_url = dashboard.value.url;
       return { detail, spec: cephForm(row) };
     },
     actions: [
       act("plan", "Plan", false, [], async (v) => {
         const cluster = fromRow(v) ? (await controller.getCephCluster({ name: ident(v) })).cephCluster : cephCluster(v);
         return rowOf(await controller.planCephCluster({ cephCluster: cluster }));
-      }),
+      }, { visible: (row) => !isExternalCephRow(row) }),
       act("update", "Update", true, cephFields, async (v) => ok(await controller.createCephCluster({ cephCluster: cephCluster(v) })), { preload: true }),
       act("credentials", "Set dashboard login", true, [f("url", "URL"), f("username", "Username", true), secret("password", "Password")], async (v) => {
         await controller.setCephDashboardCredentials({ name: ident(v), url: text(v, "url"), username: required(v, "username"), password: required(v, "password") });
         return { ok: true };
-      }),
+      }, { visible: (row) => !isExternalCephRow(row) }),
       act("show-credentials", "Show dashboard login", true, [], async (v): Promise<Reveal> => {
         const resp = await controller.getCephDashboardCredentials({ name: ident(v) });
         return { reveal: { url: resp.url, username: resp.username, password: resp.password } };
-      }),
+      }, { visible: (row) => !isExternalCephRow(row) }),
+      act("open-ui", "Open storage UI", false, [], async (v) => {
+        const external = isExternalCephRow(v);
+        const url = external ? safeStorageUiUrl(v.ui_url ?? ((v.spec as Row | undefined)?.external as Row | undefined)?.ui_url) : safeStorageUiUrl((await controller.getCephDashboardCredentials({ name: ident(v) })).url);
+        window.open(url, "_blank", "noopener,noreferrer");
+        return { ok: true };
+      }, { visible: (row) => !isExternalCephRow(row) || Boolean(text(row, "ui_url")) }),
       act("delete", "Delete", true, [bool("force", "Force")], async (v) => {
         await controller.deleteCephCluster({ name: ident(v), force: flag(v, "force") });
         return { ok: true };
@@ -1266,12 +1379,15 @@ export const RESOURCES: Resource[] = [
     idField: "name",
     fields: [f("name", "Name", true), f("ceph_cluster", "Ceph cluster", true), size("quota_bytes", "Quota"), f("fs_name", "FS name")],
     list: async () => rowsOf(await controller.listSharedFilesystems({}), "shared_filesystems").map(flatten),
-    create: async (v) =>
-      ok(
+    create: async (v) => {
+      const cephCluster = required(v, "ceph_cluster");
+      await refuseServiceOnExternalCeph(cephCluster);
+      return ok(
         await controller.createSharedFilesystem({
-          sharedFilesystem: { name: required(v, "name"), spec: { cephCluster: required(v, "ceph_cluster"), quotaBytes: bytes(v, "quota_bytes"), fsName: text(v, "fs_name") } },
+          sharedFilesystem: { name: required(v, "name"), spec: { cephCluster, quotaBytes: bytes(v, "quota_bytes"), fsName: text(v, "fs_name") } },
         }),
-      ),
+      );
+    },
     inspect: async (key) => {
       const row = (rowOf(await controller.getSharedFilesystem({ name: key })).shared_filesystem ?? {}) as Row;
       return { detail: { ...row, ...(await cephMembersOf((row.spec as Row | undefined)?.ceph_cluster)) } };
@@ -1425,15 +1541,18 @@ export const RESOURCES: Resource[] = [
     idField: "name",
     fields: [f("name", "Name", true), f("ceph_cluster", "Ceph cluster", true), f("members", "Members", false, "node ids, comma separated"), num("port", "Port"), bool("tls", "TLS"), f("rgw_id", "RGW id")],
     list: async () => rowsOf(await controller.listObjectStores({}), "object_stores").map(flatten),
-    create: async (v) =>
-      ok(
+    create: async (v) => {
+      const cephCluster = required(v, "ceph_cluster");
+      await refuseServiceOnExternalCeph(cephCluster);
+      return ok(
         await controller.createObjectStore({
           objectStore: {
             name: required(v, "name"),
-            spec: { cephCluster: required(v, "ceph_cluster"), members: strings(v, "members"), port: int(v, "port"), tls: flag(v, "tls"), rgwId: text(v, "rgw_id") },
+            spec: { cephCluster, members: strings(v, "members"), port: int(v, "port"), tls: flag(v, "tls"), rgwId: text(v, "rgw_id") },
           },
         }),
-      ),
+      );
+    },
     inspect: async (key) => {
       const row = (rowOf(await controller.getObjectStore({ name: key })).object_store ?? {}) as Row;
       return { detail: { ...row, ...(await cephMembersOf((row.spec as Row | undefined)?.ceph_cluster)) } };

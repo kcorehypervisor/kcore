@@ -157,6 +157,61 @@ pub async fn revoke_role(info: &ConnectionInfo, name: &str, role: OperatorRoleAr
     Ok(())
 }
 
+pub async fn grant_permission(
+    info: &ConnectionInfo,
+    name: &str,
+    permission: &str,
+    scope: &str,
+) -> Result<()> {
+    let mut client = client::controller_client(info).await?;
+    let resp = client
+        .grant_operator_permission(proto::GrantOperatorPermissionRequest {
+            operator_name: name.to_string(),
+            permission: permission.to_string(),
+            scope: scope.to_string(),
+        })
+        .await?
+        .into_inner();
+    if let Some(grant) = resp.grant {
+        let suffix = if grant.scope.is_empty() {
+            "cluster-wide".to_string()
+        } else {
+            grant.scope
+        };
+        println!(
+            "granted permission {} to '{}' ({suffix})",
+            grant.permission, grant.operator_name
+        );
+    }
+    Ok(())
+}
+
+pub async fn revoke_permission(
+    info: &ConnectionInfo,
+    name: &str,
+    permission: &str,
+    scope: &str,
+) -> Result<()> {
+    let mut client = client::controller_client(info).await?;
+    let resp = client
+        .revoke_operator_permission(proto::RevokeOperatorPermissionRequest {
+            operator_name: name.to_string(),
+            permission: permission.to_string(),
+            scope: scope.to_string(),
+        })
+        .await?
+        .into_inner();
+    println!(
+        "{} permission {permission} for '{name}'",
+        if resp.revoked {
+            "revoked"
+        } else {
+            "did not find"
+        }
+    );
+    Ok(())
+}
+
 struct EchoOff {
     fd: i32,
     original: libc::termios,
