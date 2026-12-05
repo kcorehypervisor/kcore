@@ -89,14 +89,19 @@ fn configured_client_name() -> Option<String> {
     }
 }
 
+struct CachedClientArgs {
+    name: String,
+    args: &'static [&'static str],
+}
+
 fn client_args_cached(name: &str) -> &'static [&'static str] {
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<Option<(String, &'static [&'static str])>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<Option<CachedClientArgs>>> = OnceLock::new();
     let lock = CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((ref cached, args)) = *guard {
-        if cached == name {
-            return args;
+    if let Some(cached) = guard.as_ref() {
+        if cached.name == name {
+            return cached.args;
         }
     }
     let args: &'static [&'static str] = Box::leak(
@@ -106,7 +111,10 @@ fn client_args_cached(name: &str) -> &'static [&'static str] {
         ]
         .into_boxed_slice(),
     );
-    *guard = Some((name.to_string(), args));
+    *guard = Some(CachedClientArgs {
+        name: name.to_string(),
+        args,
+    });
     args
 }
 
