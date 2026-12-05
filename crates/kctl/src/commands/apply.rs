@@ -119,6 +119,58 @@ pub const SUPPORTED_KINDS: &[&str] = &[
     "NodeInstall",
 ];
 
+fn apply_kind_is_routed(kind: &str) -> bool {
+    matches!(
+        kind,
+        "securitygroup"
+            | "vm"
+            | "network"
+            | "sshkey"
+            | "ssh-key"
+            | "ssh_key"
+            | "container"
+            | "registrycredential"
+            | "registry-credential"
+            | "postgresql"
+            | "postgres"
+            | "slurmcluster"
+            | "slurm-cluster"
+            | "slurm_cluster"
+            | "postgresqlcluster"
+            | "postgresql-cluster"
+            | "postgresql_cluster"
+            | "disklayout"
+            | "disk-layout"
+            | "disk_layout"
+            | "cephcluster"
+            | "ceph-cluster"
+            | "ceph_cluster"
+            | "sharedfilesystem"
+            | "shared-filesystem"
+            | "shared_filesystem"
+            | "objectstore"
+            | "object-store"
+            | "object_store"
+            | "nodevgpu"
+            | "node-vgpu"
+            | "node_vgpu"
+            | "volume"
+            | "snapshotpolicy"
+            | "snapshot-policy"
+            | "snapshot_policy"
+            | "operator"
+            | "objectuser"
+            | "object-user"
+            | "object_user"
+            | "kubernetescluster"
+            | "kubernetes-cluster"
+            | "kubernetes_cluster"
+            | "clusterupdate"
+            | "cluster-update"
+            | "cluster_update"
+    ) || crate::commands::ingress::canonical_kind(kind).is_some()
+}
+
 pub async fn apply(info: &ConnectionInfo, file: &str, dry_run: bool) -> Result<()> {
     let classified = classify_manifest(file)?;
 
@@ -140,14 +192,18 @@ pub async fn apply(info: &ConnectionInfo, file: &str, dry_run: bool) -> Result<(
         return Ok(());
     }
 
-    if classified.kind.is_some() {
-        // Grandfathered surface is feature `core`. New fields added after the
-        // contract must be annotated and checked here against GetApiInfo.
-        crate::features::require_features(info, &[kcore_api::FEATURE_CORE]).await?;
-    }
-
     if let Some(kind) = classified.kind.as_deref() {
-        match kind.to_ascii_lowercase().as_str() {
+        let kind = kind.to_ascii_lowercase();
+        if !apply_kind_is_routed(&kind) {
+            anyhow::bail!(
+                "unsupported manifest kind '{kind}' for kctl apply. Supported kinds: {}",
+                SUPPORTED_KINDS.join(", ")
+            );
+        }
+        // Grandfathered surface is feature `core`. Dial only after the kind
+        // is one apply can route, so an unknown kind fails before any RPC.
+        crate::features::require_features(info, &[kcore_api::FEATURE_CORE]).await?;
+        match kind.as_str() {
             "securitygroup" => return security_group::apply_from_file(info, file).await,
             "vm" => return vm::create_from_manifest(info, file).await,
             "network" => return network::create_from_manifest(info, file).await,
