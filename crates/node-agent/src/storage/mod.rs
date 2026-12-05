@@ -567,27 +567,22 @@ fn split_pool_image<'a>(
     handle: &'a str,
     default_pool: &str,
 ) -> Result<(&'a str, &'a str), StorageError> {
-    if let Some(rest) = handle
-        .strip_prefix(default_pool)
-        .and_then(|tail| tail.strip_prefix('/'))
-    {
-        if rest.is_empty() {
-            return Err(StorageError::new(
-                ErrorKind::InvalidArgument,
-                format!("Ceph handle must be {default_pool}/<image>"),
-            ));
-        }
-        return Ok((&handle[..default_pool.len()], rest));
+    let prefix = format!("{default_pool}/");
+    let Some(image) = handle.strip_prefix(&prefix) else {
+        return Err(StorageError::new(
+            ErrorKind::InvalidArgument,
+            format!(
+                "Ceph handle must be {default_pool}/<image> or {default_pool}/<namespace>/<image>"
+            ),
+        ));
+    };
+    if image.is_empty() {
+        return Err(StorageError::new(
+            ErrorKind::InvalidArgument,
+            format!("Ceph handle must be {default_pool}/<image>"),
+        ));
     }
-    handle
-        .split_once('/')
-        .filter(|(pool, image)| !pool.is_empty() && !image.is_empty())
-        .ok_or_else(|| {
-            StorageError::new(
-                ErrorKind::InvalidArgument,
-                format!("Ceph handle must be <pool>/<image>; preferred pool is {default_pool}"),
-            )
-        })
+    Ok((&handle[..default_pool.len()], image))
 }
 
 impl StorageAdapter for CephAdapter {
