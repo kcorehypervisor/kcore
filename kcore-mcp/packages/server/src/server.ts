@@ -273,7 +273,7 @@ export function createServer(): McpServer {
     {
       title: "Plan a kcore change",
       description:
-        "Terraform-style plan. If required answers are missing, returns the questions instead of contacting the cluster. With checkCluster, calls the controller read, ClassifyDiskLayout, or PlanClusterUpdate RPC.",
+        "Terraform-style plan. If required answers are missing, returns the questions instead of contacting the cluster. With checkCluster, calls the controller read, PlanNodeSpec, ClassifyDiskLayout, or PlanClusterUpdate RPC.",
       inputSchema: {
         kind: z.string().optional(),
         intent: z.string().optional(),
@@ -513,7 +513,7 @@ export function createServer(): McpServer {
               example: "10.0.0.21:9091",
             });
           }
-          if (!spec.osDisk) {
+          if (!spec.osDisk && !(Array.isArray(spec.raidDisks) && spec.raidDisks.length > 0)) {
             questions.push({
               id: "osDisk",
               prompt: "Which disk should KcoreOS install onto?",
@@ -522,7 +522,8 @@ export function createServer(): McpServer {
               example: "/dev/sda",
             });
           }
-          if (!spec.joinController) {
+          const isController = spec.runController === true || (typeof spec.controller === "object" && spec.controller !== null && (spec.controller as { run?: boolean }).run === true);
+          if (!isController && !spec.joinController && !(Array.isArray(spec.controllers) && spec.controllers.length > 0)) {
             questions.push({
               id: "joinController",
               prompt: "Which controller should the node join (host:port)?",

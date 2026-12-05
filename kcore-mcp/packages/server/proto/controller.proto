@@ -214,6 +214,14 @@ service Controller {
   // operators can see SAFE/DANGEROUS before applying.
   rpc ClassifyDiskLayout(ClassifyDiskLayoutRequest) returns (ClassifyDiskLayoutResponse);
 
+  // Node resource (kind: Node). spec_json is the canonical camelCase spec; see
+  // docs/node-resource.md. Plan is read-only and reports mutable and refused
+  // fields. Apply stores a new generation; the node reconciler pushes it.
+  rpc PlanNodeSpec(PlanNodeSpecRequest) returns (PlanNodeSpecResponse);
+  rpc ApplyNodeSpec(ApplyNodeSpecRequest) returns (ApplyNodeSpecResponse);
+  rpc GetNodeSpec(GetNodeSpecRequest) returns (NodeSpecRecord);
+  rpc ListNodeSpecs(ListNodeSpecsRequest) returns (ListNodeSpecsResponse);
+
   // ClusterUpdate — flake-pinned kcore / host OS rollouts across nodes.
   rpc CreateClusterUpdate(CreateClusterUpdateRequest) returns (CreateClusterUpdateResponse);
   rpc GetClusterUpdate(GetClusterUpdateRequest) returns (GetClusterUpdateResponse);
@@ -1126,6 +1134,51 @@ message VmInfo {
 // Node Operations
 
 message ListNodesRequest {}
+
+message PlanNodeSpecRequest {
+  string node_id = 1;
+  string spec_json = 2;
+}
+
+message PlanNodeSpecResponse {
+  ApplyAction action = 1;
+  uint64 generation = 2;            // current stored generation, 0 if none
+  repeated string changed_fields = 3;
+  repeated string refused_fields = 4; // immutable fields that differ
+  bool ok = 5;                       // false when refused_fields is not empty
+  string message = 6;
+}
+
+message ApplyNodeSpecRequest {
+  string node_id = 1;
+  string spec_json = 2;
+}
+
+message ApplyNodeSpecResponse {
+  ApplyAction action = 1;
+  uint64 generation = 2;
+  repeated string changed_fields = 3;
+  string message = 4;
+}
+
+message GetNodeSpecRequest {
+  string node_id = 1;
+}
+
+message NodeSpecRecord {
+  string node_id = 1;
+  uint64 generation = 2;
+  string spec_json = 3;
+  uint64 observed_generation = 4;  // generation the node confirmed
+  string phase = 5;                // pending | applied | refused | reverted
+  string message = 6;
+}
+
+message ListNodeSpecsRequest {}
+
+message ListNodeSpecsResponse {
+  repeated NodeSpecRecord nodes = 1;
+}
 
 message ListNodesResponse {
   repeated NodeInfo nodes = 1;

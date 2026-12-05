@@ -179,6 +179,20 @@ service NodeAdmin {
   // The implementation enforces disk wipe and reboot at the end.
   rpc InstallToDisk(InstallToDiskRequest) returns (InstallToDiskResponse);
 
+  // GetInstallState reports whether this node runs the live installer or an
+  // installed kcore system. Read-only; plaintext is allowed on the live ISO.
+  rpc GetInstallState(GetInstallStateRequest) returns (GetInstallStateResponse);
+
+  // ApplyNodeConfig changes the management address, sshd listen addresses,
+  // SSH keys and static interface addresses of an installed node. Controller
+  // only. The node keeps a backup of the previous generation and reverts it
+  // unless the controller calls ConfirmNodeConfig on the new address in time.
+  rpc ApplyNodeConfig(ApplyNodeConfigRequest) returns (ApplyNodeConfigResponse);
+
+  // ConfirmNodeConfig is sent by the controller after it has reached the node
+  // on its new management address. Controller only.
+  rpc ConfirmNodeConfig(ConfirmNodeConfigRequest) returns (ConfirmNodeConfigResponse);
+
   // Cluster rollouts: prepare / activate pinned flake outputs (see docs/cluster-updates.md).
   rpc PrepareSystemUpdate(PrepareSystemUpdateRequest) returns (PrepareSystemUpdateResponse);
   rpc ActivateSystemUpdate(ActivateSystemUpdateRequest) returns (ActivateSystemUpdateResponse);
@@ -1332,6 +1346,12 @@ message InstallToDiskRequest {
   // Hex-encoded 32-byte cluster secrets key written to /etc/kcore/secrets.key (0600)
   // on controllers for encrypting registry credentials.
   string secrets_key_hex = 29;
+  // Declarative node configuration (kind: Node). When management_address is set,
+  // the installer binds node-agent, controller, dashboard, CRL and metrics to it,
+  // listens for sshd on ssh_listen_addresses, and configures the listed
+  // interfaces. The installer accepts an address on br0 (the default-route
+  // bridge), so the management plane can be on the public IP.
+  NodeManagementConfig management = 30;
 }
 
 enum StorageBackendType {
@@ -1346,6 +1366,64 @@ message InstallToDiskResponse {
   bool accepted = 1;
   string message = 2;
   string luks_method = 3;  // "tpm2" or "key-file"
+}
+
+// Where the management plane and sshd listen, plus static interface addresses.
+// Addresses must be owned by the node: management_address is the default-route
+// bridge (br0) address or one of the interface addresses below.
+message NodeManagementConfig {
+  // IPv4 address for node-agent (9091), controller (9090), dashboard (9443),
+  // CRL/OCSP (9092) and metrics (8428). Empty means all interfaces.
+  string management_address = 1;
+  // IPv4 addresses sshd listens on. Empty means all interfaces.
+  repeated string ssh_listen_addresses = 2;
+  // OpenSSH public keys for root. Replaces the live ISO key set when non-empty.
+  repeated string ssh_authorized_keys = 3;
+  // Root password login. Unset means true, which is what installs did before.
+  optional bool ssh_password_authentication = 4;
+  // Static IPv4 CIDR addresses per interface, e.g. enp2s0f1np1 10.10.5.2/24.
+  repeated InterfaceAddress interfaces = 5;
+}
+
+message InterfaceAddress {
+  string name = 1;           // kernel interface name, e.g. "enp2s0f1np1"
+  repeated string cidrs = 2; // IPv4 CIDR, e.g. "10.10.5.2/24"
+}
+
+message GetInstallStateRequest {}
+
+message GetInstallStateResponse {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    STATE_LIVE_INSTALLER = 1;  // booted from the kcoreOS ISO, no install yet
+    STATE_INSTALLING = 2;      // install-to-disk is running
+    STATE_INSTALLED = 3;       // installed system, node-agent under systemd
+  }
+  State state = 1;
+  string install_log_path = 2;  // latest /var/log/kcore/install-to-disk-*.log
+  string hostname = 3;
+  string node_id = 4;
+}
+
+message ApplyNodeConfigRequest {
+  // Generation the controller is applying. Echoed back in ConfirmNodeConfig.
+  uint64 generation = 1;
+  string node_id = 2;
+  NodeManagementConfig management = 3;
+}
+
+message ApplyNodeConfigResponse {
+  bool accepted = 1;
+  string message = 2;
+}
+
+message ConfirmNodeConfigRequest {
+  uint64 generation = 1;
+}
+
+message ConfirmNodeConfigResponse {
+  bool confirmed = 1;
+  string message = 2;
 }
 
 // Image management

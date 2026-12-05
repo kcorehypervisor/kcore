@@ -256,9 +256,9 @@ export const KINDS: ResourceKind[] = [
     yamlKind: "Node",
     title: "Node",
     summary:
-      "Read-only node inventory. Use the approve-node, reject-node, cordon-node, drain-node, reboot-node, and rotate-node-certs operations to act on one. Delete removes an empty node and revokes its certificates.",
-    mutable: [],
-    immutable: ["nodeId"],
+      "Physical node inventory and day-2 management configuration (kind: Node). Plan and apply update mutable fields (dcId, management.address on agent-only nodes, ssh, network.interfaces) via PlanNodeSpec/ApplyNodeSpec. Use install-node to install a controller or agent from the live ISO, or approve-node, reject-node, cordon-node, drain-node, reboot-node, and rotate-node-certs operations. Delete removes an empty node and revokes its certificates.",
+    mutable: ["dcId", "management.address", "ssh", "network.interfaces"],
+    immutable: ["nodeId", "hostname", "disks", "storage", "controller"],
   },
   {
     id: "gpus",
