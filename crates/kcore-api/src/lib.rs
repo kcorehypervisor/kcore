@@ -297,6 +297,7 @@ impl VersionInterceptor {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     pub fn check_request<T>(&self, request: &Request<T>, method: &str) -> Result<(), Status> {
         if is_exempt(method) {
             return Ok(());
@@ -360,7 +361,7 @@ pub fn is_exempt(method: &str) -> bool {
     if method.is_empty() {
         return false;
     }
-    EXEMPT_METHODS.iter().any(|m| *m == method)
+    EXEMPT_METHODS.contains(&method)
         || method.ends_with("/GetApiInfo")
         || method.ends_with("/GetClusterVersion")
         || method.contains("grpc.health.v1.Health")
@@ -422,10 +423,10 @@ pub fn parse_deprecations_toml(text: &str) -> Result<Vec<DeprecationItem>, Strin
     Ok(file.item)
 }
 
-pub fn overdue_removals<'a>(
-    items: &'a [DeprecationItem],
+pub fn overdue_removals(
+    items: &[DeprecationItem],
     current: ProductVersion,
-) -> Vec<&'a DeprecationItem> {
+) -> Vec<&DeprecationItem> {
     items
         .iter()
         .filter(|item| {
@@ -529,7 +530,7 @@ pub fn check_replication_features(
     required: &[String],
 ) -> Result<(), String> {
     for feat in required {
-        if !peer_features.iter().any(|p| p == feat) {
+        if !peer_features.contains(feat) {
             return Err(format!("peer does not advertise feature {feat}"));
         }
     }

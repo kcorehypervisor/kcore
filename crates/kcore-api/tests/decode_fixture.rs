@@ -15,7 +15,7 @@ fn encode_string_field(tag: u32, value: &str) -> Vec<u8> {
 
 fn encode_varint_field(tag: u32, value: u64) -> Vec<u8> {
     let mut out = Vec::new();
-    let key = (tag << 3) | 0; // varint
+    let key = tag << 3; // varint wire type 0
     out.push(key as u8);
     let mut v = value;
     while v >= 0x80 {

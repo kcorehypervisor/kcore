@@ -8,7 +8,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_build::configure()
         .build_server(false)
         .build_client(false)
-        .compile_protos(&[api_proto.clone()], std::slice::from_ref(&proto_dir))?;
+        .compile_protos(
+            std::slice::from_ref(&api_proto),
+            std::slice::from_ref(&proto_dir),
+        )?;
 
     tonic_build::configure()
         .build_server(true)

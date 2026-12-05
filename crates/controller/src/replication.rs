@@ -618,9 +618,7 @@ fn apply_replication_event(
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect();
         let known = [kcore_api::FEATURE_CORE.to_string()];
-        if let Err(e) = kcore_api::check_replication_features(&known, &required) {
-            return Err(e);
-        }
+        kcore_api::check_replication_features(&known, &required)?;
     }
 
     let payload_obj = payload.as_object().ok_or_else(|| {
