@@ -71990,9 +71990,17 @@ var KINDS = [
     id: "container",
     yamlKind: "Container",
     title: "Container",
-    summary: "OCI container workload. desiredState is mutable. Image, command, network, env, and ports are immutable.",
-    mutable: ["desiredState"],
-    immutable: ["image", "command", "network", "env", "ports"]
+    summary: "OCI container workload managed by kcore-containerd. Image, command, env, ports, volumes, restartPolicy, resources, labels, registryCredential, and desiredState are mutable (applied by re-creating while keeping volumes).",
+    mutable: ["desiredState", "image", "command", "env", "ports", "restartPolicy", "maxRetries", "volumes", "cpus", "memoryBytes", "labels", "registryCredential"],
+    immutable: ["network"]
+  },
+  {
+    id: "registry-credential",
+    yamlKind: "RegistryCredential",
+    title: "Registry credential",
+    summary: "Encrypted OCI registry credential stored on the controller and replicated across HA controllers. Never returned by read APIs.",
+    mutable: ["server", "username", "password"],
+    immutable: []
   },
   {
     id: "volume",
@@ -72038,9 +72046,9 @@ var KINDS = [
     id: "ceph-cluster",
     yamlKind: "CephCluster",
     title: "Ceph cluster",
-    summary: "Ceph cluster spec. publicNetwork and clusterNetwork are required.",
-    mutable: ["size", "minSize"],
-    immutable: ["publicNetwork", "clusterNetwork", "fsid"]
+    summary: "Ceph cluster spec. publicNetwork and clusterNetwork are required. Optional: pools, recovery, msMode, imageFeatures, cachePolicy, lostMembers, external, and per-node role/weight/deviceClass. Status carries typed health (quorum, OSDs, PG states, flags). See docs/ceph-lifecycle.md for which fields the reconciler acts on.",
+    mutable: ["size", "minSize", "nodes", "pools", "recovery", "msMode", "imageFeatures", "cachePolicy", "lostMembers"],
+    immutable: ["publicNetwork", "clusterNetwork", "fsid", "encryptOsds", "external"]
   },
   {
     id: "shared-filesystem",
@@ -72126,9 +72134,9 @@ var KINDS = [
     id: "node",
     yamlKind: "Node",
     title: "Node",
-    summary: "Read-only node inventory. Use the approve-node, reject-node, cordon-node, drain-node, reboot-node, and rotate-node-certs operations to act on one. Delete removes an empty node and revokes its certificates.",
-    mutable: [],
-    immutable: ["nodeId"]
+    summary: "Physical node inventory and day-2 management configuration (kind: Node). Plan and apply update mutable fields (dcId, management.address on agent-only nodes, ssh, network.interfaces) via PlanNodeSpec/ApplyNodeSpec. Use install-node to install a controller or agent from the live ISO, or approve-node, reject-node, cordon-node, drain-node, reboot-node, and rotate-node-certs operations. Delete removes an empty node and revokes its certificates.",
+    mutable: ["dcId", "management.address", "ssh", "network.interfaces"],
+    immutable: ["nodeId", "hostname", "disks", "storage", "controller"]
   },
   {
     id: "gpus",
@@ -72258,6 +72266,7 @@ var INTENT = [
   [/\bkubernetes\b|\bk8s\b/i, "kubernetes-cluster"],
   [/\bobject users?\b/i, "object-user"],
   [/\boperators?\b/i, "operator"],
+  [/\bregistry\s+credentials?\b/i, "registry-credential"],
   [/\bcontainers?\b/i, "container"],
   [/\bvolumes?\b/i, "volume"],
   [/\bsnapshot polic/i, "snapshot-policy"],
@@ -72569,9 +72578,22 @@ function questionsFor(kind, spec) {
         question(
           "image",
           "Which OCI image should it run?",
-          "Example: nginx:alpine. The image reference is immutable after create.",
+          "Example: nginx:alpine. Changing the image later re-creates the container while keeping its volumes.",
           missing(spec, "image"),
           { example: "nginx:alpine" }
+        ),
+        question(
+          "registryCredential",
+          "Does this image require a RegistryCredential?",
+          "Optional. Name of a RegistryCredential resource for private registries.",
+          false
+        ),
+        question(
+          "restartPolicy",
+          "What restart policy should it use?",
+          "One of: always (default), unless-stopped, on-failure, no.",
+          false,
+          { example: "always" }
         ),
         question(
           "network",
@@ -72579,6 +72601,13 @@ function questionsFor(kind, spec) {
           "Optional. Leave empty only if the container should use the runtime default.",
           false
         )
+      ].filter((item) => item.required || missing(spec, item.id));
+    case "registry-credential":
+      return [
+        question("name", "What should the registry credential be called?", "Referenced by Container.spec.registryCredential.", missing(spec, "name")),
+        question("server", "Which registry host is this credential for?", "Example: registry.example.com or ghcr.io.", missing(spec, "server"), { example: "registry.example.com" }),
+        question("username", "What is the registry username?", "Example: robot$deploy.", missing(spec, "username")),
+        question("password", "What is the registry password or token?", "Encrypted with the cluster secrets key; never returned by read APIs.", missing(spec, "password"))
       ].filter((item) => item.required || missing(spec, item.id));
     case "volume":
       return [
@@ -72987,6 +73016,19 @@ function warningsFor(kind, spec) {
   }
   if (kind.id === "kubernetes-cluster") {
     warnings.push("Applying a Kubernetes cluster rebuilds the member nodes through NixOS. Read the plan's blocking issues and preflight results first.");
+  }
+  if (kind.id === "ceph-cluster") {
+    if (Array.isArray(spec.lostMembers) && spec.lostMembers.length > 0) {
+      warnings.push(
+        "lostMembers tells the controller those hosts will never answer: a survivor drains, then purges their OSDs and removes their mons. Use it only for a host that is gone. Check docs/ceph-lifecycle.md for whether this build acts on it."
+      );
+    }
+    if (spec.external && typeof spec.external === "object") {
+      warnings.push("An external cluster is not bootstrapped or reconciled by kcore; VMs map the named pool with the given client key.");
+    }
+    if (str(spec, "cachePolicy") === "writeback") {
+      warnings.push("writeback keeps acknowledged writes in the client cache; a hard kill of the node loses them. writethrough is safer for failover-eligible VMs.");
+    }
   }
   if (kind.id === "object-user") {
     warnings.push("Creation runs through kctl create object-user, which prints the secret once. This server cannot show it.");
@@ -73665,6 +73707,8 @@ function buildApply(kind, spec) {
       return [{ target: "controller", method: "createSshKey", request: sshKeyRequest(spec) }];
     case "container":
       return [{ target: "controller", method: "createWorkload", request: containerRequest(spec) }];
+    case "registry-credential":
+      return [{ target: "controller", method: "createRegistryCredential", request: registryCredentialRequest(spec) }];
     case "postgresql":
       return [{ target: "controller", method: "createPostgresql", request: postgresqlRequest(spec) }];
     case "postgresql-cluster":
@@ -73704,7 +73748,7 @@ function buildApply(kind, spec) {
         }))
       ];
     case "node":
-      throw new InputError("node is read-only; use kcore_read, or the approve-node and delete-node operations");
+      return [{ target: "controller", method: "applyNodeSpec", request: nodeSpecRequest(spec) }];
     case "volume":
       return [{ target: "controller", method: "createVolume", request: volumeRequest(spec) }];
     case "volume-snapshot":
@@ -73750,6 +73794,8 @@ function buildRead(kind, name) {
       return named ? { target: "controller", method: "getSshKey", request: { name: named } } : { target: "controller", method: "listSshKeys", request: {} };
     case "container":
       return named ? { target: "controller", method: "getWorkload", request: { kind: "WORKLOAD_KIND_CONTAINER", workloadId: named } } : { target: "controller", method: "listWorkloads", request: { kind: "WORKLOAD_KIND_CONTAINER" } };
+    case "registry-credential":
+      return { target: "controller", method: "listRegistryCredentials", request: {} };
     case "postgresql":
       return named ? { target: "controller", method: "getPostgresql", request: { name: named } } : { target: "controller", method: "listPostgresqls", request: {} };
     case "postgresql-cluster":
@@ -73812,6 +73858,8 @@ function buildDelete(kind, name) {
       return { target: "controller", method: "deleteSshKey", request: { name: id } };
     case "container":
       return { target: "controller", method: "deleteWorkload", request: { kind: "WORKLOAD_KIND_CONTAINER", workloadId: id } };
+    case "registry-credential":
+      return { target: "controller", method: "deleteRegistryCredential", request: { name: id } };
     case "postgresql":
       return { target: "controller", method: "deletePostgresql", request: { name: id } };
     case "postgresql-cluster":
@@ -73897,6 +73945,9 @@ function buildPlanCall(kind, spec, name) {
   if (kind.id === "postgresql-cluster") {
     return { target: "controller", method: "planPostgresqlCluster", request: postgresqlClusterPlan(spec) };
   }
+  if (kind.id === "node") {
+    return { target: "controller", method: "planNodeSpec", request: nodeSpecRequest(spec, name) };
+  }
   return buildRead(kind, name ?? (typeof spec.name === "string" ? spec.name : void 0));
 }
 var OPERATION_ACTIONS_HINT = "action must be set-vm-state, migrate-vm, cancel-vm-operation, drain-node, cordon-node, uncordon-node, approve-node, reject-node, reboot-node, rotate-node-certs, approve-update, promote-update, cancel-update, rollback-update, reboot-update-node, set-version, slurm-drain-node, slurm-resume-node, slurm-rotate-munge-key, attach-volume, detach-volume, resize-volume, restore-volume, flatten-volume, format-volume, mount-volume, unmount-volume, encrypt-volume, set-route-waf-mode, delete-object-user, grant-operator-role, revoke-operator-role, or install-node";
@@ -73977,7 +74028,8 @@ function buildOperation(action, spec) {
           canarySoakSeconds: soak === void 0 ? 0 : soakSeconds(soak),
           noCanary,
           canaryNodeId: canaryNode ? assertName(canaryNode, "canary node") : "",
-          channel
+          channel,
+          reboot: boolish(spec.reboot)
         }
       };
     }
@@ -74166,22 +74218,104 @@ function bootstrapCertRequest(spec) {
 }
 function installCall(spec) {
   const boot = bootstrapCertRequest(spec);
-  const backend = opt(spec, "storageBackend");
+  const backend = opt(spec, "storageBackend") ?? opt(asRecord(spec.storage) ?? {}, "backend");
+  const ctrlObj = asRecord(spec.controller);
+  const runController = boolish(spec.runController) || boolish(ctrlObj?.run);
+  const joinController = opt(spec, "joinController");
+  const rawControllers = stringArray(spec.controllers).length > 0 ? stringArray(spec.controllers) : stringArray(ctrlObj?.join);
+  const controllers = rawControllers.length > 0 ? rawControllers.map((addr) => assertAddress(addr, "controller")) : joinController ? [assertAddress(joinController, "join controller")] : [];
+  if (!runController && controllers.length === 0) {
+    throw new InputError("joinController is required unless runController is true");
+  }
+  const raidObj = asRecord(asRecord(spec.disks)?.raid);
+  const raidDisks = (stringArray(spec.raidDisks).length > 0 ? stringArray(spec.raidDisks) : stringArray(raidObj?.disks)).map((d) => assertDisk(d, "RAID disk"));
+  const osPartitionSize = opt(spec, "osPartitionSize") ?? opt(raidObj ?? {}, "osSize") ?? "";
+  const osDisk = raidDisks.length > 0 ? opt(spec, "osDisk") ? assertDisk(opt(spec, "osDisk"), "OS disk") : "" : assertDisk(required3(spec, "osDisk", "OS disk"), "OS disk");
+  const management = nodeManagementConfig(spec);
+  const request = {
+    osDisk,
+    dataDisks: disks(spec),
+    controller: controllers[0] ?? "",
+    controllers,
+    runController,
+    storageBackend: backend ? backendEnum(backend) : "STORAGE_BACKEND_TYPE_UNSPECIFIED",
+    disableVxlan: boolish(spec.disableVxlan),
+    dcId: opt(spec, "dcId") ? assertName(opt(spec, "dcId"), "datacenter") : "",
+    nodeId: boot.nodeId,
+    hostname: opt(spec, "hostname") ?? ""
+  };
+  if (raidDisks.length > 0) {
+    request.raidDisks = raidDisks;
+    if (osPartitionSize) request.osPartitionSize = osPartitionSize;
+  }
+  if (management) {
+    request.management = management;
+  }
   return {
     target: "node",
     method: "installToDisk",
     address: boot.address,
-    request: {
-      osDisk: assertDisk(required3(spec, "osDisk", "OS disk"), "OS disk"),
-      dataDisks: disks(spec),
-      controller: assertAddress(required3(spec, "joinController", "join controller"), "join controller"),
-      controllers: [assertAddress(required3(spec, "joinController", "join controller"), "join controller")],
-      storageBackend: backend ? backendEnum(backend) : "STORAGE_BACKEND_TYPE_UNSPECIFIED",
-      disableVxlan: boolish(spec.disableVxlan),
-      dcId: opt(spec, "dcId") ? assertName(opt(spec, "dcId"), "datacenter") : "",
-      nodeId: boot.nodeId,
-      hostname: opt(spec, "hostname") ?? ""
+    request
+  };
+}
+function asRecord(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
+}
+function stringArray(value) {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item) => typeof item === "string" && item.trim() !== "").map((item) => item.trim());
+}
+function nodeManagementConfig(spec) {
+  const mgmt = asRecord(spec.management);
+  const ssh = asRecord(spec.ssh);
+  const net = asRecord(spec.network);
+  const managementAddress = opt(mgmt ?? {}, "address") ?? opt(spec, "managementAddress") ?? "";
+  const sshListenAddresses = stringArray(ssh?.listenAddresses).length > 0 ? stringArray(ssh?.listenAddresses) : stringArray(spec.sshListenAddresses);
+  const sshAuthorizedKeys = stringArray(ssh?.authorizedKeys).length > 0 ? stringArray(ssh?.authorizedKeys) : stringArray(spec.sshAuthorizedKeys);
+  const rawPassAuth = ssh?.passwordAuthentication !== void 0 ? ssh.passwordAuthentication : spec.sshPasswordAuthentication;
+  const rawIfaces = Array.isArray(net?.interfaces) ? net.interfaces : Array.isArray(spec.interfaces) ? spec.interfaces : [];
+  const interfaces = rawIfaces.map((entry) => asRecord(entry)).filter((entry) => Boolean(entry && typeof entry.name === "string" && entry.name.trim() !== "")).map((entry) => ({
+    name: entry.name.trim(),
+    cidrs: stringArray(entry.addresses).length > 0 ? stringArray(entry.addresses) : stringArray(entry.cidrs)
+  }));
+  if (!managementAddress && sshListenAddresses.length === 0 && sshAuthorizedKeys.length === 0 && rawPassAuth === void 0 && interfaces.length === 0) {
+    return void 0;
+  }
+  const out = {
+    managementAddress,
+    sshListenAddresses,
+    sshAuthorizedKeys,
+    interfaces
+  };
+  if (rawPassAuth !== void 0) {
+    out.sshPasswordAuthentication = boolish(rawPassAuth);
+  }
+  return out;
+}
+function sortKeysDeep(value) {
+  if (Array.isArray(value)) return value.map(sortKeysDeep);
+  if (value && typeof value === "object") {
+    const obj = value;
+    const sorted = {};
+    for (const key of Object.keys(obj).sort()) {
+      if (obj[key] !== void 0) sorted[key] = sortKeysDeep(obj[key]);
     }
+    return sorted;
+  }
+  return value;
+}
+function nodeSpecRequest(spec, name) {
+  const rawId = name ?? opt(spec, "nodeId") ?? opt(spec, "name");
+  if (!rawId) throw new InputError("nodeId (or name) is required for kind: Node");
+  const nodeId = assertName(rawId, "node id");
+  const body = {};
+  for (const [k, v] of Object.entries(spec)) {
+    if (k === "installer" || k === "nodeId" || k === "name") continue;
+    body[k] = v;
+  }
+  return {
+    nodeId,
+    specJson: JSON.stringify(sortKeysDeep(body))
   };
 }
 function vmRequest(spec) {
@@ -74337,8 +74471,26 @@ function containerRequest(spec) {
   if (spec.env && typeof spec.env === "object" && !Array.isArray(spec.env)) {
     for (const [key, value] of Object.entries(spec.env)) env[key] = String(value);
   }
+  const labels = {};
+  if (spec.labels && typeof spec.labels === "object" && !Array.isArray(spec.labels)) {
+    for (const [key, value] of Object.entries(spec.labels)) labels[key] = String(value);
+  }
+  const nodeLabels = {};
+  if (spec.nodeLabels && typeof spec.nodeLabels === "object" && !Array.isArray(spec.nodeLabels)) {
+    for (const [key, value] of Object.entries(spec.nodeLabels)) nodeLabels[key] = String(value);
+  }
+  const volumes = Array.isArray(spec.volumes) ? spec.volumes.map((v) => ({
+    name: assertName(required3(v, "name", "volume name"), "volume name"),
+    mountPath: assertArg(required3(v, "mountPath", "volume mountPath"), "volume mountPath"),
+    sizeBytes: optionalSizeBytes(v.sizeBytes, "volume sizeBytes"),
+    backend: opt(v, "backend") ?? ""
+  })) : [];
   return {
     kind: "WORKLOAD_KIND_CONTAINER",
+    targetNode: opt(spec, "targetNode") ?? "",
+    targetDc: opt(spec, "targetDc") ?? "",
+    nodeLabels,
+    antiAffinity: opt(spec, "antiAffinity") ?? "",
     containerSpec: {
       name: assertName(required3(spec, "name", "container name"), "container name"),
       image: assertArg(required3(spec, "image", "image"), "image"),
@@ -74346,8 +74498,23 @@ function containerRequest(spec) {
       command: stringList(spec.command),
       env,
       ports: stringList(spec.ports),
-      desiredState: desired(spec.desiredState)
+      desiredState: desired(spec.desiredState),
+      restartPolicy: opt(spec, "restartPolicy") ?? "always",
+      maxRetries: typeof spec.maxRetries === "number" ? spec.maxRetries : 0,
+      volumes,
+      cpus: typeof spec.cpus === "number" ? spec.cpus : 0,
+      memoryBytes: optionalSizeBytes(spec.memoryBytes, "memoryBytes"),
+      labels,
+      registryCredential: opt(spec, "registryCredential") ?? ""
     }
+  };
+}
+function registryCredentialRequest(spec) {
+  return {
+    name: assertName(required3(spec, "name", "credential name"), "credential name"),
+    server: assertArg(required3(spec, "server", "registry server"), "registry server"),
+    username: assertArg(required3(spec, "username", "registry username"), "registry username"),
+    password: String(required3(spec, "password", "registry password"))
   };
 }
 function volumeRequest(spec) {
@@ -74447,19 +74614,111 @@ function readLayoutFile(path) {
   return readFileSync2(assertArg(path, "layout file"), "utf8");
 }
 function cephMessage(spec) {
+  const replication = section(spec, "replication");
+  const size = opt(spec, "size") ?? opt(replication, "size");
+  const minSize = opt(spec, "minSize") ?? opt(replication, "minSize");
+  const external = cephExternal(section(spec, "external"));
+  const nodes = Array.isArray(spec.nodes) ? spec.nodes.map(cephNode) : [];
+  if (external && nodes.length > 0) throw new InputError("an external Ceph cluster cannot also list nodes");
   return {
     name: assertName(required3(spec, "name", "name"), "name"),
     spec: {
       fsid: opt(spec, "fsid") ?? "",
       publicNetwork: assertArg(required3(spec, "publicNetwork", "public network"), "public network"),
       clusterNetwork: assertArg(required3(spec, "clusterNetwork", "cluster network"), "cluster network"),
-      size: opt(spec, "size") ? Number(opt(spec, "size")) : 0,
-      minSize: opt(spec, "minSize") ? Number(opt(spec, "minSize")) : 0,
+      size: size ? Number(size) : 0,
+      minSize: minSize ? Number(minSize) : 0,
       forceWipe: boolish(spec.forceWipe),
       encryptOsds: spec.encryptOsds === void 0 ? true : boolish(spec.encryptOsds),
-      nodes: Array.isArray(spec.nodes) ? spec.nodes : []
+      nodes,
+      pools: Array.isArray(spec.pools) ? spec.pools.map(cephPool) : [],
+      ...spec.recovery === void 0 ? {} : { recovery: cephRecovery(section(spec, "recovery")) },
+      msMode: choice(opt(spec, "msMode"), ["secure", "prefer-crc"], "msMode"),
+      imageFeatures: commaList(spec.imageFeatures),
+      cachePolicy: choice(opt(spec, "cachePolicy"), ["writeback", "writethrough"], "cachePolicy"),
+      lostMembers: stringList(spec.lostMembers).map((item) => assertName(item, "lost member")),
+      ...external ? { external } : {}
     }
   };
+}
+function cephNode(value) {
+  const row = value && typeof value === "object" ? value : {};
+  const weight = opt(row, "weight");
+  if (weight !== void 0 && !(Number(weight) >= 0)) throw new InputError("node weight must be a non-negative number");
+  return {
+    nodeId: assertName(required3(row, "nodeId", "node id"), "node id"),
+    monAddr: opt(row, "monAddr") ?? "",
+    clusterAddr: opt(row, "clusterAddr") ?? "",
+    publicIface: opt(row, "publicIface") ?? "",
+    clusterIface: opt(row, "clusterIface") ?? "",
+    osdDevice: opt(row, "osdDevice") ?? "",
+    osdDevices: stringList(row.osdDevices),
+    role: choice(opt(row, "role"), ["full", "mon", "osd"], "node role"),
+    weight: weight === void 0 ? 0 : Number(weight),
+    deviceClass: choice(opt(row, "deviceClass"), ["ssd", "hdd", "nvme"], "device class")
+  };
+}
+function cephPool(value) {
+  const row = value && typeof value === "object" ? value : {};
+  const poolType = choice(opt(row, "poolType") ?? opt(row, "type"), ["replicated", "erasure"], "pool type");
+  const erasureProfile = opt(row, "erasureProfile") ?? "";
+  if (poolType === "erasure" && !erasureProfile) throw new InputError("an erasure pool needs erasureProfile");
+  return {
+    name: assertName(required3(row, "name", "pool name"), "pool name"),
+    application: choice(opt(row, "application"), ["rbd", "cephfs", "rgw"], "pool application"),
+    size: Number(opt(row, "size") ?? 0),
+    minSize: Number(opt(row, "minSize") ?? 0),
+    pgNum: Number(opt(row, "pgNum") ?? 0),
+    crushRule: opt(row, "crushRule") ?? "",
+    compressionMode: choice(opt(row, "compressionMode") ?? opt(row, "compression"), ["none", "passive", "aggressive", "force"], "compression mode"),
+    quotaBytes: sizeBytes(opt(row, "quotaBytes") ?? "0", "pool quota"),
+    poolType,
+    erasureProfile
+  };
+}
+function cephRecovery(row) {
+  const hour = (key) => {
+    const value = opt(row, key);
+    if (value === void 0) return -1;
+    const parsed = Number(value);
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed > 23) throw new InputError(`${key} must be an hour from 0 to 23`);
+    return parsed;
+  };
+  let nearfull = Number(opt(row, "nearfullRatioBp") ?? 0);
+  const ratio = opt(row, "nearfullRatio");
+  if (ratio !== void 0) {
+    const parsed = Number(ratio);
+    if (!(parsed > 0 && parsed < 1)) throw new InputError("nearfullRatio must be between 0 and 1, e.g. 0.85");
+    nearfull = Math.round(parsed * 1e4);
+  }
+  return {
+    maxBackfills: Number(opt(row, "maxBackfills") ?? 0),
+    recoveryMaxActive: Number(opt(row, "recoveryMaxActive") ?? 0),
+    scrubBeginHour: hour("scrubBeginHour"),
+    scrubEndHour: hour("scrubEndHour"),
+    nearfullRatioBp: nearfull
+  };
+}
+function cephExternal(row) {
+  if (Object.keys(row).length === 0) return void 0;
+  const monHosts = commaList(row.monHosts);
+  if (!monHosts) throw new InputError("an external Ceph cluster needs monHosts");
+  return {
+    monHosts,
+    pool: assertArg(required3(row, "pool", "external pool"), "external pool"),
+    clientKeyring: opt(row, "clientKeyring") ?? "",
+    clientName: opt(row, "clientName") ?? ""
+  };
+}
+function choice(value, allowed, label) {
+  if (value === void 0) return "";
+  const lowered = value.toLowerCase();
+  if (!allowed.includes(lowered)) throw new InputError(`${label} must be ${allowed.join(", ")}`);
+  return lowered;
+}
+function commaList(value) {
+  if (Array.isArray(value)) return stringList(value).join(",");
+  return typeof value === "string" ? value.split(",").map((item) => item.trim()).filter(Boolean).join(",") : "";
 }
 function ingressRequest(spec) {
   const name = assertName(required3(spec, "name", "name"), "name");
@@ -74580,6 +74839,13 @@ function desired(value) {
   if (value === "stopped") return "VM_DESIRED_STATE_STOPPED";
   if (value === void 0 || value === "") return "VM_DESIRED_STATE_UNSPECIFIED";
   throw new InputError("desired state must be running or stopped");
+}
+function optionalSizeBytes(value, label) {
+  if (value === void 0 || value === null) return 0;
+  if (typeof value !== "string" && typeof value !== "number") {
+    throw new InputError(`${label} must be a byte count or a size such as 40G`);
+  }
+  return sizeBytes(value, label);
 }
 function sizeBytes(value, label) {
   if (typeof value === "number") {
@@ -75202,7 +75468,7 @@ function createServer() {
     "kcore_plan",
     {
       title: "Plan a kcore change",
-      description: "Terraform-style plan. If required answers are missing, returns the questions instead of contacting the cluster. With checkCluster, calls the controller read, ClassifyDiskLayout, or PlanClusterUpdate RPC.",
+      description: "Terraform-style plan. If required answers are missing, returns the questions instead of contacting the cluster. With checkCluster, calls the controller read, PlanNodeSpec, ClassifyDiskLayout, or PlanClusterUpdate RPC.",
       inputSchema: {
         kind: external_exports.string().optional(),
         intent: external_exports.string().optional(),
@@ -75433,7 +75699,7 @@ function createServer() {
               example: "10.0.0.21:9091"
             });
           }
-          if (!spec.osDisk) {
+          if (!spec.osDisk && !(Array.isArray(spec.raidDisks) && spec.raidDisks.length > 0)) {
             questions.push({
               id: "osDisk",
               prompt: "Which disk should KcoreOS install onto?",
@@ -75442,7 +75708,8 @@ function createServer() {
               example: "/dev/sda"
             });
           }
-          if (!spec.joinController) {
+          const isController = spec.runController === true || typeof spec.controller === "object" && spec.controller !== null && spec.controller.run === true;
+          if (!isController && !spec.joinController && !(Array.isArray(spec.controllers) && spec.controllers.length > 0)) {
             questions.push({
               id: "joinController",
               prompt: "Which controller should the node join (host:port)?",

@@ -34,6 +34,10 @@ service Controller {
   rpc SetWorkloadDesiredState(SetWorkloadDesiredStateRequest) returns (SetWorkloadDesiredStateResponse);
   rpc GetWorkload(GetWorkloadRequest) returns (GetWorkloadResponse);
   rpc ListWorkloads(ListWorkloadsRequest) returns (ListWorkloadsResponse);
+  rpc GetContainerLogs(GetContainerLogsRequest) returns (GetContainerLogsResponse);
+  rpc CreateRegistryCredential(CreateRegistryCredentialRequest) returns (CreateRegistryCredentialResponse);
+  rpc ListRegistryCredentials(ListRegistryCredentialsRequest) returns (ListRegistryCredentialsResponse);
+  rpc DeleteRegistryCredential(DeleteRegistryCredentialRequest) returns (DeleteRegistryCredentialResponse);
   rpc CreateNetwork(CreateNetworkRequest) returns (CreateNetworkResponse);
   rpc DeleteNetwork(DeleteNetworkRequest) returns (DeleteNetworkResponse);
   rpc ListNetworks(ListNetworksRequest) returns (ListNetworksResponse);
@@ -88,6 +92,9 @@ service Controller {
   // anything new on it. Uncordon returns it to scheduling.
   rpc CordonNode(CordonNodeRequest) returns (CordonNodeResponse);
   rpc UncordonNode(UncordonNodeRequest) returns (UncordonNodeResponse);
+  // Cordon, set Ceph noout, and drain Ceph VMs (or reverse). Refuses when the
+  // node is the only mon or taking it down would break pool min_size.
+  rpc SetNodeMaintenance(SetNodeMaintenanceRequest) returns (SetNodeMaintenanceResponse);
   // Remove the node after it has no VMs or networks. Revokes every certificate
   // issued to it before the row is deleted.
   rpc DeleteNode(DeleteNodeRequest) returns (DeleteNodeResponse);
@@ -160,6 +167,8 @@ service Controller {
   rpc RestoreVolume(RestoreVolumeRequest) returns (RestoreVolumeResponse);
   rpc FlattenVolume(FlattenVolumeRequest) returns (FlattenVolumeResponse);
   rpc ResizeVolume(ResizeVolumeRequest) returns (ResizeVolumeResponse);
+  // Move a detached LVM or ZFS volume onto Ceph RBD and update the row.
+  rpc ConvertVolume(ConvertVolumeRequest) returns (ConvertVolumeResponse);
 
   // Snapshot export hooks (docs/backup.md). Controllers proxy to NodeStorage.
   rpc ExposeVolumeSnapshot(ExposeVolumeSnapshotRequest) returns (ExposeVolumeSnapshotResponse);
@@ -178,6 +187,12 @@ service Controller {
   rpc UnmountVolume(UnmountVolumeRequest) returns (UnmountVolumeResponse);
   // In-place LUKS over an existing plain RBD image (data-destructive; see destroy_data).
   rpc EncryptVolume(EncryptVolumeRequest) returns (EncryptVolumeResponse);
+  // Move a stopped LVM or ZFS VM's disk onto Ceph: new RBD image, extent copy,
+  // storage_backend flip, Nix push, start. The local disk is kept.
+  rpc ConvertVmStorage(ConvertVmStorageRequest) returns (ConvertVmStorageResponse);
+  // Copy a whole Ceph volume into a new volume on another CephCluster (snapshot,
+  // expose, read extents, write). Blocking; the source stays untouched.
+  rpc CopyVolumeToCluster(CopyVolumeToClusterRequest) returns (CopyVolumeToClusterResponse);
 
   rpc CreateSnapshotPolicy(CreateSnapshotPolicyRequest) returns (CreateSnapshotPolicyResponse);
   rpc GetSnapshotPolicy(GetSnapshotPolicyRequest) returns (GetSnapshotPolicyResponse);
@@ -198,6 +213,14 @@ service Controller {
   // persisting or dispatching to the node. Used by `kctl diff disklayout` so
   // operators can see SAFE/DANGEROUS before applying.
   rpc ClassifyDiskLayout(ClassifyDiskLayoutRequest) returns (ClassifyDiskLayoutResponse);
+
+  // Node resource (kind: Node). spec_json is the canonical camelCase spec; see
+  // docs/node-resource.md. Plan is read-only and reports mutable and refused
+  // fields. Apply stores a new generation; the node reconciler pushes it.
+  rpc PlanNodeSpec(PlanNodeSpecRequest) returns (PlanNodeSpecResponse);
+  rpc ApplyNodeSpec(ApplyNodeSpecRequest) returns (ApplyNodeSpecResponse);
+  rpc GetNodeSpec(GetNodeSpecRequest) returns (NodeSpecRecord);
+  rpc ListNodeSpecs(ListNodeSpecsRequest) returns (ListNodeSpecsResponse);
 
   // ClusterUpdate — flake-pinned kcore / host OS rollouts across nodes.
   rpc CreateClusterUpdate(CreateClusterUpdateRequest) returns (CreateClusterUpdateResponse);
@@ -238,6 +261,14 @@ service Controller {
       returns (GetCephDashboardCredentialsResponse);
   rpc SetCephDashboardCredentials(SetCephDashboardCredentialsRequest)
       returns (SetCephDashboardCredentialsResponse);
+  // After every member runs the new Ceph, set osd require-osd-release.
+  rpc FinalizeCephOsdRelease(FinalizeCephOsdReleaseRequest)
+      returns (FinalizeCephOsdReleaseResponse);
+  rpc RotateCephMonKey(RotateCephMonKeyRequest) returns (RotateCephMonKeyResponse);
+  rpc RotateCephOsdDmcrypt(RotateCephOsdDmcryptRequest)
+      returns (RotateCephOsdDmcryptResponse);
+  rpc ListVolumeTrash(ListVolumeTrashRequest) returns (ListVolumeTrashResponse);
+  rpc PurgeVolumeTrash(PurgeVolumeTrashRequest) returns (PurgeVolumeTrashResponse);
 
   // SharedFilesystem (CephFS) — cluster-scoped POSIX file service on Ceph.
   rpc CreateSharedFilesystem(CreateSharedFilesystemRequest) returns (CreateSharedFilesystemResponse);
@@ -293,6 +324,17 @@ service Controller {
   rpc DeleteKubernetesCluster(DeleteKubernetesClusterRequest) returns (DeleteKubernetesClusterResponse);
   rpc ScaleKubernetesCluster(ScaleKubernetesClusterRequest) returns (ScaleKubernetesClusterResponse);
   rpc GetKubernetesClusterHealth(GetKubernetesClusterHealthRequest) returns (GetKubernetesClusterHealthResponse);
+  // Kubernetes day-two operations
+  rpc GetKubernetesCertificates(GetKubernetesCertificatesRequest) returns (GetKubernetesCertificatesResponse);
+  rpc RotateKubernetesCertificates(RotateKubernetesCertificatesRequest) returns (RotateKubernetesCertificatesResponse);
+  rpc RotateKubernetesCa(RotateKubernetesCaRequest) returns (RotateKubernetesCaResponse);
+  rpc RotateKubernetesEncryption(RotateKubernetesEncryptionRequest) returns (RotateKubernetesEncryptionResponse);
+  rpc CreateKubernetesBackup(CreateKubernetesBackupRequest) returns (CreateKubernetesBackupResponse);
+  rpc ListKubernetesBackups(ListKubernetesBackupsRequest) returns (ListKubernetesBackupsResponse);
+  rpc DeleteKubernetesBackup(DeleteKubernetesBackupRequest) returns (DeleteKubernetesBackupResponse);
+  rpc RestoreKubernetesBackup(RestoreKubernetesBackupRequest) returns (RestoreKubernetesBackupResponse);
+  rpc RollbackKubernetesUpgrade(RollbackKubernetesUpgradeRequest) returns (RollbackKubernetesUpgradeResponse);
+  rpc ReplaceKubernetesNode(ReplaceKubernetesNodeRequest) returns (ReplaceKubernetesNodeResponse);
 
   // SlurmCluster — Slurm host services on disjoint kcoreOS nodes.
   rpc PlanSlurmCluster(PlanSlurmClusterRequest) returns (PlanSlurmClusterResponse);
@@ -381,6 +423,9 @@ message HeartbeatRequest {
   // ok, or degraded when this host's own OSDs are down while the agent is up.
   string host_health = 14;
   string host_health_reason = 15;
+  // Kernel boot ID (/proc/sys/kernel/random/boot_id) so the controller can
+  // detect a host reboot and reconcile containers immediately.
+  string boot_id = 16;
 }
 
 message GpuInfo {
@@ -549,6 +594,13 @@ enum ContainerState {
   CONTAINER_STATE_ERROR = 4;
 }
 
+message ContainerVolumeMount {
+  string name = 1;
+  string mount_path = 2;
+  int64 size_bytes = 3;
+  string backend = 4; // filesystem|lvm|zfs
+}
+
 message ContainerSpec {
   string name = 1;
   string image = 2;
@@ -556,10 +608,17 @@ message ContainerSpec {
   repeated string command = 4;
   map<string, string> env = 5;
   repeated string ports = 6;
-  string storage_backend = 7; // filesystem|lvm|zfs
+  string storage_backend = 7; // legacy single-volume backend: filesystem|lvm|zfs
   int64 storage_size_bytes = 8;
   string mount_target = 9;
   WorkloadDesiredState desired_state = 10; // declarative desired state (running|stopped)
+  string restart_policy = 11; // no|on-failure|always|unless-stopped (default: always)
+  uint32 max_retries = 12;
+  repeated ContainerVolumeMount volumes = 13;
+  double cpus = 14;
+  int64 memory_bytes = 15;
+  map<string, string> labels = 16;
+  string registry_credential = 17;
 }
 
 // Reconcile action returned by idempotent Create* (upsert) RPCs.
@@ -740,6 +799,9 @@ message CreateWorkloadRequest {
   repeated string ssh_key_names = 10;
   StorageBackendType storage_backend = 11;
   int64 storage_size_bytes = 12;
+  string target_dc = 13;
+  map<string, string> node_labels = 14;
+  string anti_affinity = 15;
 }
 
 message CreateWorkloadResponse {
@@ -756,6 +818,49 @@ message DeleteWorkloadRequest {
   WorkloadKind kind = 1;
   string workload_id = 2;
   string target_node = 3;
+  bool delete_volumes = 4;
+}
+
+message GetContainerLogsRequest {
+  string name = 1;
+  uint32 tail = 2;
+}
+
+message GetContainerLogsResponse {
+  string logs = 1;
+}
+
+message RegistryCredentialInfo {
+  string name = 1;
+  string server = 2;
+  string username = 3;
+  string updated_at = 4;
+}
+
+message CreateRegistryCredentialRequest {
+  string name = 1;
+  string server = 2;
+  string username = 3;
+  string password = 4;
+}
+
+message CreateRegistryCredentialResponse {
+  RegistryCredentialInfo credential = 1;
+  ApplyAction action = 2;
+}
+
+message ListRegistryCredentialsRequest {}
+
+message ListRegistryCredentialsResponse {
+  repeated RegistryCredentialInfo credentials = 1;
+}
+
+message DeleteRegistryCredentialRequest {
+  string name = 1;
+}
+
+message DeleteRegistryCredentialResponse {
+  bool success = 1;
 }
 
 message DeleteWorkloadResponse {
@@ -789,6 +894,10 @@ message GetWorkloadResponse {
   ContainerInfo container_info = 5;
   string node_id = 6;
   string assigned_ip = 7;
+  // Container placement constraints as requested at create/update time.
+  string target_dc = 8;
+  map<string, string> node_labels = 9;
+  string anti_affinity = 10;
 }
 
 message ListWorkloadsRequest {
@@ -1025,6 +1134,51 @@ message VmInfo {
 // Node Operations
 
 message ListNodesRequest {}
+
+message PlanNodeSpecRequest {
+  string node_id = 1;
+  string spec_json = 2;
+}
+
+message PlanNodeSpecResponse {
+  ApplyAction action = 1;
+  uint64 generation = 2;            // current stored generation, 0 if none
+  repeated string changed_fields = 3;
+  repeated string refused_fields = 4; // immutable fields that differ
+  bool ok = 5;                       // false when refused_fields is not empty
+  string message = 6;
+}
+
+message ApplyNodeSpecRequest {
+  string node_id = 1;
+  string spec_json = 2;
+}
+
+message ApplyNodeSpecResponse {
+  ApplyAction action = 1;
+  uint64 generation = 2;
+  repeated string changed_fields = 3;
+  string message = 4;
+}
+
+message GetNodeSpecRequest {
+  string node_id = 1;
+}
+
+message NodeSpecRecord {
+  string node_id = 1;
+  uint64 generation = 2;
+  string spec_json = 3;
+  uint64 observed_generation = 4;  // generation the node confirmed
+  string phase = 5;                // pending | applied | refused | reverted
+  string message = 6;
+}
+
+message ListNodeSpecsRequest {}
+
+message ListNodeSpecsResponse {
+  repeated NodeSpecRecord nodes = 1;
+}
 
 message ListNodesResponse {
   repeated NodeInfo nodes = 1;
@@ -1630,6 +1784,17 @@ message UncordonNodeResponse {
   string message = 2;
 }
 
+message SetNodeMaintenanceRequest {
+  string node_id = 1;
+  // true = enter maintenance; false = leave.
+  bool enable = 2;
+}
+
+message SetNodeMaintenanceResponse {
+  bool success = 1;
+  string message = 2;
+}
+
 message DeleteNodeRequest {
   string node_id = 1;
 }
@@ -1663,6 +1828,8 @@ message GetClusterHealthResponse {
   string ha_lease_holder = 14;
   int64 ha_lease_term = 15;
   int32 unprotected_vms_on_lost_nodes = 16;
+  // Ceph OSD flags currently set on any managed cluster (e.g. noout).
+  repeated string ceph_flags = 17;
 }
 
 message GetHaStatusRequest {}
@@ -2091,6 +2258,11 @@ message VolumeInfo {
   // Set for an LVM or ZFS volume mounted on its node.
   string mount_point = 20;
   string fs_type = 21;
+  // RBD namespace; empty means the pool default.
+  string rbd_namespace = 22;
+  // Soft IOPS / bytes-per-second caps (0 = unset).
+  int64 qos_iops = 23;
+  int64 qos_bps = 24;
 }
 
 message CreateVolumeRequest {
@@ -2108,6 +2280,9 @@ message CreateVolumeRequest {
   string node = 8;
   // LVM logical volume or ZFS zvol name. Empty keeps the kcore- prefix.
   string volume_name = 9;
+  string rbd_namespace = 10;
+  int64 qos_iops = 11;
+  int64 qos_bps = 12;
 }
 
 message CreateVolumeResponse {
@@ -2438,6 +2613,19 @@ message UnmountVolumeResponse {
   string message = 2;
   VolumeInfo volume = 3;
 }
+
+message ConvertVolumeRequest {
+  string volume = 1;
+  // Must be "ceph".
+  string target_storage_class = 2;
+  string ceph_cluster = 3;
+}
+
+message ConvertVolumeResponse {
+  bool success = 1;
+  string message = 2;
+}
+
 
 message ResizeVolumeResponse {
   bool success = 1;
@@ -2825,6 +3013,10 @@ message SetClusterVersionRequest {
   // "community", "enterprise", or empty. Empty uses enterprise when a
   // subscription is stored, otherwise community.
   string channel = 8;
+  // Force every node this rollout updates to stage a boot and reboot.
+  // False keeps auto activation (switch in place when the kernel is unchanged).
+  // Only read when a rollout starts; an unchanged version reboots nothing.
+  bool reboot = 9;
 }
 
 message SetClusterVersionResponse {
@@ -2856,13 +3048,25 @@ message NodeVersion {
 }
 
 message GetClusterVersionResponse {
-  // Last version set with SetClusterVersion, empty when none was.
+  // Desired release tag (or the newest version-* update when none was stored).
   string version = 1;
   string flake_ref = 2;
   string flake_rev = 3;
   string update_name = 4;
   ClusterUpdatePhase phase = 5;
   repeated NodeVersion nodes = 6;
+  // Desired update policy. Empty / false when no desired record exists.
+  bool drain_vms = 7;
+  bool reboot = 8;
+  bool no_canary = 9;
+  int32 canary_soak_seconds = 10;
+  string canary_node_id = 11;
+  string channel = 12;
+  // True when every approved, heartbeating node reports the desired version
+  // and no version-* update is active.
+  bool in_sync = 13;
+  // Why the cluster is not converging, empty when in_sync or no desired record.
+  string status_message = 14;
 }
 
 message SetSubscriptionRequest {
@@ -2912,6 +3116,61 @@ message CephClusterNodeSpec {
   string osd_device = 6;
   // Additional OSD disks on this node. `osd_device` is always included.
   repeated string osd_devices = 7;
+  // full (default), mon, or osd.
+  string role = 8;
+  // CRUSH weight override; 0 means leave Ceph's default.
+  double weight = 9;
+  // Device class override (ssd / hdd / nvme); empty means detect.
+  string device_class = 10;
+  // CRUSH rack bucket; empty keeps the host under default.
+  string rack = 11;
+  // CRUSH room bucket (used when failure_domain is room or stretch).
+  string room = 12;
+}
+
+message CephMirroringSpec {
+  bool enabled = 1;
+  // pool (default) or image.
+  string mode = 2;
+  // Other CephCluster name to peer with for rbd-mirror.
+  string peer_cluster = 3;
+}
+
+message CephPoolSpec {
+  string name = 1;
+  // rbd, cephfs, or rgw. Empty defaults to rbd for kcore-vms.
+  string application = 2;
+  int32 size = 3;
+  int32 min_size = 4;
+  // 0 leaves the autoscaler; a positive value sets pg_num at create.
+  int32 pg_num = 5;
+  string crush_rule = 6;
+  // none / passive / aggressive / force; empty means leave Ceph default.
+  string compression_mode = 7;
+  int64 quota_bytes = 8;
+  // replicated (default) or erasure.
+  string pool_type = 9;
+  // Erasure profile name when pool_type is erasure.
+  string erasure_profile = 10;
+}
+
+message CephRecoverySpec {
+  int32 max_backfills = 1;
+  int32 recovery_max_active = 2;
+  // Hour of day 0-23; -1 means unset.
+  int32 scrub_begin_hour = 3;
+  int32 scrub_end_hour = 4;
+  // Nearfull ratio as percent × 100 (e.g. 8500 = 85%). 0 means leave default.
+  int32 nearfull_ratio_bp = 5;
+}
+
+message CephExternalSpec {
+  // Comma-separated mon_host list.
+  string mon_hosts = 1;
+  string pool = 2;
+  // client.xxx keyring body (cephx). Never returned on get after create.
+  string client_keyring = 3;
+  string client_name = 4;
 }
 
 message CephClusterSpec {
@@ -2924,6 +3183,55 @@ message CephClusterSpec {
   repeated CephClusterNodeSpec nodes = 7;
   // OSD-level dm-crypt via ceph-volume --dmcrypt. Immutable once any OSD exists.
   bool encrypt_osds = 8;
+  // Optional pools; empty means ensure the default kcore-vms RBD pool only.
+  repeated CephPoolSpec pools = 9;
+  CephRecoverySpec recovery = 10;
+  // secure or prefer-crc; empty leaves enable-msgr2 without forcing secure.
+  string ms_mode = 11;
+  // Default image features for new RBD images (e.g. layering,exclusive-lock).
+  string image_features = 12;
+  // writeback or writethrough for new maps; empty means writeback.
+  string cache_policy = 13;
+  // Node ids that will not answer; drain via survivor then purge.
+  repeated string lost_members = 14;
+  // When set, kcore does not bootstrap OSDs; VMs map this external pool.
+  CephExternalSpec external = 15;
+  // host (default), rack, or room. Pools without crush_rule use kcore-<domain>.
+  string failure_domain = 16;
+  // When true with failure_domain=room, enable stretch mode (tiebreaker mon).
+  bool stretch = 17;
+  CephMirroringSpec mirroring = 18;
+}
+
+message CephPgStateCount {
+  string state = 1;
+  int32 count = 2;
+}
+
+message CephHealthCheck {
+  string severity = 1;
+  string type = 2;
+  string summary = 3;
+}
+
+message CephTypedHealth {
+  string health_status = 1;
+  repeated string mon_quorum = 2;
+  int32 mon_count = 3;
+  int32 osd_total = 4;
+  int32 osd_up = 5;
+  int32 osd_in = 6;
+  int32 pgs_total = 7;
+  repeated CephPgStateCount pgs_by_state = 8;
+  bool noout = 9;
+  bool norebalance = 10;
+  repeated string flags = 11;
+  repeated CephHealthCheck checks = 12;
+  int64 bytes_total = 13;
+  int64 bytes_used = 14;
+  int64 bytes_avail = 15;
+  int32 pgs_not_clean = 16;
+  int32 backfill_pgs = 17;
 }
 
 message CephClusterStatus {
@@ -2932,6 +3240,9 @@ message CephClusterStatus {
   string health_message = 3;
   string ceph_status_json = 4;
   google.protobuf.Timestamp last_transition_at = 5;
+  CephTypedHealth typed_health = 6;
+  // In-progress day-2 note (member drain, OSD replace, backfill ramp).
+  string operation_message = 7;
 }
 
 message CephCluster {
@@ -3012,6 +3323,69 @@ message SetCephDashboardCredentialsResponse {
   bool success = 1;
   GetCephDashboardCredentialsResponse credentials = 2;
 }
+
+message FinalizeCephOsdReleaseRequest {
+  string name = 1;
+  // Required; refuses without it.
+  bool confirm = 2;
+  // Ceph release codename (e.g. tentacle). Empty means ask a member for its binary release.
+  string release = 3;
+}
+message FinalizeCephOsdReleaseResponse {
+  bool success = 1;
+  string message = 2;
+  string release = 3;
+}
+
+message RotateCephMonKeyRequest {
+  string name = 1;
+  bool confirm = 2;
+}
+message RotateCephMonKeyResponse {
+  bool success = 1;
+  string message = 2;
+}
+
+message RotateCephOsdDmcryptRequest {
+  string name = 1;
+  // OSD id to drain, zap, and recreate with a fresh dmcrypt key.
+  int32 osd_id = 2;
+  bool confirm = 3;
+}
+message RotateCephOsdDmcryptResponse {
+  bool success = 1;
+  string message = 2;
+}
+
+message VolumeTrashEntry {
+  string id = 1;
+  string pool = 2;
+  string namespace = 3;
+  string name = 4;
+  string deletion_time = 5;
+}
+
+message ListVolumeTrashRequest {
+  string pool = 1;
+  string namespace = 2;
+}
+message ListVolumeTrashResponse {
+  repeated VolumeTrashEntry entries = 1;
+}
+
+message PurgeVolumeTrashRequest {
+  string pool = 1;
+  string namespace = 2;
+  // Empty purges every trash entry in the pool/namespace.
+  string trash_id = 3;
+  bool confirm = 4;
+}
+message PurgeVolumeTrashResponse {
+  bool success = 1;
+  string message = 2;
+  int32 purged = 3;
+}
+
 message CephDeviceClassCapacity {
   string device_class = 1;
   int64 total_bytes = 2;
@@ -3370,6 +3744,9 @@ message KubernetesLocalProvisioner {
   string storage_class_name = 2; // empty means "local-path"
   repeated KubernetesHostVolume volumes = 3;
   string mode = 4; // "shared" or "lvm"; empty means shared
+  // When set, install the Ceph RBD CSI StorageClass against this CephCluster
+  // (in addition to or instead of local-path when enabled is false).
+  string ceph_cluster = 5;
 }
 
 message KubernetesClusterSpec {
@@ -3390,6 +3767,41 @@ message KubernetesClusterSpec {
   // nixpkgs pin. Changing it and re-applying the same manifest upgrades the
   // cluster in place: control planes first, then workers, one node at a time.
   string version = 12;
+  // Optional Ceph RBD CSI addon (rbd-nbd mounter).
+  KubernetesCephStorage storage_ceph = 13;
+  // JSON backup policy (interval_secs, retain_count, retain_days, target).
+  string backup_json = 14;
+  // JSON repair policy (after_secs, spare_pool).
+  string repair_json = 15;
+  bool auto_reconcile = 16;
+  KubernetesOidc oidc = 17;
+  // Empty leaves default-deny network policy off.
+  string network_policy_default_deny_label = 18;
+  KubernetesCertPolicy cert = 19;
+}
+
+message KubernetesOidc {
+  string issuer_url = 1;
+  string client_id = 2;
+  string username_claim = 3;   // default sub
+  string groups_claim = 4;
+  // Optional PEM CA for the issuer; written to the node as a secret file.
+  string ca_pem = 5;
+}
+
+message KubernetesCertPolicy {
+  int32 leaf_validity_days = 1;    // default 365
+  int32 renew_before_days = 2;     // default 30
+}
+
+message KubernetesCephStorage {
+  bool enabled = 1;
+  string cluster = 2;              // kcore CephCluster name
+  string pool = 3;
+  repeated string monitors = 4;    // host:port
+  string user_id = 5;              // defaults to client.k8s-<cluster>
+  string user_key = 6;             // base64 Ceph key
+  bool default_storage_class = 7;
 }
 
 message KubernetesClusterStatus {
@@ -3515,6 +3927,142 @@ message GetKubernetesClusterHealthResponse {
   int32 etcd_member_count = 7;
   bool api_server_reachable = 8;
   repeated NodeHealth node_health = 9;
+}
+
+message GetKubernetesCertificatesRequest {
+  string name = 1;
+}
+
+message GetKubernetesCertificatesResponse {
+  // Earliest leaf certificate expiry, RFC 3339. Empty when not recorded.
+  string leaf_not_after = 1;
+  double days_remaining = 2;
+  // Renewal starts when this many days or fewer remain.
+  int32 renew_before_days = 3;
+  bool renewal_due = 4;
+  // Expiry of the CA worth watching (the retiring one mid-rotation), RFC 3339.
+  string ca_not_after = 5;
+  double ca_days_remaining = 6;
+  // "idle", "trust-distributed" (after BEGIN), or "leaves-reissued" (after REISSUE).
+  string ca_rotation_phase = 7;
+  bool previous_ca_present = 8;
+  // Step whose node roll has not finished yet; empty when none is queued.
+  string ca_roll_pending = 9;
+}
+
+message RotateKubernetesCertificatesRequest {
+  string name = 1;
+  // Rotate even though no certificate is inside the renewal window.
+  bool force = 2;
+  bool confirm = 3;
+}
+
+message RotateKubernetesCertificatesResponse {
+  // The orchestrator starts the rolling renewal on its next pass.
+  string message = 1;
+}
+
+enum KubernetesCaRotationStep {
+  KUBERNETES_CA_ROTATION_STEP_UNSPECIFIED = 0;
+  // Snapshot etcd, generate new CAs, roll every node onto old+new trust.
+  KUBERNETES_CA_ROTATION_STEP_BEGIN = 1;
+  // Reissue every leaf under the new CA and roll again.
+  KUBERNETES_CA_ROTATION_STEP_REISSUE = 2;
+  // Drop the old CA from trust and roll once more.
+  KUBERNETES_CA_ROTATION_STEP_RETIRE = 3;
+}
+
+message RotateKubernetesCaRequest {
+  string name = 1;
+  KubernetesCaRotationStep step = 2;
+  bool confirm = 3;
+  // BEGIN only: replace the etcd CA as well as the Kubernetes CA.
+  bool include_etcd = 4;
+  // BEGIN only: go ahead without the pre-rotation etcd snapshot.
+  bool skip_backup = 5;
+}
+
+message RotateKubernetesCaResponse {
+  // The orchestrator rolls the nodes on its next pass.
+  string message = 1;
+}
+
+message RotateKubernetesEncryptionRequest {
+  string name = 1;
+  bool confirm = 2;
+}
+
+message RotateKubernetesEncryptionResponse {
+  string message = 1;
+}
+
+message KubernetesEtcdSnapshot {
+  string id = 1;
+  string cluster_name = 2;
+  string created_at = 3;
+  string sha256 = 4;
+  int64 size_bytes = 5;
+  string path = 6;
+  string trigger = 7;               // manual, scheduled, pre-upgrade
+}
+
+message CreateKubernetesBackupRequest {
+  string name = 1;
+  bool confirm = 2;
+}
+
+message CreateKubernetesBackupResponse {
+  KubernetesEtcdSnapshot snapshot = 1;
+}
+
+message ListKubernetesBackupsRequest {
+  string name = 1;
+}
+
+message ListKubernetesBackupsResponse {
+  repeated KubernetesEtcdSnapshot snapshots = 1;   // newest first
+}
+
+message DeleteKubernetesBackupRequest {
+  string name = 1;
+  string snapshot_id = 2;
+  bool confirm = 3;
+}
+
+message DeleteKubernetesBackupResponse {
+  string message = 1;
+}
+
+message RestoreKubernetesBackupRequest {
+  string name = 1;
+  string snapshot_id = 2;
+  bool confirm = 3;
+}
+
+message RestoreKubernetesBackupResponse {
+  KubernetesCluster cluster = 1;
+  string message = 2;
+}
+
+message RollbackKubernetesUpgradeRequest {
+  string name = 1;
+  bool confirm = 2;
+}
+
+message RollbackKubernetesUpgradeResponse {
+  KubernetesCluster cluster = 1;
+  string message = 2;
+}
+
+message ReplaceKubernetesNodeRequest {
+  string name = 1;
+  string old_node_id = 2;
+  string new_node_id = 3;
+  bool confirm = 4;
+}
+
+message ReplaceKubernetesNodeResponse {
+  KubernetesCluster cluster = 1;
 }
 
 // --- Ingress gateway (Caddy + Coraza) --------------------------------------------------------
@@ -4208,4 +4756,41 @@ message GetPostgresqlClusterCredentialsResponse {
   string ca_pem = 5;
   // Passwords kcore generated for login roles without passwordScram.
   repeated PostgresqlRoleCredential roles = 6;
+}
+
+message ConvertVmStorageRequest {
+  // VM id or name.
+  string vm = 1;
+  // Target backend. Only "ceph" is implemented.
+  string to = 2;
+  // Required when the guest is running: the guest is stopped for the copy.
+  bool allow_stop = 3;
+}
+
+message ConvertVmStorageResponse {
+  bool success = 1;
+  string message = 2;
+  string operation_id = 3;
+  int64 bytes_total = 4;
+  int64 bytes_copied = 5;
+  // Local disk left on the node; delete it by hand once the guest is verified.
+  string source_disk = 6;
+}
+
+message CopyVolumeToClusterRequest {
+  // Volume id or name.
+  string name = 1;
+  string to_cluster = 2;
+  // Name of the new volume. Empty means <name>-copy.
+  string new_name = 3;
+  // Cluster that holds the source. Empty resolves from the volume or the only cluster.
+  string from_cluster = 4;
+}
+
+message CopyVolumeToClusterResponse {
+  bool success = 1;
+  string message = 2;
+  VolumeInfo volume = 3;
+  int64 bytes_total = 4;
+  int64 bytes_copied = 5;
 }

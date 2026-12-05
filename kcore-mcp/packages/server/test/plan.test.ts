@@ -294,13 +294,13 @@ test("an operator apply creates it and grants each role", () => {
   assert.equal(buildOperation("revoke-operator-role", { name: "alice", role: "vm-admin" }).method, "revokeOperatorRole");
 });
 
-test("nodes are readable and deletable but not appliable", () => {
+test("nodes are readable, deletable, and appliable via ApplyNodeSpec", () => {
   const kind = findKind("node");
   assert.ok(kind);
   assert.equal(buildRead(kind).method, "listNodes");
   assert.deepEqual(buildRead(kind, "node-1").request, { nodeId: "node-1" });
   assert.equal(buildDelete(kind, "node-1").method, "deleteNode");
-  assert.throws(() => buildApply(kind, { name: "node-1" }), /read-only/);
+  assert.equal(buildApply(kind, { name: "node-1", dcId: "WAW1" })[0].method, "applyNodeSpec");
 });
 
 test("volume operations map to their RPCs and keep the destructive guards", () => {
@@ -496,4 +496,68 @@ test("a CephCluster apply refuses bad lifecycle fields", () => {
   const spec = (wire(call) as { cephCluster: { spec: Record<string, any> } }).cephCluster.spec;
   assert.equal(spec.external.monHosts, "10.0.0.1,10.0.0.2");
   assert.equal(spec.external.clientName, "client.kcore");
+});
+
+test("install-node supports controller installs and NodeManagementConfig", () => {
+  const call = buildOperation("install-node", {
+    node: "57.128.232.65:9091",
+    hostname: "kcorev1c7xs-waw1",
+    dcId: "WAW1",
+    runController: true,
+    raidDisks: ["/dev/nvme0n1", "/dev/nvme1n1"],
+    osPartitionSize: "100G",
+    storageBackend: "zfs",
+    management: { address: "57.128.232.65" },
+    ssh: {
+      listenAddresses: ["57.128.232.65", "10.10.5.2"],
+      authorizedKeys: ["ssh-ed25519 AAAA admin@laptop"],
+      passwordAuthentication: false,
+    },
+    network: {
+      interfaces: [{ name: "enp2s0f1np1", addresses: ["10.10.5.2/24"] }],
+    },
+  });
+  assert.equal(call.target, "node");
+  assert.equal(call.method, "installToDisk");
+  assert.equal(call.request.runController, true);
+  assert.equal(call.request.controller, "");
+  assert.deepEqual(call.request.raidDisks, ["/dev/nvme0n1", "/dev/nvme1n1"]);
+  assert.equal(call.request.osPartitionSize, "100G");
+  assert.deepEqual(call.request.management, {
+    managementAddress: "57.128.232.65",
+    sshListenAddresses: ["57.128.232.65", "10.10.5.2"],
+    sshAuthorizedKeys: ["ssh-ed25519 AAAA admin@laptop"],
+    sshPasswordAuthentication: false,
+    interfaces: [{ name: "enp2s0f1np1", cidrs: ["10.10.5.2/24"] }],
+  });
+
+  assert.throws(
+    () => buildOperation("install-node", { node: "10.0.0.21:9091", osDisk: "/dev/sda" }),
+    InputError,
+  );
+});
+
+test("kind: Node plan and apply call PlanNodeSpec and ApplyNodeSpec", () => {
+  const kind = findKind("node");
+  assert.ok(kind);
+  const spec = {
+    name: "kcorev1c7xs-waw1",
+    installer: { address: "57.128.232.65:9091", insecure: true },
+    dcId: "WAW1",
+    management: { address: "57.128.232.65" },
+    ssh: { listenAddresses: ["57.128.232.65"], passwordAuthentication: false },
+  };
+  const plan = buildPlanCall(kind, spec);
+  assert.equal(plan.target, "controller");
+  assert.equal(plan.method, "planNodeSpec");
+  assert.equal(plan.request.nodeId, "kcorev1c7xs-waw1");
+  const parsed = JSON.parse(plan.request.specJson as string) as Record<string, unknown>;
+  assert.equal(parsed.installer, undefined);
+  assert.equal(parsed.dcId, "WAW1");
+
+  const [apply] = buildApply(kind, spec);
+  assert.equal(apply.target, "controller");
+  assert.equal(apply.method, "applyNodeSpec");
+  assert.equal(apply.request.nodeId, "kcorev1c7xs-waw1");
+  assert.equal(apply.request.specJson, plan.request.specJson);
 });
