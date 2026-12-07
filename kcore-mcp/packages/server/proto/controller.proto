@@ -306,12 +306,18 @@ service Controller {
   rpc ReportWafEvents(ReportWafEventsRequest) returns (ReportWafEventsResponse);
 
   // Mail server (Stalwart on a kcoreOS node). Specs travel as camelCase JSON.
+  // feature: mail since: 0.9.1
   rpc PlanMail(PlanMailRequest) returns (PlanMailResponse);
+  // feature: mail since: 0.9.1
   rpc CreateMailServer(CreateMailServerRequest) returns (CreateMailServerResponse);
+  // feature: mail since: 0.9.1
   rpc GetMailServer(GetMailServerRequest) returns (GetMailServerResponse);
+  // feature: mail since: 0.9.1
   rpc ListMailServers(ListMailServersRequest) returns (ListMailServersResponse);
+  // feature: mail since: 0.9.1
   rpc DeleteMailServer(DeleteMailServerRequest) returns (DeleteMailServerResponse);
   // Writes /etc/kcore/mail/admin-secret on the mail server's node.
+  // feature: mail since: 0.9.1
   rpc SetMailAdminSecret(SetMailAdminSecretRequest) returns (SetMailAdminSecretResponse);
 
   // ObjectStore (RGW) — S3-compatible object storage on Ceph.
@@ -4331,63 +4337,100 @@ message SetIngressSecretResponse {
 // ============================================================================
 
 message MailServerStatus {
+  // feature: mail since: 0.9.1
   int64 observed_generation = 1;
+  // feature: mail since: 0.9.1
   string phase = 2; // pending | applying | ready | degraded | failed
+  // feature: mail since: 0.9.1
   string message = 3;
+  // feature: mail since: 0.9.1
   bool admin_secret_set = 4;
+  // feature: mail since: 0.9.1
   bool stalwart_active = 5;
+  // feature: mail since: 0.9.1
   bool nginx_active = 6;
+  // feature: mail since: 0.9.1
   string last_push_error = 7;
 }
 
 message MailServer {
+  // feature: mail since: 0.9.1
   string name = 1;
+  // feature: mail since: 0.9.1
   int64 generation = 2;
+  // feature: mail since: 0.9.1
   string spec_json = 3;
+  // feature: mail since: 0.9.1
   MailServerStatus status = 4;
+  // feature: mail since: 0.9.1
   google.protobuf.Timestamp created_at = 5;
+  // feature: mail since: 0.9.1
   google.protobuf.Timestamp updated_at = 6;
 }
 
 message PlanMailRequest {
+  // feature: mail since: 0.9.1
   string name = 1;
+  // feature: mail since: 0.9.1
   string spec_json = 2;
 }
 message PlanMailResponse {
+  // feature: mail since: 0.9.1
   ApplyAction action = 1;
+  // feature: mail since: 0.9.1
   repeated string changed_fields = 2;
+  // feature: mail since: 0.9.1
   repeated string errors = 3;
+  // feature: mail since: 0.9.1
   repeated string warnings = 4;
+  // feature: mail since: 0.9.1
   string nix_fragment = 5;
+  // feature: mail since: 0.9.1
   bool admin_secret_set = 6;
 }
 
 message CreateMailServerRequest {
+  // feature: mail since: 0.9.1
   string name = 1;
+  // feature: mail since: 0.9.1
   string spec_json = 2;
   // Optional: write the admin secret in the same call. Empty leaves an
   // existing secret alone; create fails when none has been set yet.
+  // feature: mail since: 0.9.1
   bytes admin_secret = 3;
 }
 message CreateMailServerResponse {
+  // feature: mail since: 0.9.1
   bool success = 1;
+  // feature: mail since: 0.9.1
   MailServer server = 2;
+  // feature: mail since: 0.9.1
   ApplyAction action = 3;
+  // feature: mail since: 0.9.1
   repeated string changed_fields = 4;
 }
+// feature: mail since: 0.9.1
 message GetMailServerRequest { string name = 1; }
+// feature: mail since: 0.9.1
 message GetMailServerResponse { MailServer server = 1; }
 message ListMailServersRequest {}
+// feature: mail since: 0.9.1
 message ListMailServersResponse { repeated MailServer servers = 1; }
+// feature: mail since: 0.9.1
 message DeleteMailServerRequest { string name = 1; }
+// feature: mail since: 0.9.1
 message DeleteMailServerResponse { bool success = 1; }
 
 message SetMailAdminSecretRequest {
+  // feature: mail since: 0.9.1
   string name = 1; // MailServer name
+  // feature: mail since: 0.9.1
   bytes content = 2;
 }
 message SetMailAdminSecretResponse {
+  // feature: mail since: 0.9.1
   bool success = 1;
+  // feature: mail since: 0.9.1
   string node = 2;
 }
 

@@ -2,7 +2,7 @@
 
 use kcore_api::{
     parse_deprecations_toml, ApiInfoBuilder, ProductVersion, API_GENERATION, API_VERSION_V1,
-    FEATURE_CORE,
+    FEATURE_CORE, FEATURE_MAIL,
 };
 
 use crate::api_proto;
@@ -33,6 +33,7 @@ const CONTROLLER_KINDS: &[&str] = &[
     "IngressGateway",
     "IngressRoute",
     "WafPolicy",
+    "MailServer",
     "NodeVgpu",
     "Node",
 ];
@@ -54,11 +55,18 @@ pub fn build_api_info() -> api_proto::ApiInfo {
         api_generation: API_GENERATION,
         min_peer_version: builder.min_peer_version(),
         max_peer_version: builder.max_peer_version(),
-        features: vec![api_proto::ApiFeature {
-            id: FEATURE_CORE.to_string(),
-            since: "0.0.0".to_string(),
-            stability: "stable".to_string(),
-        }],
+        features: vec![
+            api_proto::ApiFeature {
+                id: FEATURE_CORE.to_string(),
+                since: "0.0.0".to_string(),
+                stability: "stable".to_string(),
+            },
+            api_proto::ApiFeature {
+                id: FEATURE_MAIL.to_string(),
+                since: "0.9.1".to_string(),
+                stability: "stable".to_string(),
+            },
+        ],
         deprecations: builder
             .deprecations
             .iter()
@@ -86,6 +94,8 @@ mod tests {
         let info = build_api_info();
         assert_eq!(info.api_generation, 1);
         assert_eq!(info.features[0].id, FEATURE_CORE);
+        assert!(info.features.iter().any(|f| f.id == FEATURE_MAIL));
         assert!(info.kinds.iter().any(|k| k.kind == "VM"));
+        assert!(info.kinds.iter().any(|k| k.kind == "MailServer"));
     }
 }
