@@ -2,10 +2,15 @@ syntax = "proto3";
 
 package kcore.network.v1;
 
+import "api.proto";
+
 // NetworkProvisioner is the automation API for PowerDNS and Kea.
 // One process can serve several L3 networks. Each network has its own subnet,
 // interface, pool, and DNS zone. The home deployment starts with one.
 service NetworkProvisioner {
+  // API compatibility identity. See docs/api-compatibility.md.
+  rpc GetApiInfo(kcore.api.GetApiInfoRequest) returns (kcore.api.ApiInfo);
+
   rpc PutNetwork(PutNetworkRequest) returns (Network);
   rpc GetNetwork(GetNetworkRequest) returns (Network);
   rpc ListNetworks(ListNetworksRequest) returns (ListNetworksResponse);
@@ -39,6 +44,9 @@ message Network {
   uint32 valid_lifetime = 9;
   string next_server = 10;
   string boot_file_name = 11;
+  // Empty means Kea owns DHCP. A non-empty value keeps this network in the
+  // catalog and DNS while preventing Kea from serving it.
+  string dhcp_owner = 12;
 }
 
 message AddressPool {
@@ -75,6 +83,8 @@ message Reservation {
   string hostname = 4;
   string comment = 5;
   bool static_lease = 6;
+  // Render this MAC as a Kea DROP-class reservation. No IP address is needed.
+  bool ignored = 7;
 }
 
 message ListReservationsRequest {

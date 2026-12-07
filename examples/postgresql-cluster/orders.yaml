@@ -1,3 +1,4 @@
+apiVersion: kcore.io/v1
 # A PostgreSQL cluster: one primary and two streaming standbys on three
 # kcoreOS nodes. Each node also runs an etcd voter; Patroni uses etcd to elect
 # the leader and fails over without the controller.

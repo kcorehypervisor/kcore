@@ -7,7 +7,9 @@ edition = "2021"
 autoexamples = false
 
 [dependencies]
+kcore-api = { path = "../kcore-api" }
 kcore-postgresql = { path = "../kcore-postgresql" }
+kcore-croit = { path = "../kcore-croit" }
 anyhow = "1.0.102"
 kcore-gpu = { path = "../kcore-gpu" }
 kcore-sanitize = { path = "../kcore-sanitize" }

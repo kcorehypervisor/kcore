@@ -40,6 +40,16 @@ export function setPendingToken(token: string) {
   pendingToken = token;
 }
 
+/** Product version this dashboard build speaks. Kept with VERSION in the kcore repo. */
+const API_CLIENT_VERSION = "0.9.1";
+
+const apiIdentity: Interceptor = (next) => async (req) => {
+  req.header.set("kcore-client-name", "dashboard");
+  req.header.set("kcore-client-version", API_CLIENT_VERSION);
+  req.header.set("kcore-api-generation", "1");
+  return next(req);
+};
+
 const bearer: Interceptor = (next) => async (req) => {
   const token = tokenStore.get() || pendingToken;
   if (token) req.header.set("authorization", `Bearer ${token}`);
@@ -70,8 +80,8 @@ export function setTransport(unary: Transport, streaming: Transport = unary) {
 }
 
 setTransport(
-  createGrpcWebTransport({ baseUrl: origin, interceptors: [bearer], defaultTimeoutMs: REQUEST_TIMEOUT_MS }),
-  createGrpcWebTransport({ baseUrl: origin, interceptors: [bearer] }),
+  createGrpcWebTransport({ baseUrl: origin, interceptors: [apiIdentity, bearer], defaultTimeoutMs: REQUEST_TIMEOUT_MS }),
+  createGrpcWebTransport({ baseUrl: origin, interceptors: [apiIdentity, bearer] }),
 );
 
 export function errorMessage(error: unknown): string {

@@ -4,6 +4,7 @@ version = "0.9.1"
 edition = "2021"
 
 [dependencies]
+kcore-api = { path = "../kcore-api" }
 clap = { version = "4", features = ["derive"] }
 kcore-gpu = { path = "../kcore-gpu" }
 kcore-sanitize = { path = "../kcore-sanitize" }

@@ -104,7 +104,9 @@ The release packaging step produces:
 - `dist/kcoreos-$(VERSION)-x86_64-linux.iso` (release asset name; copied from the single ISO produced under `result-iso/iso/`)
 - `dist/kcore-$(VERSION)-crates.cdx.json` (CycloneDX SBOM of the Rust dependency graph)
 - `dist/kcore-$(VERSION)-iso-closure.cdx.json` and `.spdx.json` (the ISO's Nix closure, both formats)
-- `dist/kcore-$(VERSION)-release.json` (the version contract: commit, schema, tested OS pins, docs URL, Terraform provider coordinate)
+- `dist/kcore-$(VERSION)-release.json` (the version contract: commit, schema, `apiGeneration`, `minPeerVersion`, tested OS pins, docs URL, Terraform provider coordinate)
+- `dist/kcore-$(VERSION)-api.tar.gz` (`proto/` plus `api/deprecations.toml`)
+- `dist/kcore-$(VERSION)-api.binpb` (file descriptor set, when `protoc` is available)
 - `dist/SHA256SUMS` for all assets
 - `dist/SHA256SUMS.sigstore.json` from the publish step (absent under `--no-sign`)
 

@@ -1164,6 +1164,29 @@
                     <div class="timeline-dot planned"></div>
                     <div class="timeline-date planned">2027</div>
                     <div class="timeline-card">
+                        <h3><span class="card-icon planned">&#128279;</span> Formal API versioning contract</h3>
+                        <p>
+                            One protobuf generation, an n-2 skew window, machine-checked
+                            breaking changes, and fail-closed negotiation so mixed clients
+                            and nodes stop silently dropping fields.
+                        </p>
+                        <ul class="detail-list">
+                            <li>
+                                <span class="item-status"><span class="status-badge status-planned">Planned</span></span>
+                                <span><code>GetApiInfo</code>, call metadata, and warn-then-reject enforcement</span>
+                            </li>
+                            <li>
+                                <span class="item-status"><span class="status-badge status-planned">Planned</span></span>
+                                <span><code>buf breaking</code>, deprecation ledger, and <code>apiVersion: kcore.io/v1</code></span>
+                            </li>
+                        </ul>
+                    </div>
+                </div>
+
+                <div class="timeline-entry">
+                    <div class="timeline-dot planned"></div>
+                    <div class="timeline-date planned">2027</div>
+                    <div class="timeline-card">
                         <h3><span class="card-icon planned">&#128300;</span> Formal Verification &mdash; Next Iteration</h3>
                         <p>
                             Building on the four shipped phases (proptest, Kani, DB invariants, TLA+),
@@ -1262,7 +1285,7 @@
                     <ul>
                         <li>CSR approval flow (Kubernetes-style certificate signing requests)</li>
                         <li>Admission webhooks</li>
-                        <li>Formal API versioning contract</li>
+                        <li>Kubernetes-style API groups with conversion webhooks</li>
                     </ul>
                 </div>
             </div>

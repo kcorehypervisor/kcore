@@ -26,6 +26,7 @@ let
           inherit (pool) start end;
         }) network.pools;
         dhcp_enabled = network.dhcpEnabled;
+        dhcp_owner = network.dhcpOwner;
         valid_lifetime = network.validLifetime;
         next_server = network.nextServer;
         boot_file_name = network.bootFileName;
@@ -52,7 +53,11 @@ let
   # network-online.target alone is not enough here: lan10g can still be
   # operstate!=up (or missing its address) when Kea/pdns start after reboot.
   dhcpInterfaces = lib.unique (
-    lib.filter (iface: iface != "") (lib.mapAttrsToList (_: network: network.interface) cfg.networks)
+    lib.filter (iface: iface != "") (
+      lib.mapAttrsToList (
+        _: network: if network.dhcpEnabled && network.dhcpOwner == "" then network.interface else ""
+      ) cfg.networks
+    )
   );
   waitAddresses = lib.unique (
     lib.filter (addr: addr != "127.0.0.1" && addr != "::1" && addr != "") (
@@ -226,6 +231,12 @@ in
               default = true;
               description = "Serve DHCP for this network. Disabled networks stay in the catalog until an interface is attached.";
             };
+            dhcpOwner = lib.mkOption {
+              type = lib.types.str;
+              default = "";
+              example = "croit";
+              description = "External DHCP owner. A non-empty value keeps the network in DNS and the catalog but prevents Kea from serving it.";
+            };
             validLifetime = lib.mkOption {
               type = lib.types.ints.positive;
               default = 1800;
@@ -267,9 +278,13 @@ in
     ]
     ++ lib.mapAttrsToList (name: network: {
       assertion =
-        !network.dhcpEnabled
+        !(network.dhcpEnabled && network.dhcpOwner == "")
         || (network.interface != "" && network.pools != [ ] && network.dnsServers != [ ]);
       message = "network ${name} serves DHCP and needs an interface, a pool, and DNS servers";
+    }) cfg.networks
+    ++ lib.mapAttrsToList (name: network: {
+      assertion = !(network.dhcpEnabled && network.dhcpOwner != "");
+      message = "network ${name} cannot enable Kea DHCP while ${network.dhcpOwner} owns DHCP";
     }) cfg.networks;
 
     environment.etc."kcore-provisioning/seed.json".text = seedJson;

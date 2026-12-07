@@ -1,3 +1,4 @@
+apiVersion: kcore.io/v1
 kind: DiskLayout
 metadata:
   name: data-pool

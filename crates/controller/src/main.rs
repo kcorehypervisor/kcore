@@ -6,6 +6,8 @@
     clippy::too_many_arguments
 )]
 
+mod api_info;
+mod api_version_ix;
 mod auth;
 mod canary;
 mod ceph_cli;
@@ -63,6 +65,7 @@ mod object_store_reconciler;
 mod object_store_spec;
 mod path_safety;
 mod pci;
+mod permissions;
 mod pki;
 mod postgresql_cluster_engine;
 mod postgresql_cluster_pki;
@@ -121,6 +124,11 @@ fn install_fips_crypto_provider() {
     provider
         .install_default()
         .expect("failed to install FIPS crypto provider");
+}
+
+pub mod api_proto {
+    #![allow(clippy::result_large_err, clippy::double_must_use)]
+    tonic::include_proto!("kcore.api");
 }
 
 pub mod controller_proto {
@@ -502,8 +510,11 @@ async fn main() -> anyhow::Result<()> {
         );
         let auth_svc = InterceptedService::new(
             InterceptedService::new(
-                controller_proto::auth_server::AuthServer::new(auth_service.clone()),
-                pki::revocation::interceptor(revocation.clone()),
+                InterceptedService::new(
+                    controller_proto::auth_server::AuthServer::new(auth_service.clone()),
+                    pki::revocation::interceptor(revocation.clone()),
+                ),
+                api_version_ix::interceptor(),
             ),
             limiter.interceptor(),
         );
@@ -512,22 +523,28 @@ async fn main() -> anyhow::Result<()> {
             .max_encoding_message_size(40 * 1024 * 1024);
         let controller_svc = InterceptedService::new(
             InterceptedService::new(
-                controller_server,
-                pki::revocation::interceptor(revocation.clone()),
+                InterceptedService::new(
+                    controller_server,
+                    pki::revocation::interceptor(revocation.clone()),
+                ),
+                api_version_ix::interceptor(),
             ),
             limiter.interceptor(),
         );
 
         let admin_svc = InterceptedService::new(
-            controller_proto::controller_admin_server::ControllerAdminServer::with_interceptor(
-                grpc::ControllerAdminService::new(
-                    database.clone(),
-                    cfg.replication.clone(),
-                    addr.port(),
-                    bootstrap_kctl,
-                    cfg.tls.is_some(),
+            InterceptedService::new(
+                controller_proto::controller_admin_server::ControllerAdminServer::with_interceptor(
+                    grpc::ControllerAdminService::new(
+                        database.clone(),
+                        cfg.replication.clone(),
+                        addr.port(),
+                        bootstrap_kctl,
+                        cfg.tls.is_some(),
+                    ),
+                    pki::revocation::interceptor(revocation.clone()),
                 ),
-                pki::revocation::interceptor(revocation.clone()),
+                api_version_ix::interceptor(),
             ),
             limiter.interceptor(),
         );

@@ -1,7 +1,7 @@
 import type { Row } from "./rows";
 import { isObjectArray, label, looksLikeDate } from "./format";
 
-export type Kind = "text" | "status" | "bool" | "number" | "bytes" | "date" | "id" | "nested" | "list";
+export type Kind = "text" | "status" | "bool" | "number" | "bytes" | "date" | "id" | "nested" | "list" | "url";
 
 export type Column = {
   key: string;
@@ -127,8 +127,11 @@ export const PRESETS: Record<string, Column[]> = {
   "storage-classes": [col("name"), col("nodes", "number")],
   ceph: [
     col("name"),
+    col("mode"),
+    col("provider"),
     col("phase", "status"),
     col("health_status", "status", { label: "Ceph health" }),
+    col("ui_url", "url", { label: "Storage UI" }),
     col("osds", "text", { label: "OSDs" }),
     col("flags", "list"),
     col("health_message", "text", { label: "Health", hidden: true }),
@@ -366,6 +369,7 @@ function infer(key: string, rows: Row[]): Column {
   else if (statusKey(key)) kind = "status";
   else if (key === "id" || key === "serial") kind = "id";
   else if (typeof sample === "string" && looksLikeDate(sample)) kind = "date";
+  else if (key === "url" || key.endsWith("_url")) kind = "url";
   else if (typeof sample === "number" && key.endsWith("_bytes")) kind = "bytes";
   else if (typeof sample === "number") kind = "number";
   return col(key, kind);

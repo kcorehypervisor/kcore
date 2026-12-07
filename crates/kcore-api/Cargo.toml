@@ -1,0 +1,17 @@
+[package]
+name = "kcore-api"
+version = "0.9.1"
+edition = "2021"
+description = "API compatibility contract: version window, call metadata, deprecation ledger types."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tonic = { version = "0.12", default-features = false, features = ["transport"] }
+http = "1"
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

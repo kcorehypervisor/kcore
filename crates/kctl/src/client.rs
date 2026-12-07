@@ -37,6 +37,34 @@ pub mod node_proto {
     tonic::include_proto!("kcore.node");
 }
 
+fn kctl_identity() -> kcore_api::ClientIdentity {
+    let version = kcore_api::ProductVersion::parse(env!("CARGO_PKG_VERSION"))
+        .unwrap_or_else(|_| kcore_api::ProductVersion::new(0, 9, 1));
+    kcore_api::ClientIdentity::new("kctl", version)
+}
+
+fn with_client_metadata(channel: Channel) -> Channel {
+    // Metadata is stamped per-RPC via interceptors on the generated clients.
+    channel
+}
+
+pub fn stamp_request<T>(mut request: tonic::Request<T>) -> tonic::Request<T> {
+    kctl_identity().insert_into(request.metadata_mut());
+    // Surface deprecation trailers once per process when present on responses
+    // is handled by callers that inspect trailing metadata.
+    request
+}
+
+pub fn note_deprecated_trailer(metadata: &tonic::metadata::MetadataMap) {
+    if let Some(value) = metadata.get(kcore_api::META_DEPRECATED) {
+        if let Ok(text) = value.to_str() {
+            if kcore_api::take_deprecation_warning() {
+                eprintln!("warning: deprecated API: {text}");
+            }
+        }
+    }
+}
+
 /// Resolve TLS PEM material from `ConnectionInfo`. Prefers already-decoded inline
 /// PEM (`*_pem` fields). Falls back to reading from file paths (`ca`/`cert`/`key`).
 /// Returns `(ca_pem, client_cert_pem, client_key_pem)`.
@@ -307,26 +335,39 @@ fn endpoint_host(address: &str) -> Option<&str> {
         .or(Some(address))
 }
 
+pub type MetaChannel =
+    tonic::service::interceptor::InterceptedService<Channel, kcore_api::ClientMetadataInterceptor>;
+
+fn intercepted(channel: Channel) -> MetaChannel {
+    tonic::service::interceptor::InterceptedService::new(
+        channel,
+        kcore_api::ClientMetadataInterceptor::new(kctl_identity()),
+    )
+}
+
 pub async fn auth_client(
     info: &ConnectionInfo,
-) -> Result<controller_proto::auth_client::AuthClient<Channel>> {
+) -> Result<controller_proto::auth_client::AuthClient<MetaChannel>> {
     let channel = connect_with_timeout(info, DEFAULT_RPC_TIMEOUT).await?;
-    Ok(controller_proto::auth_client::AuthClient::new(channel))
+    Ok(controller_proto::auth_client::AuthClient::new(intercepted(
+        channel,
+    )))
 }
 
 pub async fn controller_client(
     info: &ConnectionInfo,
-) -> Result<controller_proto::controller_client::ControllerClient<Channel>> {
+) -> Result<controller_proto::controller_client::ControllerClient<MetaChannel>> {
     controller_client_with_timeout(info, DEFAULT_RPC_TIMEOUT).await
 }
 
 pub async fn controller_client_with_timeout(
     info: &ConnectionInfo,
     request_timeout: std::time::Duration,
-) -> Result<controller_proto::controller_client::ControllerClient<Channel>> {
+) -> Result<controller_proto::controller_client::ControllerClient<MetaChannel>> {
     let channel = connect_with_timeout(info, request_timeout).await?;
+    let _ = with_client_metadata(channel.clone());
     Ok(
-        controller_proto::controller_client::ControllerClient::new(channel)
+        controller_proto::controller_client::ControllerClient::new(intercepted(channel))
             .max_decoding_message_size(40 * 1024 * 1024)
             .max_encoding_message_size(40 * 1024 * 1024),
     )
@@ -334,27 +375,29 @@ pub async fn controller_client_with_timeout(
 
 pub async fn controller_admin_client(
     info: &ConnectionInfo,
-) -> Result<controller_proto::controller_admin_client::ControllerAdminClient<Channel>> {
+) -> Result<controller_proto::controller_admin_client::ControllerAdminClient<MetaChannel>> {
     let channel = connect(info).await?;
-    Ok(controller_proto::controller_admin_client::ControllerAdminClient::new(channel))
+    Ok(controller_proto::controller_admin_client::ControllerAdminClient::new(intercepted(channel)))
 }
 
 pub async fn node_compute_client(
     info: &ConnectionInfo,
-) -> Result<node_proto::node_compute_client::NodeComputeClient<Channel>> {
+) -> Result<node_proto::node_compute_client::NodeComputeClient<MetaChannel>> {
     let channel = connect(info).await?;
     Ok(node_proto::node_compute_client::NodeComputeClient::new(
-        channel,
+        intercepted(channel),
     ))
 }
 
 pub async fn node_admin_client(
     info: &ConnectionInfo,
-) -> Result<node_proto::node_admin_client::NodeAdminClient<Channel>> {
+) -> Result<node_proto::node_admin_client::NodeAdminClient<MetaChannel>> {
     let channel = connect(info).await?;
-    Ok(node_proto::node_admin_client::NodeAdminClient::new(channel)
-        .max_encoding_message_size(1024 * 1024 * 1024)
-        .max_decoding_message_size(1024 * 1024 * 1024))
+    Ok(
+        node_proto::node_admin_client::NodeAdminClient::new(intercepted(channel))
+            .max_encoding_message_size(1024 * 1024 * 1024)
+            .max_decoding_message_size(1024 * 1024 * 1024),
+    )
 }
 
 pub mod vault_install_proto {
@@ -364,25 +407,26 @@ pub mod vault_install_proto {
 pub async fn vault_install_client(
     info: &ConnectionInfo,
 ) -> Result<vault_install_proto::vault_install_client::VaultInstallClient<Channel>> {
+    // Vault install is outside the contract until that repo implements GetApiInfo.
     let channel = connect(info).await?;
     Ok(vault_install_proto::vault_install_client::VaultInstallClient::new(channel))
 }
 
 pub async fn node_storage_client(
     info: &ConnectionInfo,
-) -> Result<node_proto::node_storage_client::NodeStorageClient<Channel>> {
+) -> Result<node_proto::node_storage_client::NodeStorageClient<MetaChannel>> {
     let channel = connect(info).await?;
     Ok(node_proto::node_storage_client::NodeStorageClient::new(
-        channel,
+        intercepted(channel),
     ))
 }
 
 pub async fn node_container_client(
     info: &ConnectionInfo,
-) -> Result<node_proto::node_container_client::NodeContainerClient<Channel>> {
+) -> Result<node_proto::node_container_client::NodeContainerClient<MetaChannel>> {
     let channel = connect(info).await?;
     Ok(node_proto::node_container_client::NodeContainerClient::new(
-        channel,
+        intercepted(channel),
     ))
 }
 

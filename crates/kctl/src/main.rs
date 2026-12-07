@@ -9,9 +9,15 @@ mod apply_summary;
 mod client;
 mod commands;
 mod config;
+mod features;
 mod output;
 mod path_safety;
 mod pki;
+
+pub mod api_proto {
+    #![allow(clippy::result_large_err, clippy::double_must_use)]
+    tonic::include_proto!("kcore.api");
+}
 
 use std::path::PathBuf;
 use std::process;
@@ -342,7 +348,14 @@ enum Command {
         file: String,
     },
     /// Show version
-    Version,
+    Version {
+        /// Also query the controller GetApiInfo
+        #[arg(long)]
+        server: bool,
+    },
+    /// Print controller API features, deprecations, and kinds
+    #[command(name = "api-info")]
+    ApiInfo,
     /// Attach to a VM serial console (Ctrl-] to detach)
     Console {
         /// VM name or id
@@ -815,6 +828,9 @@ enum CreateResource {
         /// Host-side LUKS over RBD (E2); DEK wrapped by cluster master key
         #[arg(long)]
         encrypt: bool,
+        /// CephCluster name when more than one cluster exists. Empty picks a healthy one.
+        #[arg(long = "ceph-cluster")]
+        ceph_cluster: Option<String>,
     },
     /// Create a crash-consistent snapshot of a volume
     VolumeSnapshot {
@@ -2135,6 +2151,22 @@ enum OperatorAction {
         #[arg(long)]
         role: OperatorRoleArg,
     },
+    /// Grant a scoped storage or Ceph permission
+    Grant {
+        name: String,
+        #[arg(long)]
+        permission: String,
+        #[arg(long, default_value = "")]
+        scope: String,
+    },
+    /// Revoke a scoped storage or Ceph permission
+    Revoke {
+        name: String,
+        #[arg(long)]
+        permission: String,
+        #[arg(long, default_value = "")]
+        scope: String,
+    },
     /// Set the dashboard password and end the operator's web sessions.
     /// Prompts without echo on a terminal, otherwise reads one line from stdin.
     #[command(name = "set-password")]
@@ -3008,6 +3040,7 @@ async fn main() {
                     vm,
                     from_snapshot,
                     encrypt,
+                    ceph_cluster,
                 },
         } => {
             let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
@@ -3021,6 +3054,7 @@ async fn main() {
                 vm.clone(),
                 from_snapshot.clone(),
                 *encrypt,
+                ceph_cluster.as_deref(),
             )
             .await
         }
@@ -4839,6 +4873,28 @@ async fn main() {
             commands::operator::revoke_role(&info, name, *role).await
         }
         Command::Operator {
+            action:
+                OperatorAction::Grant {
+                    name,
+                    permission,
+                    scope,
+                },
+        } => {
+            let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+            commands::operator::grant_permission(&info, name, permission, scope).await
+        }
+        Command::Operator {
+            action:
+                OperatorAction::Revoke {
+                    name,
+                    permission,
+                    scope,
+                },
+        } => {
+            let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+            commands::operator::revoke_permission(&info, name, permission, scope).await
+        }
+        Command::Operator {
             action: OperatorAction::SetPassword { name },
         } => {
             let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
@@ -5191,8 +5247,73 @@ async fn main() {
             }
         }
 
-        Command::Version => {
+        Command::Version { server } => {
             println!("kctl {VERSION}");
+            if *server {
+                let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+                let mut client = client::controller_client(&info)
+                    .await
+                    .unwrap_or_else(|e| fatal(&e.to_string()));
+                let resp = client
+                    .get_api_info(api_proto::GetApiInfoRequest {})
+                    .await
+                    .unwrap_or_else(|e| fatal(&e.to_string()))
+                    .into_inner();
+                let client_ver = kcore_api::ProductVersion::parse(VERSION)
+                    .unwrap_or_else(|_| kcore_api::ProductVersion::new(0, 9, 1));
+                let server_ver = kcore_api::ProductVersion::parse(&resp.product_version)
+                    .unwrap_or_else(|_| kcore_api::ProductVersion::new(0, 0, 0));
+                let in_window = kcore_api::in_window(server_ver, client_ver);
+                println!("server {}", resp.product_version);
+                println!("api-generation {}", resp.api_generation);
+                println!(
+                    "peer-window {} .. {}",
+                    resp.min_peer_version, resp.max_peer_version
+                );
+                println!(
+                    "this-client {}",
+                    if in_window {
+                        "in-window"
+                    } else {
+                        "OUT-OF-WINDOW"
+                    }
+                );
+            }
+            Ok(())
+        }
+        Command::ApiInfo => {
+            let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+            let mut client = client::controller_client(&info)
+                .await
+                .unwrap_or_else(|e| fatal(&e.to_string()));
+            let resp = client
+                .get_api_info(api_proto::GetApiInfoRequest {})
+                .await
+                .unwrap_or_else(|e| fatal(&e.to_string()))
+                .into_inner();
+            println!("productVersion: {}", resp.product_version);
+            println!("apiGeneration: {}", resp.api_generation);
+            println!("minPeerVersion: {}", resp.min_peer_version);
+            println!("maxPeerVersion: {}", resp.max_peer_version);
+            println!("features:");
+            for f in &resp.features {
+                println!("  - {} (since {}, {})", f.id, f.since, f.stability);
+            }
+            println!("deprecations:");
+            for d in &resp.deprecations {
+                if d.permanent {
+                    println!("  - {} -> {} (permanent)", d.symbol, d.replacement);
+                } else {
+                    println!(
+                        "  - {} -> {} (removed-in {})",
+                        d.symbol, d.replacement, d.removed_in
+                    );
+                }
+            }
+            println!("kinds:");
+            for k in &resp.kinds {
+                println!("  - {} [{}]", k.kind, k.api_versions.join(", "));
+            }
             Ok(())
         }
         Command::Console { name } => {

@@ -5,9 +5,14 @@ package kcore.controller;
 option go_package = "github.com/kcore/kcore/api/controller";
 
 import "google/protobuf/timestamp.proto";
+import "api.proto";
 
 // Controller service - orchestrates VMs across nodes
 service Controller {
+  // API compatibility identity. Exempt from the version interceptor.
+  // See docs/api-compatibility.md.
+  rpc GetApiInfo(kcore.api.GetApiInfoRequest) returns (kcore.api.ApiInfo);
+
   // Node registration and heartbeat
   rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
@@ -113,7 +118,9 @@ service Controller {
   // DEPRECATED: ships a controller-generated private key over the wire. Use
   // SignNodeCsr, which keeps the node private key on the node. Kept so older
   // node-agents keep renewing until they are upgraded.
-  rpc RenewNodeCert(RenewNodeCertRequest) returns (RenewNodeCertResponse);
+  rpc RenewNodeCert(RenewNodeCertRequest) returns (RenewNodeCertResponse) {
+    option deprecated = true;
+  }
   // Bootstrap a node cert/key pair signed by controller sub-CA for fresh installs.
   rpc IssueNodeBootstrapCert(IssueNodeBootstrapCertRequest) returns (IssueNodeBootstrapCertResponse);
   rpc RotateSubCa(RotateSubCaRequest) returns (RotateSubCaResponse);
@@ -322,6 +329,9 @@ service Controller {
   rpc GetOperator(GetOperatorRequest) returns (GetOperatorResponse);
   rpc GrantOperatorRole(GrantOperatorRoleRequest) returns (GrantOperatorRoleResponse);
   rpc RevokeOperatorRole(RevokeOperatorRoleRequest) returns (RevokeOperatorRoleResponse);
+  rpc GrantOperatorPermission(GrantOperatorPermissionRequest) returns (GrantOperatorPermissionResponse);
+  rpc RevokeOperatorPermission(RevokeOperatorPermissionRequest) returns (RevokeOperatorPermissionResponse);
+  rpc ListOperatorGrants(ListOperatorGrantsRequest) returns (ListOperatorGrantsResponse);
   rpc IssueOperatorCert(IssueOperatorCertRequest) returns (IssueOperatorCertResponse);
   
   // Kubernetes cluster lifecycle
@@ -1431,6 +1441,8 @@ message WhoAmIResponse {
   bool password_set = 6;
   string token_id = 7;
   google.protobuf.Timestamp expires_at = 8;
+  // Effective permission names after expanding role bundles and direct grants.
+  repeated string permissions = 9;
 }
 
 message ChangePasswordRequest {
@@ -2015,8 +2027,8 @@ message AccessControlEntry {
   string required_operator_role = 3;
 }
 
-// Operator RBAC roles (flat cluster-wide).
-// Lattice: read-only < vm-admin < cluster-admin.
+// Operator RBAC roles (flat cluster-wide built-in permission bundles).
+// Lattice: read-only < backup-operator < vm-admin < cluster-admin.
 enum OperatorRoleKind {
   OPERATOR_ROLE_KIND_UNSPECIFIED = 0;
   OPERATOR_ROLE_KIND_READ_ONLY = 1;
@@ -2079,6 +2091,41 @@ message RevokeOperatorRoleRequest {
 
 message RevokeOperatorRoleResponse {
   Operator operator = 1;
+}
+
+message OperatorGrant {
+  string operator_name = 1;
+  string permission = 2;
+  // Empty is cluster-wide; otherwise ceph:<name> or ceph:<name>/pool:<pool>.
+  string scope = 3;
+}
+
+message GrantOperatorPermissionRequest {
+  string operator_name = 1;
+  string permission = 2;
+  string scope = 3;
+}
+
+message GrantOperatorPermissionResponse {
+  OperatorGrant grant = 1;
+}
+
+message RevokeOperatorPermissionRequest {
+  string operator_name = 1;
+  string permission = 2;
+  string scope = 3;
+}
+
+message RevokeOperatorPermissionResponse {
+  bool revoked = 1;
+}
+
+message ListOperatorGrantsRequest {
+  string operator_name = 1;
+}
+
+message ListOperatorGrantsResponse {
+  repeated OperatorGrant grants = 1;
 }
 
 message IssueOperatorCertRequest {
@@ -2272,6 +2319,8 @@ message VolumeInfo {
   // Soft IOPS / bytes-per-second caps (0 = unset).
   int64 qos_iops = 23;
   int64 qos_bps = 24;
+  // CephCluster that owns this volume's pool. Empty for legacy rows.
+  string ceph_cluster = 25;
 }
 
 message CreateVolumeRequest {
@@ -2292,6 +2341,8 @@ message CreateVolumeRequest {
   string rbd_namespace = 10;
   int64 qos_iops = 11;
   int64 qos_bps = 12;
+  // Optional CephCluster name. Empty picks any healthy cluster (managed or external).
+  string ceph_cluster = 13;
 }
 
 message CreateVolumeResponse {
@@ -3173,6 +3224,15 @@ message CephRecoverySpec {
   int32 nearfull_ratio_bp = 5;
 }
 
+message CephExternalCroitSpec {
+  // croit REST API base, normally https://croit-mgmt/api.
+  string api_url = 1;
+  // File on the controller host containing only the bearer API token.
+  string token_file = 2;
+  // read or write. Write may create the pool and client key.
+  string access = 3;
+}
+
 message CephExternalSpec {
   // Comma-separated mon_host list.
   string mon_hosts = 1;
@@ -3180,6 +3240,15 @@ message CephExternalSpec {
   // client.xxx keyring body (cephx). Never returned on get after create.
   string client_keyring = 3;
   string client_name = 4;
+  // Optional external mode label retained for manifest compatibility.
+  string mode = 5;
+  // generic (default) or croit.
+  string provider = 6;
+  // Operator-facing storage UI.
+  string ui_url = 7;
+  // Optional node ids that receive the client config; empty means all clients.
+  repeated string clients = 8;
+  CephExternalCroitSpec croit = 9;
 }
 
 message CephClusterSpec {

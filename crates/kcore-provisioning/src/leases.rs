@@ -125,6 +125,7 @@ mod tests {
                     end: "192.168.40.199".into(),
                 }],
                 dhcp_enabled: true,
+                dhcp_owner: String::new(),
                 valid_lifetime: 1800,
                 next_server: String::new(),
                 boot_file_name: String::new(),
@@ -139,6 +140,7 @@ mod tests {
                 hostname: "node-107".into(),
                 comment: String::new(),
                 static_lease: true,
+                ignored: false,
             }],
         }
     }

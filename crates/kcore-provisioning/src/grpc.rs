@@ -127,6 +127,29 @@ pub async fn serve(service: Service, addrs: Vec<SocketAddr>) -> anyhow::Result<(
 
 #[tonic::async_trait]
 impl NetworkProvisioner for Service {
+    async fn get_api_info(
+        &self,
+        request: Request<crate::api_proto::GetApiInfoRequest>,
+    ) -> Result<Response<crate::api_proto::ApiInfo>, RpcStatus> {
+        let _ = request;
+        let version = kcore_api::ProductVersion::parse(env!("CARGO_PKG_VERSION"))
+            .unwrap_or_else(|_| kcore_api::ProductVersion::new(0, 5, 0));
+        let builder = kcore_api::ApiInfoBuilder::new(version);
+        Ok(Response::new(crate::api_proto::ApiInfo {
+            product_version: version.to_string(),
+            api_generation: kcore_api::API_GENERATION,
+            min_peer_version: builder.min_peer_version(),
+            max_peer_version: builder.max_peer_version(),
+            features: vec![crate::api_proto::ApiFeature {
+                id: kcore_api::FEATURE_CORE.to_string(),
+                since: "0.0.0".to_string(),
+                stability: "stable".to_string(),
+            }],
+            deprecations: Vec::new(),
+            kinds: Vec::new(),
+        }))
+    }
+
     async fn put_network(
         &self,
         request: Request<PutNetworkRequest>,
@@ -439,6 +462,7 @@ fn network_from_proto(proto: &ProtoNetwork) -> Result<Network, RpcStatus> {
             })
             .collect(),
         dhcp_enabled: proto.dhcp_enabled,
+        dhcp_owner: proto.dhcp_owner.clone(),
         valid_lifetime: if proto.valid_lifetime == 0 {
             1800
         } else {
@@ -466,6 +490,7 @@ fn network_to_proto(network: &Network) -> ProtoNetwork {
             })
             .collect(),
         dhcp_enabled: network.dhcp_enabled,
+        dhcp_owner: network.dhcp_owner.clone(),
         valid_lifetime: network.valid_lifetime,
         next_server: network.next_server.clone(),
         boot_file_name: network.boot_file_name.clone(),
@@ -482,6 +507,7 @@ fn reservation_from_proto(proto: &ProtoReservation) -> Result<Reservation, RpcSt
         hostname: proto.hostname.clone(),
         comment: proto.comment.clone(),
         static_lease: proto.static_lease,
+        ignored: proto.ignored,
     })
 }
 
@@ -493,6 +519,7 @@ fn reservation_to_proto(reservation: &Reservation) -> ProtoReservation {
         hostname: reservation.hostname.clone(),
         comment: reservation.comment.clone(),
         static_lease: reservation.static_lease,
+        ignored: reservation.ignored,
     }
 }
 

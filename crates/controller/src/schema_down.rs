@@ -477,6 +477,16 @@ ALTER TABLE nodes DROP COLUMN boot_id;",
     },
     SchemaDown {
         version: 83,
+        sql: "DROP TABLE IF EXISTS operator_grants;",
+        irreversible: false,
+    },
+    SchemaDown {
+        version: 84,
+        sql: "ALTER TABLE volumes DROP COLUMN ceph_cluster;",
+        irreversible: false,
+    },
+    SchemaDown {
+        version: 85,
         sql: crate::db::MAIL_TABLES_DOWN,
         irreversible: false,
     },

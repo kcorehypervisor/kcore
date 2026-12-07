@@ -115,11 +115,18 @@ fn subnet(catalog: &Catalog, network: &Network, id: i64) -> Value {
         .iter()
         .filter(|r| r.network == network.name)
         .map(|r| {
-            json!({
-                "hw-address": r.mac_address,
-                "ip-address": r.ip_address,
-                "hostname": r.hostname
-            })
+            if r.ignored {
+                json!({
+                    "hw-address": r.mac_address,
+                    "client-classes": ["DROP"]
+                })
+            } else {
+                json!({
+                    "hw-address": r.mac_address,
+                    "ip-address": r.ip_address,
+                    "hostname": r.hostname
+                })
+            }
         })
         .collect();
     let mut body = json!({
@@ -177,7 +184,7 @@ pub fn zone_plan(catalog: &Catalog) -> Vec<ZonePlan> {
         let Some(network) = catalog.network(&reservation.network) else {
             continue;
         };
-        if reservation.hostname.is_empty() {
+        if reservation.hostname.is_empty() || reservation.ip_address.is_empty() {
             continue;
         }
         let name = fqdn(&format!("{}.{}", reservation.hostname, network.domain));
@@ -475,5 +482,30 @@ mod tests {
         assert!(zone_plan(&catalog)
             .iter()
             .any(|z| z.name == "garage.home.arpa."));
+    }
+
+    #[test]
+    fn foreign_dhcp_owner_is_not_a_kea_subnet_but_keeps_dns() {
+        let mut catalog = sample_catalog();
+        catalog.networks[1].dhcp_enabled = false;
+        catalog.networks[1].dhcp_owner = "croit".into();
+        let value = kea_dhcp4(&catalog, "/tmp/leases", "/tmp/kea.sock");
+        assert_eq!(value["Dhcp4"]["subnet4"].as_array().unwrap().len(), 1);
+        assert!(zone_plan(&catalog)
+            .iter()
+            .any(|z| z.name == "garage.home.arpa."));
+    }
+
+    #[test]
+    fn ignored_mac_renders_as_drop_reservation_without_an_address() {
+        let mut catalog = sample_catalog();
+        catalog.reservations[0].ignored = true;
+        catalog.reservations[0].ip_address.clear();
+        let value = kea_dhcp4(&catalog, "/tmp/leases", "/tmp/kea.sock");
+        let reservation = &value["Dhcp4"]["subnet4"][0]["reservations"][0];
+        assert_eq!(reservation["hw-address"], "00:00:5e:00:53:21");
+        assert_eq!(reservation["client-classes"][0], "DROP");
+        assert!(reservation.get("ip-address").is_none());
+        assert!(reservation.get("hostname").is_none());
     }
 }

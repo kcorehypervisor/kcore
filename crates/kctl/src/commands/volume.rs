@@ -332,6 +332,7 @@ pub async fn create(
     vm: Option<String>,
     from_snapshot: Option<String>,
     encrypt: bool,
+    ceph_cluster: Option<&str>,
 ) -> Result<()> {
     if from_snapshot.as_ref().map(|s| s.is_empty()).unwrap_or(true) && size_bytes <= 0 {
         bail!("--size-bytes must be positive (unless --from-snapshot is set)");
@@ -351,6 +352,7 @@ pub async fn create(
             rbd_namespace: String::new(),
             qos_iops: 0,
             qos_bps: 0,
+            ceph_cluster: ceph_cluster.unwrap_or_default().to_string(),
         })
         .await?
         .into_inner();
@@ -623,7 +625,7 @@ pub async fn export(
 }
 
 async fn export_blocks(
-    client: &mut controller_proto::controller_client::ControllerClient<tonic::transport::Channel>,
+    client: &mut controller_proto::controller_client::ControllerClient<crate::client::MetaChannel>,
     lease_id: &str,
     extents: &[controller_proto::VolumeExtent],
     block_size: i32,
@@ -708,6 +710,7 @@ pub async fn import(
                 rbd_namespace: String::new(),
                 qos_iops: 0,
                 qos_bps: 0,
+                ceph_cluster: String::new(),
             })
             .await?
             .into_inner();

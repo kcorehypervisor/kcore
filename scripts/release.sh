@@ -189,6 +189,12 @@ cmd_dist() {
 	ceph_sha="$(sed -n 's/.*sha256 = "\([^"]*\)".*/\1/p' modules/kcore-ceph.nix | head -n 1)"
 	k8s_version="$(nix eval --raw .#nixosConfigurations.kcore-node.config.services.kcore.version >/dev/null 2>&1; nix eval --raw nixpkgs#kubernetes.version 2>/dev/null || true)"
 	kcore_rev="$(git rev-parse HEAD)"
+	# n-2 peer window for the API contract (docs/api-compatibility.md).
+	major="${VERSION%%.*}"
+	rest="${VERSION#*.}"
+	minor="${rest%%.*}"
+	min_minor=$((minor >= 2 ? minor - 2 : 0))
+	min_peer_version="${major}.${min_minor}.0"
 	# Community nodes fetch this git commit and compile it. A later private
 	# cache will serve prebuilt closures, the provisioner, and backup.
 	cat >"dist/kcore-${VERSION}-release.json" <<EOF
@@ -200,6 +206,8 @@ cmd_dist() {
   "schemaVersion": ${schema_version:-0},
   "previousSchemaVersion": ${min_reader:-0},
   "minCompatibleReader": ${min_reader:-0},
+  "apiGeneration": 1,
+  "minPeerVersion": "${min_peer_version}",
   "iso": "${ISO_NAME}",
   "kctl": [
     "${KCTL_LINUX_ARCHIVE}",
@@ -223,6 +231,14 @@ cmd_dist() {
 EOF
 	# Generated here, before SHA256SUMS, so the SBOMs are covered by the
 	# checksums file and therefore by the single signature over it.
+	echo "==> Packaging API descriptors..."
+	tar -czf "dist/kcore-${VERSION}-api.tar.gz" proto api/deprecations.toml
+	if command -v protoc >/dev/null 2>&1; then
+		protoc -I proto -o "dist/kcore-${VERSION}-api.binpb" \
+			proto/api.proto proto/controller.proto proto/node.proto \
+			proto/network_provisioner.proto proto/vault_install.proto \
+			|| echo "warning: protoc descriptor set failed" >&2
+	fi
 	echo "==> Generating SBOMs..."
 	nix develop --command bash ./scripts/sbom.sh all
 	for sbom in "${SBOM_FILES[@]}"; do
@@ -232,7 +248,7 @@ EOF
 	echo "==> Writing dist/SHA256SUMS..."
 	(
 		cd dist
-		sha256sum "${ISO_NAME}" "${KCTL_ARCHIVES[@]}" "${SBOM_FILES[@]}" "kcore-${VERSION}-release.json" >SHA256SUMS
+		sha256sum "${ISO_NAME}" "${KCTL_ARCHIVES[@]}" "${SBOM_FILES[@]}" "kcore-${VERSION}-release.json" "kcore-${VERSION}-api.tar.gz" $(ls kcore-${VERSION}-api.binpb 2>/dev/null || true) >SHA256SUMS
 	)
 	echo "==> dist layout:"
 	ls -lh dist/

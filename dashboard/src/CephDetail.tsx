@@ -92,8 +92,19 @@ function hourOf(value: unknown): string {
   return typeof value === "number" && value >= 0 && value <= 23 ? `${String(value).padStart(2, "0")}:00` : "";
 }
 
+function webUrl(value: unknown): string {
+  const raw = text(value);
+  return /^https?:\/\//i.test(raw) ? raw : "";
+}
+
 function CephClusterDetail({ detail }: { detail: Row }) {
   const spec = record(detail.spec);
+  const external = record(spec.external);
+  const croit = record(external.croit);
+  const isExternal = Object.keys(external).length > 0;
+  const provider = isExternal ? text(external.provider) || "generic" : "kcore";
+  const uiUrl = webUrl(external.ui_url) || webUrl(detail.dashboard_url);
+  const clients = Array.isArray(external.clients) ? (external.clients as unknown[]).map((client) => text(client)).filter(Boolean) : [];
   const status = record(detail.status);
   const recovery = record(spec.recovery);
   const health = cephHealth(status);
@@ -123,10 +134,62 @@ function CephClusterDetail({ detail }: { detail: Row }) {
       {text(status.health_message) ? <p className="muted">{sentence(text(status.health_message))}</p> : null}
       {operation ? <p className="banner warn">{sentence(operation)}</p> : null}
       {generation > observed && observed > 0 ? <p className="muted">Spec generation {generation} is not reconciled yet (observed {observed}).</p> : null}
+      {uiUrl ? (
+        <div className="buttons">
+          <a className="primary" href={uiUrl} target="_blank" rel="noopener noreferrer">
+            {provider === "croit" ? "Open croit" : "Open storage UI"}
+          </a>
+        </div>
+      ) : null}
 
-      <section className="card stack">
-        <h3>Cluster</h3>
-        <dl className="facts">
+      {isExternal ? (
+        <section className="card stack">
+          <h3>External cluster</h3>
+          <dl className="facts">
+            <Item name="Mode">External</Item>
+            <Item name="Provider">
+              <Value value={provider} />
+            </Item>
+            <Item name="Monitor hosts">
+              <Value value={external.mon_hosts} />
+            </Item>
+            <Item name="Pool">
+              <Value value={external.pool} />
+            </Item>
+            <Item name="Client name">
+              <Value value={external.client_name} />
+            </Item>
+            <Item name="Client nodes">
+              <Value value={clients} unset="all eligible nodes" />
+            </Item>
+            <Item name="Storage UI">
+              {uiUrl ? <a href={uiUrl} target="_blank" rel="noopener noreferrer">{uiUrl}</a> : <span className="muted">not configured</span>}
+            </Item>
+            {provider === "croit" ? (
+              <>
+                <Item name="croit API">
+                  <Value value={croit.api_url} />
+                </Item>
+                <Item name="croit access">
+                  <Value value={croit.access} unset="read" />
+                </Item>
+                <Item name="Token file">
+                  <Value value={croit.token_file} />
+                </Item>
+              </>
+            ) : null}
+            <Item name="Generation">
+              <Value value={generation ? `${generation} (observed ${observed})` : ""} />
+            </Item>
+            <Item name="Phase changed">
+              <When value={status.last_transition_at} />
+            </Item>
+          </dl>
+        </section>
+      ) : (
+        <section className="card stack">
+          <h3>Managed cluster</h3>
+          <dl className="facts">
           <Item name="FSID">
             <Value value={spec.fsid} unset="assigned at bootstrap" />
           </Item>
@@ -185,8 +248,9 @@ function CephClusterDetail({ detail }: { detail: Row }) {
           <Item name="Phase changed">
             <When value={status.last_transition_at} />
           </Item>
-        </dl>
-      </section>
+          </dl>
+        </section>
+      )}
 
       <section className="card stack">
         <h3>Capacity</h3>
@@ -272,10 +336,23 @@ function CephClusterDetail({ detail }: { detail: Row }) {
         ) : null}
       </section>
 
-      <section className="stack">
-        <h3>Members</h3>
-        {members.length ? <DataTable rows={members} columns={MEMBER_COLUMNS} shown={shown(MEMBER_COLUMNS, members)} /> : <p className="muted">No members in the spec.</p>}
-      </section>
+      {isExternal ? (
+        <section className="card stack">
+          <h3>Clients</h3>
+          <p>{clients.length ? clients.join(", ") : "All eligible kcore nodes receive the external Ceph client configuration."}</p>
+        </section>
+      ) : (
+        <>
+          <section className="card stack">
+            <h3>Clients</h3>
+            <p>Cluster members and eligible workload nodes use the managed Ceph client configuration.</p>
+          </section>
+          <section className="stack">
+            <h3>Members</h3>
+            {members.length ? <DataTable rows={members} columns={MEMBER_COLUMNS} shown={shown(MEMBER_COLUMNS, members)} /> : <p className="muted">No members in the spec.</p>}
+          </section>
+        </>
+      )}
 
       <section className="stack">
         <h3>Uses this cluster</h3>

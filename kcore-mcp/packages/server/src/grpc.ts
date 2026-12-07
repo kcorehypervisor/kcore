@@ -45,6 +45,8 @@ function services(): Loaded {
   const dir = protoDir();
   const definition = protoLoader.loadSync(
     [
+      // api.proto is imported by controller/node for GetApiInfo.
+      join(dir, "api.proto"),
       join(dir, "controller.proto"),
       join(dir, "node.proto"),
       join(dir, "provisioning.proto"),
@@ -122,6 +124,25 @@ export async function callController(options: ConnectionOptions, method: string,
   return callApi("controller", undefined, options, method, request);
 }
 
+/** Refuse a controller that does not advertise `core`. A pre-contract server
+ *  (no GetApiInfo) is left alone until the reject release. */
+export async function requireAdvertisedFeatures(options: ConnectionOptions, required: string[]): Promise<void> {
+  let info: { features?: { id?: string }[] };
+  try {
+    info = (await callController(options, "getApiInfo", {})) as { features?: { id?: string }[] };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    if (/unimplemented|no getApiInfo method|12 UNIMPLEMENTED/i.test(detail)) return;
+    throw error;
+  }
+  const advertised = new Set((info.features ?? []).map((feature) => feature.id).filter((id): id is string => Boolean(id)));
+  for (const id of required) {
+    if (!advertised.has(id)) {
+      throw new InputError(`controller does not advertise feature ${id}`);
+    }
+  }
+}
+
 export async function callNode(address: string, options: ConnectionOptions, method: string, request: Record<string, unknown>): Promise<unknown> {
   return callApi("node-admin", address, options, method, request);
 }
@@ -165,6 +186,10 @@ function callService(
   const deadline = new Date(Date.now() + conn.timeoutMs);
   const metadata = new grpc.Metadata();
   if (conn.authorization) metadata.set("authorization", conn.authorization);
+  // Vault and the bare-metal provisioner ignore these until they serve GetApiInfo.
+  metadata.set("kcore-client-name", "mcp");
+  metadata.set("kcore-client-version", "0.9.1");
+  metadata.set("kcore-api-generation", "1");
   return new Promise((resolve, reject) => {
     (fn as (
       req: unknown,

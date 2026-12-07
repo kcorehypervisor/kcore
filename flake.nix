@@ -321,7 +321,7 @@
             # The MCP server loads its own proto copies at run time; a stale
             # copy silently drops new fields such as KubernetesClusterSpec.version.
             mcp-protos-in-sync = pkgs.runCommand "mcp-protos-in-sync" { } ''
-              for proto in controller node vault_install; do
+              for proto in api controller node vault_install; do
                 if ! cmp -s ${./proto}/$proto.proto ${./kcore-mcp/packages/server/proto}/$proto.proto; then
                   echo "kcore-mcp/packages/server/proto/$proto.proto is out of date; run kcore-mcp/scripts/sync-protos.sh" >&2
                   exit 1
@@ -485,6 +485,17 @@
               tag = releaseTag;
               schemaVersion = controllerConst "SCHEMA_VERSION";
               minCompatibleSchemaReader = controllerConst "MIN_COMPATIBLE_SCHEMA_READER";
+              # API compatibility contract (docs/api-compatibility.md).
+              apiGeneration = 1;
+              # Default n-2 peer window; a barrier release may tighten this.
+              minPeerVersion =
+                let
+                  parts = lib.splitString "." kcoreVersion;
+                  major = lib.toInt (builtins.elemAt parts 0);
+                  minor = lib.toInt (builtins.elemAt parts 1);
+                  minMinor = if minor >= 2 then minor - 2 else 0;
+                in
+                "${toString major}.${toString minMinor}.0";
               # Sets how long the canary of an update to this release soaks.
               nixosRelease = lib.trivial.release;
             };

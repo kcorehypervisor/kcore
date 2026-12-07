@@ -48,6 +48,7 @@ use crate::db::{
 use crate::db::{IssuedCertRow, CERT_STATUS_ACTIVE, CERT_STATUS_REVOKED};
 use crate::node_proto;
 use crate::object_store_spec;
+use crate::permissions::Permission;
 use crate::shared_filesystem_spec;
 use crate::volume_snapshot;
 use crate::{nixgen, node_client::NodeClients, scheduler};
@@ -502,6 +503,8 @@ const EVT_OPERATOR_UPSERT: &str = "operator.upsert";
 const EVT_OPERATOR_DELETE: &str = "operator.delete";
 const EVT_OPERATOR_ROLE_GRANT: &str = "operator_role.grant";
 const EVT_OPERATOR_ROLE_REVOKE: &str = "operator_role.revoke";
+const EVT_OPERATOR_PERMISSION_GRANT: &str = "operator_permission.grant";
+const EVT_OPERATOR_PERMISSION_REVOKE: &str = "operator_permission.revoke";
 
 fn normalize_sg_protocol(protocol: &str) -> Result<String, Status> {
     let p = protocol.trim().to_ascii_lowercase();
@@ -1290,13 +1293,62 @@ impl ControllerService {
 
     #[inline]
     fn require_operator<T>(&self, request: &Request<T>, role: OperatorRole) -> Result<(), Status> {
-        auth::require_controller_operator(
+        let rpc = request
+            .extensions()
+            .get::<tonic::GrpcMethod>()
+            .map(|method| method.method())
+            .unwrap_or("unknown");
+        let required = rbac_matrix::required_role(rpc).unwrap_or(role);
+        let result = auth::require_controller_operator(
             request,
             &self.db,
             self.tls_paths.is_some(),
             self.bootstrap_kctl,
-            role,
-        )
+            required,
+        );
+        if let Err(status) = &result {
+            if status.code() == tonic::Code::PermissionDenied {
+                self.record_audit(
+                    &Self::audit_actor(request),
+                    &format!("denied.{rpc}"),
+                    "authorization",
+                    status.message(),
+                );
+            }
+        }
+        result
+    }
+
+    fn require_permission<T>(
+        &self,
+        request: &Request<T>,
+        permission: Permission,
+        scope: &str,
+    ) -> Result<(), Status> {
+        let rpc = request
+            .extensions()
+            .get::<tonic::GrpcMethod>()
+            .map(|method| method.method())
+            .unwrap_or("unknown");
+        let result = auth::require_controller_permission(
+            request,
+            &self.db,
+            self.tls_paths.is_some(),
+            self.bootstrap_kctl,
+            permission,
+            scope,
+        );
+        if let Err(status) = &result {
+            if status.code() == tonic::Code::PermissionDenied {
+                self.record_audit(
+                    &Self::audit_actor(request),
+                    &format!("denied.{rpc}"),
+                    scope,
+                    status.message(),
+                );
+            }
+        }
+        result
     }
 
     /// A nested controller call builds a fresh request. Copy the caller's
@@ -2020,17 +2072,17 @@ impl ControllerService {
             .iter()
             .flat_map(|s| s.nodes.iter().map(|n| n.node_id.clone()))
             .collect();
-        if specs
-            .iter()
-            .any(|s| ceph_cluster_spec::active_external(s).is_some())
-        {
-            // Every approved node is a client of an external cluster.
+        for spec in &specs {
+            let Some(ext) = ceph_cluster_spec::active_external(spec) else {
+                continue;
+            };
             ids.extend(
                 self.db
                     .list_nodes()
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|n| n.approval_status == "approved")
+                    .filter(|n| crate::ceph_external::node_is_client(ext, &n.id))
                     .map(|n| n.id),
             );
         }
@@ -2090,17 +2142,22 @@ impl ControllerService {
             if status.phase != "healthy" {
                 continue;
             }
-            let external_client = |s: &controller_proto::CephClusterSpec| {
-                ceph_cluster_spec::active_external(s).is_some()
-                    && self
-                        .db
-                        .get_node(node_id)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|n| n.approval_status == "approved")
-            };
             let member = ceph_cluster_spec::spec_from_json(&cluster.spec_json)
-                .map(|s| s.nodes.iter().any(|n| n.node_id == node_id) || external_client(&s))
+                .map(|s| {
+                    if s.nodes.iter().any(|n| n.node_id == node_id) {
+                        return true;
+                    }
+                    let Some(ext) = ceph_cluster_spec::active_external(&s) else {
+                        return false;
+                    };
+                    crate::ceph_external::node_is_client(ext, node_id)
+                        && self
+                            .db
+                            .get_node(node_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|n| n.approval_status == "approved")
+                })
                 .unwrap_or(false);
             if member {
                 return Ok(true);
@@ -2184,6 +2241,7 @@ impl ControllerService {
             rbd_namespace: String::new(),
             qos_iops: 0,
             qos_bps: 0,
+            ceph_cluster: vol.ceph_cluster.clone(),
         }
     }
 
@@ -8399,6 +8457,32 @@ impl ControllerService {
         self.failover_node(node_id, true).await
     }
 
+    /// External clusters whose client key cannot blocklist leave a note in
+    /// health_message; automatic failover must not run until that is cleared.
+    fn external_failover_held_off(&self, node_id: &str) -> bool {
+        let Ok(clusters) = self.db.list_ceph_clusters() else {
+            return false;
+        };
+        for cluster in clusters {
+            let Ok(spec) = ceph_cluster_spec::spec_from_json(&cluster.spec_json) else {
+                continue;
+            };
+            let Some(ext) = ceph_cluster_spec::active_external(&spec) else {
+                continue;
+            };
+            if !crate::ceph_external::node_is_client(ext, node_id) {
+                continue;
+            }
+            let Ok(Some(status)) = self.db.get_ceph_cluster_status(&cluster.name) else {
+                continue;
+            };
+            if status.health_message.contains("failover fencing unproven") {
+                return true;
+            }
+        }
+        false
+    }
+
     async fn failover_node(
         &self,
         node_id: &str,
@@ -8421,6 +8505,15 @@ impl ControllerService {
             return Ok(NodeDrainOutcome {
                 migrated: 0,
                 errors: Vec::new(),
+            });
+        }
+        if self.external_failover_held_off(node_id) {
+            return Ok(NodeDrainOutcome {
+                migrated: 0,
+                errors: vec![
+                    "automatic failover held off: external Ceph client key has not proven blocklist caps"
+                        .to_string(),
+                ],
             });
         }
         // A fence hold keeps `lost_at` after the host heartbeats again, so the
@@ -8964,7 +9057,7 @@ impl ControllerService {
             .map_err(|e| Status::internal(e.to_string()))?;
         self.log_replication_event(
             &actor,
-            Some("volume.update"),
+            Some("ResizeVolume"),
             EVT_VOLUME_UPDATE,
             &format!("volume/{}", vol.name),
             self.host_volume_event(&vol),
@@ -9023,16 +9116,18 @@ impl ControllerService {
     }
 
     /// Node and pool that hold a new Ceph volume. An empty `cluster` is any
-    /// healthy member. A named cluster must be managed and healthy: node
-    /// storage writes into one default pool, so an external pool is refused.
-    async fn ceph_volume_target(&self, cluster: &str) -> Result<(NodeRow, String), Status> {
+    /// healthy managed or external cluster. A named cluster must be healthy.
+    async fn ceph_volume_target(&self, cluster: &str) -> Result<(NodeRow, String, String), Status> {
         let cluster = cluster.trim();
         if cluster.is_empty() {
+            let (name, pool) = self
+                .default_ceph_cluster_pool()
+                .map_err(Status::failed_precondition)?;
             let node = self
                 .pick_healthy_ceph_node()
                 .await
                 .map_err(Status::failed_precondition)?;
-            return Ok((node, "kcore-vms".to_string()));
+            return Ok((node, pool, name));
         }
         let row = self
             .db
@@ -9041,12 +9136,6 @@ impl ControllerService {
             .ok_or_else(|| Status::not_found(format!("CephCluster '{cluster}' not found")))?;
         let spec = ceph_cluster_spec::spec_from_json(&row.spec_json)
             .map_err(|e| Status::internal(format!("CephCluster '{cluster}' spec: {e}")))?;
-        if ceph_cluster_spec::active_external(&spec).is_some() {
-            return Err(Status::failed_precondition(format!(
-                "CephCluster '{cluster}' is external; node storage writes into the default pool, \
-                 so volumes cannot be created in the external pool yet"
-            )));
-        }
         let healthy = self
             .db
             .get_ceph_cluster_status(cluster)
@@ -9057,17 +9146,52 @@ impl ControllerService {
                 "CephCluster '{cluster}' is not healthy"
             )));
         }
+        if let Some(ext) = ceph_cluster_spec::active_external(&spec) {
+            let pool = ext.pool.trim().to_string();
+            let targets =
+                crate::ceph_external::client_nodes(&self.db, ext).map_err(Status::internal)?;
+            for node in targets {
+                if crate::volume_export::node_ready(&node).is_ok() {
+                    return Ok((node, pool, cluster.to_string()));
+                }
+            }
+            return Err(Status::failed_precondition(format!(
+                "CephCluster '{cluster}' has no ready client node"
+            )));
+        }
+        let pool = "kcore-vms".to_string();
         for member in &spec.nodes {
             let Ok(Some(node)) = self.db.get_node(&member.node_id) else {
                 continue;
             };
             if crate::volume_export::node_ready(&node).is_ok() {
-                return Ok((node, "kcore-vms".to_string()));
+                return Ok((node, pool, cluster.to_string()));
             }
         }
         Err(Status::failed_precondition(format!(
             "CephCluster '{cluster}' has no ready member node"
         )))
+    }
+
+    /// First healthy CephCluster name and the pool volumes should use there.
+    fn default_ceph_cluster_pool(&self) -> Result<(String, String), String> {
+        let clusters = self.db.list_ceph_clusters().map_err(|e| e.to_string())?;
+        for cluster in clusters {
+            let Ok(Some(status)) = self.db.get_ceph_cluster_status(&cluster.name) else {
+                continue;
+            };
+            if status.phase != "healthy" {
+                continue;
+            }
+            let Ok(spec) = ceph_cluster_spec::spec_from_json(&cluster.spec_json) else {
+                continue;
+            };
+            if let Some(ext) = ceph_cluster_spec::active_external(&spec) {
+                return Ok((cluster.name, ext.pool.trim().to_string()));
+            }
+            return Ok((cluster.name, "kcore-vms".into()));
+        }
+        Err("no healthy CephCluster".into())
     }
 
     /// Stream every block of an exposed snapshot into `dest_handle` (an RBD
@@ -9518,7 +9642,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::FormatVolumeRequest>,
     ) -> Result<Response<controller_proto::FormatVolumeResponse>, Status> {
-        self.require_operator(&request, OperatorRole::VmAdmin)?;
+        self.require_permission(&request, Permission::VolumeAttach, "")?;
         let actor = Self::audit_actor(&request);
         let req = request.into_inner();
         let mut vol = self
@@ -9571,7 +9695,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::MountVolumeRequest>,
     ) -> Result<Response<controller_proto::MountVolumeResponse>, Status> {
-        self.require_operator(&request, OperatorRole::VmAdmin)?;
+        self.require_permission(&request, Permission::VolumeAttach, "")?;
         let actor = Self::audit_actor(&request);
         let req = request.into_inner();
         let mut vol = self
@@ -9622,7 +9746,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::UnmountVolumeRequest>,
     ) -> Result<Response<controller_proto::UnmountVolumeResponse>, Status> {
-        self.require_operator(&request, OperatorRole::VmAdmin)?;
+        self.require_permission(&request, Permission::VolumeAttach, "")?;
         let actor = Self::audit_actor(&request);
         let req = request.into_inner();
         let mut vol = self
@@ -9668,6 +9792,14 @@ impl controller_proto::controller_server::Controller for ControllerService {
             volume: Some(self.volume_info_from_row(&vol, None)),
         }))
     }
+    async fn get_api_info(
+        &self,
+        request: Request<crate::api_proto::GetApiInfoRequest>,
+    ) -> Result<Response<crate::api_proto::ApiInfo>, Status> {
+        let _ = request;
+        Ok(Response::new(crate::api_info::build_api_info()))
+    }
+
     async fn register_node(
         &self,
         request: Request<controller_proto::RegisterNodeRequest>,
@@ -15315,12 +15447,23 @@ impl controller_proto::controller_server::Controller for ControllerService {
         self.record_issued_cert(&chain_pem, &req.node_id);
         info!(node_id = %req.node_id, host = %node_host, "renewed node certificate via sub-CA");
 
-        Ok(Response::new(controller_proto::RenewNodeCertResponse {
+        let mut response = Response::new(controller_proto::RenewNodeCertResponse {
             success: true,
             cert_pem: chain_pem,
             key_pem,
             message: format!("certificate renewed for node '{}'", req.node_id),
-        }))
+        });
+        let trailer = kcore_api::deprecated_trailer(
+            "kcore.controller.Controller.RenewNodeCert",
+            Some("0.11.0"),
+            false,
+        );
+        if let Ok(value) = tonic::metadata::MetadataValue::try_from(trailer.as_str()) {
+            response
+                .metadata_mut()
+                .insert(kcore_api::META_DEPRECATED, value);
+        }
+        Ok(response)
     }
 
     async fn issue_node_bootstrap_cert(
@@ -16117,7 +16260,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::ListVolumesRequest>,
     ) -> Result<Response<controller_proto::ListVolumesResponse>, Status> {
-        self.require_operator(&request, OperatorRole::ReadOnly)?;
+        self.require_permission(&request, Permission::StorageView, "")?;
         let filter_vm = request.into_inner().vm.trim().to_string();
 
         let vms = self
@@ -16156,7 +16299,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::CreateVolumeRequest>,
     ) -> Result<Response<controller_proto::CreateVolumeResponse>, Status> {
-        self.require_operator(&request, OperatorRole::VmAdmin)?;
+        self.require_permission(&request, Permission::VolumeCreate, "")?;
         let actor = Self::audit_actor(&request);
         let req = request.into_inner();
         let name = req.name.trim();
@@ -16232,10 +16375,9 @@ impl controller_proto::controller_server::Controller for ControllerService {
             );
         }
 
-        let node = self
-            .pick_healthy_ceph_node()
-            .await
-            .map_err(Status::failed_precondition)?;
+        let (node, pool, cluster_name) = self.ceph_volume_target(&req.ceph_cluster).await?;
+        row.pool = pool.clone();
+        row.ceph_cluster = cluster_name;
         if self.clients.get_storage(&node.address).is_none() {
             self.clients
                 .connect(&node.address)
@@ -16262,12 +16404,14 @@ impl controller_proto::controller_server::Controller for ControllerService {
                 .await
                 .map_err(|e| Status::internal(format!("cloning RBD volume: {e}")))?;
         } else {
+            let mut parameters = HashMap::new();
+            parameters.insert("rbd_pool".into(), pool);
             storage
                 .create_volume(node_proto::CreateVolumeRequest {
                     volume_id: row.image.clone(),
                     storage_class: "ceph".into(),
                     size_bytes: row.size_bytes,
-                    parameters: HashMap::new(),
+                    parameters,
                     lv_name: String::new(),
                 })
                 .await
@@ -16377,7 +16521,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::GetVolumeRequest>,
     ) -> Result<Response<controller_proto::GetVolumeResponse>, Status> {
-        self.require_operator(&request, OperatorRole::ReadOnly)?;
+        self.require_permission(&request, Permission::StorageView, "")?;
         let name = request.into_inner().name.trim().to_string();
         let row = self
             .resolve_volume_row(&name)?
@@ -16398,7 +16542,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::AttachVolumeRequest>,
     ) -> Result<Response<controller_proto::AttachVolumeResponse>, Status> {
-        self.require_operator(&request, OperatorRole::VmAdmin)?;
+        self.require_permission(&request, Permission::VolumeAttach, "")?;
         let actor = Self::audit_actor(&request);
         let req = request.into_inner();
         let mut row = self
@@ -16476,7 +16620,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::DetachVolumeRequest>,
     ) -> Result<Response<controller_proto::DetachVolumeResponse>, Status> {
-        self.require_operator(&request, OperatorRole::VmAdmin)?;
+        self.require_permission(&request, Permission::VolumeAttach, "")?;
         let actor = Self::audit_actor(&request);
         let name = request.into_inner().name;
         let mut row = self
@@ -16542,7 +16686,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::DeleteVolumeRequest>,
     ) -> Result<Response<controller_proto::DeleteVolumeResponse>, Status> {
-        self.require_operator(&request, OperatorRole::BackupOperator)?;
+        self.require_permission(&request, Permission::VolumeDelete, "")?;
         let role = crate::auth::controller_operator_role(
             &request,
             &self.db,
@@ -16716,7 +16860,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::CreateVolumeSnapshotRequest>,
     ) -> Result<Response<controller_proto::CreateVolumeSnapshotResponse>, Status> {
-        self.require_operator(&request, OperatorRole::BackupOperator)?;
+        self.require_permission(&request, Permission::VolumeSnapshot, "")?;
         let actor = Self::audit_actor(&request);
         let req = request.into_inner();
         let vol = self
@@ -16849,7 +16993,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::ListVolumeSnapshotsRequest>,
     ) -> Result<Response<controller_proto::ListVolumeSnapshotsResponse>, Status> {
-        self.require_operator(&request, OperatorRole::ReadOnly)?;
+        self.require_permission(&request, Permission::StorageView, "")?;
         let filter = request.into_inner().volume.trim().to_string();
         let volume_id = if filter.is_empty() {
             None
@@ -16881,7 +17025,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::DeleteVolumeSnapshotRequest>,
     ) -> Result<Response<controller_proto::DeleteVolumeSnapshotResponse>, Status> {
-        self.require_operator(&request, OperatorRole::BackupOperator)?;
+        self.require_permission(&request, Permission::VolumeSnapshot, "")?;
         let actor = Self::audit_actor(&request);
         let key = request.into_inner().name.trim().to_string();
         let snap = self
@@ -16952,7 +17096,8 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::RestoreVolumeRequest>,
     ) -> Result<Response<controller_proto::RestoreVolumeResponse>, Status> {
-        self.require_operator(&request, OperatorRole::VmAdmin)?;
+        self.require_permission(&request, Permission::VolumeRestore, "")?;
+        let actor = Self::audit_actor(&request);
         let req = request.into_inner();
         let mut vol = self
             .resolve_volume_row(req.volume.trim())?
@@ -17017,6 +17162,12 @@ impl controller_proto::controller_server::Controller for ControllerService {
         self.db
             .upsert_volume(&vol)
             .map_err(|e| Status::internal(e.to_string()))?;
+        self.record_audit(
+            &actor,
+            "RestoreVolume",
+            &format!("volume/{}", vol.name),
+            format!("snapshot={}", snap.name),
+        );
         Ok(Response::new(controller_proto::RestoreVolumeResponse {
             success: true,
             message: format!(
@@ -17461,7 +17612,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         let old_device = crate::host_volume::device_path(&old_class, &vol.pool, &vol.image)
             .map_err(Status::failed_precondition)?;
         let host_node = self.host_volume_node(&vol).await?;
-        let (dest_node, pool) = self.ceph_volume_target(&req.ceph_cluster).await?;
+        let (dest_node, pool, _cluster_name) = self.ceph_volume_target(&req.ceph_cluster).await?;
 
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -17721,7 +17872,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::EncryptVolumeRequest>,
     ) -> Result<Response<controller_proto::EncryptVolumeResponse>, Status> {
-        self.require_operator(&request, OperatorRole::VmAdmin)?;
+        self.require_permission(&request, Permission::VolumeAttach, "")?;
         let actor = Self::audit_actor(&request);
         let req = request.into_inner();
         if !req.destroy_data {
@@ -17840,7 +17991,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::ResizeVolumeRequest>,
     ) -> Result<Response<controller_proto::ResizeVolumeResponse>, Status> {
-        self.require_operator(&request, OperatorRole::VmAdmin)?;
+        self.require_permission(&request, Permission::VolumeResize, "")?;
         let actor = Self::audit_actor(&request);
         let req = request.into_inner();
         let mut vol = self
@@ -18101,6 +18252,12 @@ impl controller_proto::controller_server::Controller for ControllerService {
                 }
             }
         }
+        self.record_audit(
+            &actor,
+            "ResizeVolume",
+            &format!("volume/{}", vol.name),
+            format!("sizeBytes={} allowShrink={shrinking}", vol.size_bytes),
+        );
         Ok(Response::new(controller_proto::ResizeVolumeResponse {
             success: true,
             message,
@@ -18114,7 +18271,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::CreateSnapshotPolicyRequest>,
     ) -> Result<Response<controller_proto::CreateSnapshotPolicyResponse>, Status> {
-        self.require_operator(&request, OperatorRole::VmAdmin)?;
+        self.require_permission(&request, Permission::VolumeSnapshot, "")?;
         let policy = request
             .into_inner()
             .policy
@@ -18182,7 +18339,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::GetSnapshotPolicyRequest>,
     ) -> Result<Response<controller_proto::GetSnapshotPolicyResponse>, Status> {
-        self.require_operator(&request, OperatorRole::ReadOnly)?;
+        self.require_permission(&request, Permission::StorageView, "")?;
         let name = request.into_inner().name;
         let row = self
             .db
@@ -18198,7 +18355,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::ListSnapshotPoliciesRequest>,
     ) -> Result<Response<controller_proto::ListSnapshotPoliciesResponse>, Status> {
-        self.require_operator(&request, OperatorRole::ReadOnly)?;
+        self.require_permission(&request, Permission::StorageView, "")?;
         let _ = request.into_inner();
         let policies = self
             .db
@@ -18216,7 +18373,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::DeleteSnapshotPolicyRequest>,
     ) -> Result<Response<controller_proto::DeleteSnapshotPolicyResponse>, Status> {
-        self.require_operator(&request, OperatorRole::VmAdmin)?;
+        self.require_permission(&request, Permission::VolumeSnapshot, "")?;
         let name = request.into_inner().name;
         if !self
             .db
@@ -18522,7 +18679,17 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::PlanCephClusterRequest>,
     ) -> Result<Response<controller_proto::PlanCephClusterResponse>, Status> {
-        self.require_operator(&request, OperatorRole::ClusterAdmin)?;
+        let plan_name = request
+            .get_ref()
+            .ceph_cluster
+            .as_ref()
+            .map(|cluster| cluster.name.trim())
+            .unwrap_or("");
+        self.require_permission(
+            &request,
+            Permission::CephPoolManage,
+            &format!("ceph:{plan_name}"),
+        )?;
         let incoming = request
             .into_inner()
             .ceph_cluster
@@ -18541,7 +18708,8 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::CreateCephClusterRequest>,
     ) -> Result<Response<controller_proto::CreateCephClusterResponse>, Status> {
-        self.require_operator(&request, OperatorRole::ClusterAdmin)?;
+        let actor = Self::audit_actor(&request);
+        let caller = Self::caller_shell(&request);
         let incoming = request
             .into_inner()
             .ceph_cluster
@@ -18601,6 +18769,24 @@ impl controller_proto::controller_server::Controller for ControllerService {
             .db
             .get_ceph_cluster(&name)
             .map_err(|e| Status::internal(e.to_string()))?;
+        let scope = format!("ceph:{name}");
+        if let Some(previous) = existing.as_ref() {
+            self.require_permission(&caller, Permission::CephPoolManage, &scope)?;
+            if let Ok(old) = ceph_cluster_spec::spec_from_json(&previous.spec_json) {
+                if !ceph_cluster_spec::removed_members(&old, &spec).is_empty() {
+                    self.require_permission(&caller, Permission::CephMemberRemove, &scope)?;
+                }
+                if spec.nodes.iter().any(|node| {
+                    !old.nodes
+                        .iter()
+                        .any(|old_node| old_node.node_id == node.node_id)
+                }) {
+                    self.require_permission(&caller, Permission::CephMemberAdd, &scope)?;
+                }
+            }
+        } else {
+            self.require_permission(&caller, Permission::CephClusterCreate, &scope)?;
+        }
         let (action, generation, changed_fields) = match existing.as_ref() {
             Some(e) if e.spec_json == spec_json => (
                 controller_proto::ApplyAction::Unchanged as i32,
@@ -18695,6 +18881,12 @@ impl controller_proto::controller_server::Controller for ControllerService {
             .db
             .get_ceph_cluster_status(&name)
             .map_err(|e| Status::internal(e.to_string()))?;
+        self.record_audit(
+            &actor,
+            "CreateCephCluster",
+            &scope,
+            format!("action={action} generation={}", row.generation),
+        );
         Ok(Response::new(controller_proto::CreateCephClusterResponse {
             success: true,
             ceph_cluster: Some(ceph_cluster_to_proto(&row, status)?),
@@ -18707,7 +18899,11 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::GetCephClusterRequest>,
     ) -> Result<Response<controller_proto::GetCephClusterResponse>, Status> {
-        self.require_operator(&request, OperatorRole::ReadOnly)?;
+        self.require_permission(
+            &request,
+            Permission::StorageView,
+            &format!("ceph:{}", request.get_ref().name.trim()),
+        )?;
         let name = request.into_inner().name;
         let row = self
             .db
@@ -18727,7 +18923,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::ListCephClustersRequest>,
     ) -> Result<Response<controller_proto::ListCephClustersResponse>, Status> {
-        self.require_operator(&request, OperatorRole::ReadOnly)?;
+        self.require_permission(&request, Permission::StorageView, "")?;
         let mut clusters = Vec::new();
         for row in self
             .db
@@ -18837,7 +19033,11 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::GetCephDashboardCredentialsRequest>,
     ) -> Result<Response<controller_proto::GetCephDashboardCredentialsResponse>, Status> {
-        self.require_operator(&request, OperatorRole::ClusterAdmin)?;
+        self.require_permission(
+            &request,
+            Permission::CephCredentialsRead,
+            &format!("ceph:{}", request.get_ref().name.trim()),
+        )?;
         let name = request.into_inner().name;
         let name = name.trim();
         if name.is_empty() {
@@ -18869,7 +19069,11 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::SetCephDashboardCredentialsRequest>,
     ) -> Result<Response<controller_proto::SetCephDashboardCredentialsResponse>, Status> {
-        self.require_operator(&request, OperatorRole::ClusterAdmin)?;
+        self.require_permission(
+            &request,
+            Permission::CephPoolManage,
+            &format!("ceph:{}", request.get_ref().name.trim()),
+        )?;
         let actor = Self::audit_actor(&request);
         let req = request.into_inner();
         let name = req.name.trim().to_string();
@@ -18926,7 +19130,11 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::FinalizeCephOsdReleaseRequest>,
     ) -> Result<Response<controller_proto::FinalizeCephOsdReleaseResponse>, Status> {
-        self.require_operator(&request, OperatorRole::ClusterAdmin)?;
+        self.require_permission(
+            &request,
+            Permission::CephMaintenance,
+            &format!("ceph:{}", request.get_ref().name.trim()),
+        )?;
         let actor = Self::audit_actor(&request);
         let req = request.into_inner();
         if !req.confirm {
@@ -18987,7 +19195,11 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::RotateCephMonKeyRequest>,
     ) -> Result<Response<controller_proto::RotateCephMonKeyResponse>, Status> {
-        self.require_operator(&request, OperatorRole::ClusterAdmin)?;
+        self.require_permission(
+            &request,
+            Permission::CephMaintenance,
+            &format!("ceph:{}", request.get_ref().name.trim()),
+        )?;
         let actor = Self::audit_actor(&request);
         let req = request.into_inner();
         if !req.confirm {
@@ -19058,7 +19270,11 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::RotateCephOsdDmcryptRequest>,
     ) -> Result<Response<controller_proto::RotateCephOsdDmcryptResponse>, Status> {
-        self.require_operator(&request, OperatorRole::ClusterAdmin)?;
+        self.require_permission(
+            &request,
+            Permission::CephMaintenance,
+            &format!("ceph:{}", request.get_ref().name.trim()),
+        )?;
         let actor = Self::audit_actor(&request);
         let req = request.into_inner();
         if !req.confirm {
@@ -19150,7 +19366,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::ListVolumeTrashRequest>,
     ) -> Result<Response<controller_proto::ListVolumeTrashResponse>, Status> {
-        self.require_operator(&request, OperatorRole::ReadOnly)?;
+        self.require_permission(&request, Permission::StorageView, "")?;
         let req = request.into_inner();
         let pool = if req.pool.trim().is_empty() {
             "kcore-vms".to_string()
@@ -19190,7 +19406,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::PurgeVolumeTrashRequest>,
     ) -> Result<Response<controller_proto::PurgeVolumeTrashResponse>, Status> {
-        self.require_operator(&request, OperatorRole::ClusterAdmin)?;
+        self.require_permission(&request, Permission::CephPoolManage, "")?;
         let actor = Self::audit_actor(&request);
         let req = request.into_inner();
         if !req.confirm {
@@ -19232,7 +19448,11 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::GetCephClusterCapacityRequest>,
     ) -> Result<Response<controller_proto::GetCephClusterCapacityResponse>, Status> {
-        self.require_operator(&request, OperatorRole::ReadOnly)?;
+        self.require_permission(
+            &request,
+            Permission::StorageView,
+            &format!("ceph:{}", request.get_ref().name.trim()),
+        )?;
         let name = request.into_inner().name;
         let name = name.trim();
         if name.is_empty() {
@@ -19328,7 +19548,13 @@ impl controller_proto::controller_server::Controller for ControllerService {
         &self,
         request: Request<controller_proto::DeleteCephClusterRequest>,
     ) -> Result<Response<controller_proto::DeleteCephClusterResponse>, Status> {
-        self.require_operator(&request, OperatorRole::ClusterAdmin)?;
+        let actor = Self::audit_actor(&request);
+        let auth_name = request.get_ref().name.trim();
+        self.require_permission(
+            &request,
+            Permission::CephClusterDelete,
+            &format!("ceph:{auth_name}"),
+        )?;
         let req = request.into_inner();
         let force = req.force;
         let name_owned = req.name.trim().to_string();
@@ -19351,8 +19577,16 @@ impl controller_proto::controller_server::Controller for ControllerService {
             .map_err(|e| Status::internal(e.to_string()))?
         {
             let mut members = Vec::new();
+            let mut external_clear_errors = Vec::new();
             if let Ok(spec) = ceph_cluster_spec::spec_from_json(&row.spec_json) {
-                members.extend(spec.nodes.iter().map(|n| n.node_id.clone()));
+                if ceph_cluster_spec::active_external(&spec).is_some() {
+                    // External: only remove client conf/keyring. Never touch the remote cluster.
+                    external_clear_errors =
+                        crate::ceph_external::clear_client_configs(&self.db, &self.clients, &spec)
+                            .await;
+                } else {
+                    members.extend(spec.nodes.iter().map(|n| n.node_id.clone()));
+                }
             }
             if let Ok(retired) = self.db.list_retired_ceph_nodes(name) {
                 for node_id in retired {
@@ -19361,7 +19595,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
                     }
                 }
             }
-            let mut teardown_errors = Vec::new();
+            let mut teardown_errors = external_clear_errors;
             for node_id in &members {
                 let Some(node) = self
                     .db
@@ -19411,6 +19645,12 @@ impl controller_proto::controller_server::Controller for ControllerService {
             .db
             .delete_ceph_cluster(name)
             .map_err(|e| Status::internal(e.to_string()))?;
+        self.record_audit(
+            &actor,
+            "DeleteCephCluster",
+            &format!("ceph:{name}"),
+            format!("force={force} success={success}"),
+        );
         Ok(Response::new(controller_proto::DeleteCephClusterResponse {
             success,
         }))
@@ -20906,6 +21146,134 @@ impl controller_proto::controller_server::Controller for ControllerService {
             controller_proto::RevokeOperatorRoleResponse {
                 operator: Some(operator),
             },
+        ))
+    }
+
+    async fn grant_operator_permission(
+        &self,
+        request: Request<controller_proto::GrantOperatorPermissionRequest>,
+    ) -> Result<Response<controller_proto::GrantOperatorPermissionResponse>, Status> {
+        self.require_operator(&request, OperatorRole::ClusterAdmin)?;
+        let actor = Self::audit_actor(&request);
+        let req = request.into_inner();
+        let operator_name = req.operator_name.trim();
+        let permission = req.permission.trim();
+        let scope = req.scope.trim();
+        if self
+            .db
+            .get_operator_row(operator_name)
+            .map_err(internal_db)?
+            .is_none()
+        {
+            return Err(Status::not_found(format!(
+                "operator '{operator_name}' not found"
+            )));
+        }
+        if crate::permissions::Permission::from_str(permission).is_none() {
+            return Err(Status::invalid_argument(format!(
+                "unknown permission '{permission}'"
+            )));
+        }
+        if !crate::permissions::valid_scope(scope) {
+            return Err(Status::invalid_argument(
+                "scope must be empty, ceph:<name>, or ceph:<name>/pool:<pool>",
+            ));
+        }
+        self.db
+            .grant_operator_permission(operator_name, permission, scope)
+            .map_err(internal_db)?;
+        self.db
+            .touch_operator_updated(operator_name)
+            .map_err(internal_db)?;
+        self.log_replication_event(
+            &actor,
+            Some("GrantOperatorPermission"),
+            EVT_OPERATOR_PERMISSION_GRANT,
+            &format!("operator-permission/{operator_name}/{permission}/{scope}"),
+            serde_json::json!({
+                "operatorName": operator_name,
+                "permission": permission,
+                "scope": scope,
+            }),
+        );
+        Ok(Response::new(
+            controller_proto::GrantOperatorPermissionResponse {
+                grant: Some(controller_proto::OperatorGrant {
+                    operator_name: operator_name.to_string(),
+                    permission: permission.to_string(),
+                    scope: scope.to_string(),
+                }),
+            },
+        ))
+    }
+
+    async fn revoke_operator_permission(
+        &self,
+        request: Request<controller_proto::RevokeOperatorPermissionRequest>,
+    ) -> Result<Response<controller_proto::RevokeOperatorPermissionResponse>, Status> {
+        self.require_operator(&request, OperatorRole::ClusterAdmin)?;
+        let actor = Self::audit_actor(&request);
+        let req = request.into_inner();
+        let operator_name = req.operator_name.trim();
+        let permission = req.permission.trim();
+        let scope = req.scope.trim();
+        if crate::permissions::Permission::from_str(permission).is_none() {
+            return Err(Status::invalid_argument(format!(
+                "unknown permission '{permission}'"
+            )));
+        }
+        if !crate::permissions::valid_scope(scope) {
+            return Err(Status::invalid_argument(
+                "scope must be empty, ceph:<name>, or ceph:<name>/pool:<pool>",
+            ));
+        }
+        let revoked = self
+            .db
+            .revoke_operator_permission(operator_name, permission, scope)
+            .map_err(internal_db)?;
+        if revoked {
+            self.db
+                .touch_operator_updated(operator_name)
+                .map_err(internal_db)?;
+            self.log_replication_event(
+                &actor,
+                Some("RevokeOperatorPermission"),
+                EVT_OPERATOR_PERMISSION_REVOKE,
+                &format!("operator-permission/{operator_name}/{permission}/{scope}"),
+                serde_json::json!({
+                    "operatorName": operator_name,
+                    "permission": permission,
+                    "scope": scope,
+                }),
+            );
+        }
+        Ok(Response::new(
+            controller_proto::RevokeOperatorPermissionResponse { revoked },
+        ))
+    }
+
+    async fn list_operator_grants(
+        &self,
+        request: Request<controller_proto::ListOperatorGrantsRequest>,
+    ) -> Result<Response<controller_proto::ListOperatorGrantsResponse>, Status> {
+        self.require_operator(&request, OperatorRole::ClusterAdmin)?;
+        let operator_name = request.into_inner().operator_name.trim().to_string();
+        if operator_name.is_empty() {
+            return Err(Status::invalid_argument("operator_name is required"));
+        }
+        let grants = self
+            .db
+            .list_operator_grants(&operator_name)
+            .map_err(internal_db)?
+            .into_iter()
+            .map(|grant| controller_proto::OperatorGrant {
+                operator_name: grant.operator_name,
+                permission: grant.permission,
+                scope: grant.scope,
+            })
+            .collect();
+        Ok(Response::new(
+            controller_proto::ListOperatorGrantsResponse { grants },
         ))
     }
 
@@ -25390,6 +25758,7 @@ mod tests {
             host_node_id: String::new(),
             fs_type: String::new(),
             mount_point: String::new(),
+            ceph_cluster: String::new(),
             created_at: String::new(),
         }
     }
@@ -26160,6 +26529,11 @@ mod tests {
                 pool: "kcore-vms".into(),
                 client_keyring: "[client.admin]\nkey = AQB==".into(),
                 client_name: String::new(),
+                mode: String::new(),
+                provider: String::new(),
+                ui_url: String::new(),
+                clients: Vec::new(),
+                croit: None,
             }),
             ..Default::default()
         };

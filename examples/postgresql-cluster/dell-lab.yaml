@@ -1,3 +1,4 @@
+apiVersion: kcore.io/v1
 # PostgresqlCluster for the three Dell lab hypervisors (Ceph members).
 # Live Kea reservations (2026-11-10, `kcore-provisioning status --state-dir
 # /var/lib/kcore-provisioning` on nixos1):
