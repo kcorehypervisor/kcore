@@ -139,11 +139,8 @@ impl ControllerService {
                 ))
             })?
             .into_inner();
-        Ok(if resp.path.is_empty() {
-            node.id.clone()
-        } else {
-            node.id.clone()
-        })
+        let _ = resp;
+        Ok(node.id.clone())
     }
 
     async fn refresh_mail_status_from_node(
