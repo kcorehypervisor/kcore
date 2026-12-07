@@ -766,6 +766,19 @@ fn daemon_id_from_ceph_nix(text: &str) -> String {
     String::new()
 }
 
+/// True when `/etc/nixos/kcore-ceph.nix` configures a real Ceph member.
+/// Teardown and the installer leave an empty `{ ... }: {}` stub; that must
+/// not block external-client config.
+fn runs_kcore_own_ceph(text: &str) -> bool {
+    !daemon_id_from_ceph_nix(text).is_empty()
+}
+
+async fn read_ceph_nix_or_empty() -> String {
+    tokio::fs::read_to_string(CEPH_NIX_PATH)
+        .await
+        .unwrap_or_default()
+}
+
 /// Run `ceph …` under `timeout(1)` so missing quorum cannot hang the agent.
 async fn run_ceph_cmd(args: &[&str]) -> Result<std::process::Output, std::io::Error> {
     Command::new("timeout")
@@ -4672,10 +4685,15 @@ impl proto::node_admin_server::NodeAdmin for AdminService {
     ) -> Result<Response<proto::ApplyCephClientConfigResponse>, Status> {
         auth::require_peer(&request, &[CN_CONTROLLER_PREFIX])?;
         let req = request.into_inner();
-        if tokio::fs::try_exists(CEPH_NIX_PATH).await.unwrap_or(false) {
+        let ceph_nix = read_ceph_nix_or_empty().await;
+        if runs_kcore_own_ceph(&ceph_nix) {
             return Err(Status::failed_precondition(
                 "this node runs kcore's own Ceph; refusing to overwrite /etc/ceph for an external cluster",
             ));
+        }
+        // Drop the empty teardown/installer stub so later checks stay clear.
+        if !ceph_nix.trim().is_empty() {
+            let _ = tokio::fs::remove_file(CEPH_NIX_PATH).await;
         }
         let changed = write_external_client_config(
             Path::new("/etc/ceph"),
@@ -4699,10 +4717,14 @@ impl proto::node_admin_server::NodeAdmin for AdminService {
     ) -> Result<Response<proto::ClearCephClientConfigResponse>, Status> {
         auth::require_peer(&request, &[CN_CONTROLLER_PREFIX])?;
         let _ = request.into_inner();
-        if tokio::fs::try_exists(CEPH_NIX_PATH).await.unwrap_or(false) {
+        let ceph_nix = read_ceph_nix_or_empty().await;
+        if runs_kcore_own_ceph(&ceph_nix) {
             return Err(Status::failed_precondition(
                 "this node runs kcore's own Ceph; refusing to clear /etc/ceph",
             ));
+        }
+        if !ceph_nix.trim().is_empty() {
+            let _ = tokio::fs::remove_file(CEPH_NIX_PATH).await;
         }
         let changed =
             clear_external_client_config(Path::new("/etc/ceph"), Path::new(CEPH_CLIENT_STATE_DIR))?;
@@ -8994,6 +9016,17 @@ mod tests {
 }"#;
         assert_eq!(daemon_id_from_ceph_nix(nix), "dell-tower-1");
         assert_eq!(daemon_id_from_ceph_nix("{ ... }: {}"), "");
+    }
+
+    #[test]
+    fn empty_ceph_nix_stub_is_not_own_ceph() {
+        assert!(!runs_kcore_own_ceph(""));
+        assert!(!runs_kcore_own_ceph("{ ... }: {}\n"));
+        assert!(!runs_kcore_own_ceph("  { ... }: { }\n"));
+        let member = r#"{ ... }: {
+  kcore.ceph.daemonId = "node-107";
+}"#;
+        assert!(runs_kcore_own_ceph(member));
     }
 
     fn pool_req(pool: &str) -> proto::EnsureCephPoolRequest {
