@@ -9,9 +9,15 @@ mod apply_summary;
 mod client;
 mod commands;
 mod config;
+mod features;
 mod output;
 mod path_safety;
 mod pki;
+
+pub mod api_proto {
+    #![allow(clippy::result_large_err, clippy::double_must_use)]
+    tonic::include_proto!("kcore.api");
+}
 
 use std::path::PathBuf;
 use std::process;
@@ -337,7 +343,14 @@ enum Command {
         file: String,
     },
     /// Show version
-    Version,
+    Version {
+        /// Also query the controller GetApiInfo
+        #[arg(long)]
+        server: bool,
+    },
+    /// Print controller API features, deprecations, and kinds
+    #[command(name = "api-info")]
+    ApiInfo,
     /// Attach to a VM serial console (Ctrl-] to detach)
     Console {
         /// VM name or id
@@ -5157,8 +5170,73 @@ async fn main() {
             }
         }
 
-        Command::Version => {
+        Command::Version { server } => {
             println!("kctl {VERSION}");
+            if *server {
+                let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+                let mut client = client::controller_client(&info)
+                    .await
+                    .unwrap_or_else(|e| fatal(&e.to_string()));
+                let resp = client
+                    .get_api_info(api_proto::GetApiInfoRequest {})
+                    .await
+                    .unwrap_or_else(|e| fatal(&e.to_string()))
+                    .into_inner();
+                let client_ver = kcore_api::ProductVersion::parse(VERSION)
+                    .unwrap_or_else(|_| kcore_api::ProductVersion::new(0, 9, 1));
+                let server_ver = kcore_api::ProductVersion::parse(&resp.product_version)
+                    .unwrap_or_else(|_| kcore_api::ProductVersion::new(0, 0, 0));
+                let in_window = kcore_api::in_window(server_ver, client_ver);
+                println!("server {}", resp.product_version);
+                println!("api-generation {}", resp.api_generation);
+                println!(
+                    "peer-window {} .. {}",
+                    resp.min_peer_version, resp.max_peer_version
+                );
+                println!(
+                    "this-client {}",
+                    if in_window {
+                        "in-window"
+                    } else {
+                        "OUT-OF-WINDOW"
+                    }
+                );
+            }
+            Ok(())
+        }
+        Command::ApiInfo => {
+            let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+            let mut client = client::controller_client(&info)
+                .await
+                .unwrap_or_else(|e| fatal(&e.to_string()));
+            let resp = client
+                .get_api_info(api_proto::GetApiInfoRequest {})
+                .await
+                .unwrap_or_else(|e| fatal(&e.to_string()))
+                .into_inner();
+            println!("productVersion: {}", resp.product_version);
+            println!("apiGeneration: {}", resp.api_generation);
+            println!("minPeerVersion: {}", resp.min_peer_version);
+            println!("maxPeerVersion: {}", resp.max_peer_version);
+            println!("features:");
+            for f in &resp.features {
+                println!("  - {} (since {}, {})", f.id, f.since, f.stability);
+            }
+            println!("deprecations:");
+            for d in &resp.deprecations {
+                if d.permanent {
+                    println!("  - {} -> {} (permanent)", d.symbol, d.replacement);
+                } else {
+                    println!(
+                        "  - {} -> {} (removed-in {})",
+                        d.symbol, d.replacement, d.removed_in
+                    );
+                }
+            }
+            println!("kinds:");
+            for k in &resp.kinds {
+                println!("  - {} [{}]", k.kind, k.api_versions.join(", "));
+            }
             Ok(())
         }
         Command::Console { name } => {

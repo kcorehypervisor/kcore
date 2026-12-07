@@ -127,6 +127,29 @@ pub async fn serve(service: Service, addrs: Vec<SocketAddr>) -> anyhow::Result<(
 
 #[tonic::async_trait]
 impl NetworkProvisioner for Service {
+    async fn get_api_info(
+        &self,
+        request: Request<crate::api_proto::GetApiInfoRequest>,
+    ) -> Result<Response<crate::api_proto::ApiInfo>, RpcStatus> {
+        let _ = request;
+        let version = kcore_api::ProductVersion::parse(env!("CARGO_PKG_VERSION"))
+            .unwrap_or_else(|_| kcore_api::ProductVersion::new(0, 5, 0));
+        let builder = kcore_api::ApiInfoBuilder::new(version);
+        Ok(Response::new(crate::api_proto::ApiInfo {
+            product_version: version.to_string(),
+            api_generation: kcore_api::API_GENERATION,
+            min_peer_version: builder.min_peer_version(),
+            max_peer_version: builder.max_peer_version(),
+            features: vec![crate::api_proto::ApiFeature {
+                id: kcore_api::FEATURE_CORE.to_string(),
+                since: "0.0.0".to_string(),
+                stability: "stable".to_string(),
+            }],
+            deprecations: Vec::new(),
+            kinds: Vec::new(),
+        }))
+    }
+
     async fn put_network(
         &self,
         request: Request<PutNetworkRequest>,

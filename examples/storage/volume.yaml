@@ -1,3 +1,4 @@
+apiVersion: kcore.io/v1
 # Volumes are immutable. Applying one that exists changes nothing.
 kind: Volume
 metadata:

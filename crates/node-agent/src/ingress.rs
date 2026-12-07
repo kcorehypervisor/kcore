@@ -734,7 +734,9 @@ async fn report(
                 continue;
             }
         };
-        let mut client = controller_proto::controller_client::ControllerClient::new(channel);
+        let mut client = controller_proto::controller_client::ControllerClient::new(
+            crate::api_version_ix::stamp_controller(channel),
+        );
         match client
             .report_waf_events(controller_proto::ReportWafEventsRequest {
                 node_id: node_id.to_string(),

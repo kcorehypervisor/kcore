@@ -4,14 +4,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let controller_proto = proto_dir.join("controller.proto");
     let node_proto = proto_dir.join("node.proto");
 
+    let api_proto = proto_dir.join("api.proto");
+    tonic_build::configure()
+        .build_server(false)
+        .build_client(false)
+        .compile_protos(
+            std::slice::from_ref(&api_proto),
+            std::slice::from_ref(&proto_dir),
+        )?;
+
     tonic_build::configure()
         .build_server(true)
         .build_client(true)
+        .extern_path(".kcore.api", "crate::api_proto")
         .compile_protos(&[controller_proto], std::slice::from_ref(&proto_dir))?;
 
     tonic_build::configure()
         .build_server(false)
         .build_client(true)
+        .extern_path(".kcore.api", "crate::api_proto")
         .compile_protos(&[node_proto], &[proto_dir])?;
 
     let lock_path = manifest_dir.join("..").join("..").join("Cargo.lock");

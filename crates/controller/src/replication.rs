@@ -70,6 +70,8 @@ pub fn emit_ha_lease(
         .unwrap_or(0);
     let resource_key = format!("ha/lease/{}", row.name);
     let envelope = serde_json::json!({
+        "api_generation": kcore_api::API_GENERATION,
+        "features": [kcore_api::FEATURE_CORE],
         "schemaVersion": 1,
         "opId": uuid::Uuid::new_v4().to_string(),
         "logicalTsUnixMs": logical_ts_unix_ms,
@@ -104,6 +106,8 @@ pub fn emit_vm_ha(db: &Database, controller_id: &str, dc_id: &str, row: &crate::
     // policy event on the VM key would replace the spec a new peer still needs.
     let resource_key = format!("vm-ha/{}", row.vm_id);
     let envelope = serde_json::json!({
+        "api_generation": kcore_api::API_GENERATION,
+        "features": [kcore_api::FEATURE_CORE],
         "schemaVersion": 1,
         "opId": uuid::Uuid::new_v4().to_string(),
         "logicalTsUnixMs": logical_ts_unix_ms,
@@ -140,6 +144,8 @@ pub fn emit_vm_state(
         .unwrap_or(0);
     let resource_key = format!("vm-state/{vm_id}");
     let envelope = serde_json::json!({
+        "api_generation": kcore_api::API_GENERATION,
+        "features": [kcore_api::FEATURE_CORE],
         "schemaVersion": 1,
         "opId": uuid::Uuid::new_v4().to_string(),
         "logicalTsUnixMs": logical_ts_unix_ms,
@@ -266,6 +272,8 @@ pub fn emit_controller_register(db: &Database, cfg: &crate::config::Config) {
         .unwrap_or(0);
 
     let envelope = serde_json::json!({
+        "api_generation": kcore_api::API_GENERATION,
+        "features": [kcore_api::FEATURE_CORE],
         "schemaVersion": 1,
         "opId": uuid::Uuid::new_v4().to_string(),
         "logicalTsUnixMs": logical_ts_unix_ms,
@@ -604,6 +612,15 @@ fn apply_replication_event(
             event.event_id
         )
     })?;
+    if let Some(features) = payload.get("features").and_then(|v| v.as_array()) {
+        let required: Vec<String> = features
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        let known = [kcore_api::FEATURE_CORE.to_string()];
+        kcore_api::check_replication_features(&known, &required)?;
+    }
+
     let payload_obj = payload.as_object().ok_or_else(|| {
         format!(
             "invalid replication payload type for event {}: expected object",

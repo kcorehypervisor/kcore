@@ -119,6 +119,58 @@ pub const SUPPORTED_KINDS: &[&str] = &[
     "NodeInstall",
 ];
 
+fn apply_kind_is_routed(kind: &str) -> bool {
+    matches!(
+        kind,
+        "securitygroup"
+            | "vm"
+            | "network"
+            | "sshkey"
+            | "ssh-key"
+            | "ssh_key"
+            | "container"
+            | "registrycredential"
+            | "registry-credential"
+            | "postgresql"
+            | "postgres"
+            | "slurmcluster"
+            | "slurm-cluster"
+            | "slurm_cluster"
+            | "postgresqlcluster"
+            | "postgresql-cluster"
+            | "postgresql_cluster"
+            | "disklayout"
+            | "disk-layout"
+            | "disk_layout"
+            | "cephcluster"
+            | "ceph-cluster"
+            | "ceph_cluster"
+            | "sharedfilesystem"
+            | "shared-filesystem"
+            | "shared_filesystem"
+            | "objectstore"
+            | "object-store"
+            | "object_store"
+            | "nodevgpu"
+            | "node-vgpu"
+            | "node_vgpu"
+            | "volume"
+            | "snapshotpolicy"
+            | "snapshot-policy"
+            | "snapshot_policy"
+            | "operator"
+            | "objectuser"
+            | "object-user"
+            | "object_user"
+            | "kubernetescluster"
+            | "kubernetes-cluster"
+            | "kubernetes_cluster"
+            | "clusterupdate"
+            | "cluster-update"
+            | "cluster_update"
+    ) || crate::commands::ingress::canonical_kind(kind).is_some()
+}
+
 pub async fn apply(info: &ConnectionInfo, file: &str, dry_run: bool) -> Result<()> {
     let classified = classify_manifest(file)?;
 
@@ -126,6 +178,11 @@ pub async fn apply(info: &ConnectionInfo, file: &str, dry_run: bool) -> Result<(
         anyhow::bail!(
             "internal error: manifest kind {local:?} must be handled locally; do not route through apply()"
         );
+    }
+
+    // Kind-less Nix configs have no apiVersion; typed kinds do.
+    if classified.kind.is_some() {
+        check_document_api_version(&classified.content)?;
     }
 
     if dry_run {
@@ -136,7 +193,17 @@ pub async fn apply(info: &ConnectionInfo, file: &str, dry_run: bool) -> Result<(
     }
 
     if let Some(kind) = classified.kind.as_deref() {
-        match kind.to_ascii_lowercase().as_str() {
+        let kind = kind.to_ascii_lowercase();
+        if !apply_kind_is_routed(&kind) {
+            anyhow::bail!(
+                "unsupported manifest kind '{kind}' for kctl apply. Supported kinds: {}",
+                SUPPORTED_KINDS.join(", ")
+            );
+        }
+        // Grandfathered surface is feature `core`. Dial only after the kind
+        // is one apply can route, so an unknown kind fails before any RPC.
+        crate::features::require_features(info, &[kcore_api::FEATURE_CORE]).await?;
+        match kind.as_str() {
             "securitygroup" => return security_group::apply_from_file(info, file).await,
             "vm" => return vm::create_from_manifest(info, file).await,
             "network" => return network::create_from_manifest(info, file).await,
@@ -231,6 +298,7 @@ pub fn split_documents(content: &str) -> Result<Vec<String>> {
 /// applied so a typo in the last document does not leave the first applied.
 fn describe_document(index: usize, document: &str) -> Result<(String, String)> {
     let number = index + 1;
+    check_document_api_version(document).with_context(|| format!("document {number}"))?;
     let kind = detect_manifest_kind(document)
         .with_context(|| format!("document {number}"))?
         .ok_or_else(|| anyhow::anyhow!("document {number} has no kind:"))?;
@@ -401,6 +469,47 @@ pub fn detect_manifest_kind(content: &str) -> Result<Option<String>> {
         .filter(|s| !s.is_empty()))
 }
 
+/// Parse top-level `apiVersion:` from a YAML manifest.
+pub fn detect_manifest_api_version(content: &str) -> Result<Option<String>> {
+    let doc: serde_yaml::Value =
+        serde_yaml::from_str(content).context("invalid YAML in manifest")?;
+    let Some(map) = doc.as_mapping() else {
+        return Ok(None);
+    };
+    let key = serde_yaml::Value::String("apiVersion".to_string());
+    Ok(map
+        .get(&key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+/// Enforce the apiVersion contract. Missing → warn and treat as kcore.io/v1.
+/// Unknown → hard error.
+pub fn check_document_api_version(content: &str) -> Result<String> {
+    let raw = detect_manifest_api_version(content)?;
+    match kcore_api::check_manifest_api_version(raw.as_deref()) {
+        kcore_api::ApiVersionCheck::Ok {
+            version,
+            warned_missing,
+        } => {
+            if warned_missing {
+                eprintln!(
+                    "warning: manifest has no apiVersion; assuming {version} (will be required after two minors)"
+                );
+            }
+            Ok(version)
+        }
+        kcore_api::ApiVersionCheck::Unknown { version } => {
+            anyhow::bail!(
+                "unsupported apiVersion '{version}'. Use {} or {}",
+                kcore_api::API_VERSION_V1,
+                kcore_api::API_VERSION_V1BETA1
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,6 +665,32 @@ mod tests {
 
     fn unwrap_kind(content: &str) -> Option<String> {
         detect_manifest_kind(content).expect("YAML should parse")
+    }
+
+    #[test]
+    fn detect_manifest_api_version_reads_value() {
+        let version = detect_manifest_api_version(
+            "apiVersion: kcore.io/v1\nkind: VM\nmetadata:\n  name: x\n",
+        )
+        .unwrap();
+        assert_eq!(version.as_deref(), Some("kcore.io/v1"));
+    }
+
+    #[test]
+    fn check_document_api_version_rejects_unknown() {
+        let err = check_document_api_version(
+            "apiVersion: kcore.io/v1alpha1\nkind: VM\nmetadata:\n  name: x\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unsupported apiVersion"));
+    }
+
+    #[test]
+    fn check_document_api_version_accepts_v1() {
+        let version =
+            check_document_api_version("apiVersion: kcore.io/v1\nkind: VM\nmetadata:\n  name: x\n")
+                .unwrap();
+        assert_eq!(version, "kcore.io/v1");
     }
 
     #[test]

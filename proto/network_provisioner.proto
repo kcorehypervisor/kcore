@@ -2,10 +2,15 @@ syntax = "proto3";
 
 package kcore.network.v1;
 
+import "api.proto";
+
 // NetworkProvisioner is the automation API for PowerDNS and Kea.
 // One process can serve several L3 networks. Each network has its own subnet,
 // interface, pool, and DNS zone. The home deployment starts with one.
 service NetworkProvisioner {
+  // API compatibility identity. See docs/api-compatibility.md.
+  rpc GetApiInfo(kcore.api.GetApiInfoRequest) returns (kcore.api.ApiInfo);
+
   rpc PutNetwork(PutNetworkRequest) returns (Network);
   rpc GetNetwork(GetNetworkRequest) returns (Network);
   rpc ListNetworks(ListNetworksRequest) returns (ListNetworksResponse);

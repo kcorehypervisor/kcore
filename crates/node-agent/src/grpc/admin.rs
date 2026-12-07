@@ -3376,6 +3376,29 @@ async fn ensure_ceph_client_key_body(
 
 #[tonic::async_trait]
 impl proto::node_admin_server::NodeAdmin for AdminService {
+    async fn get_api_info(
+        &self,
+        request: Request<crate::api_proto::GetApiInfoRequest>,
+    ) -> Result<Response<crate::api_proto::ApiInfo>, Status> {
+        let _ = request;
+        let version = kcore_api::ProductVersion::parse(env!("CARGO_PKG_VERSION"))
+            .unwrap_or_else(|_| kcore_api::ProductVersion::new(0, 9, 1));
+        let builder = kcore_api::ApiInfoBuilder::new(version);
+        Ok(Response::new(crate::api_proto::ApiInfo {
+            product_version: version.to_string(),
+            api_generation: kcore_api::API_GENERATION,
+            min_peer_version: builder.min_peer_version(),
+            max_peer_version: builder.max_peer_version(),
+            features: vec![crate::api_proto::ApiFeature {
+                id: kcore_api::FEATURE_CORE.to_string(),
+                since: "0.0.0".to_string(),
+                stability: "stable".to_string(),
+            }],
+            deprecations: Vec::new(),
+            kinds: Vec::new(),
+        }))
+    }
+
     async fn list_disks(
         &self,
         request: Request<proto::ListDisksRequest>,

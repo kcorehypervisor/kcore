@@ -159,7 +159,9 @@ async fn connect_and_register(
     let listen_addr = &cfg.listen_addr;
     let external_addr = derive_external_address(listen_addr);
 
-    let mut client = controller_proto::controller_client::ControllerClient::new(channel);
+    let mut client = controller_proto::controller_client::ControllerClient::new(
+        crate::api_version_ix::stamp_controller(channel),
+    );
     let mut labels = Vec::new();
     labels.push(format!("dc={}", cfg.dc_id.trim()));
     client
@@ -320,7 +322,9 @@ async fn send_heartbeat_once(
                 continue;
             }
         };
-        let mut client = controller_proto::controller_client::ControllerClient::new(channel);
+        let mut client = controller_proto::controller_client::ControllerClient::new(
+            crate::api_version_ix::stamp_controller(channel),
+        );
         let vgpu_hosts = kcore_gpu::load_vgpu_hosts(std::path::Path::new("/etc/kcore/vgpu-hosts"));
         let (gpus, gpus_reported) = match kcore_gpu::scan_pci_with(
             std::path::Path::new("/sys/bus/pci/devices"),

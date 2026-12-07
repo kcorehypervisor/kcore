@@ -467,7 +467,9 @@ pub async fn refresh_once(cfg: &Config, state: &RevocationState) -> Result<usize
                 continue;
             }
         };
-        let mut client = controller_proto::controller_client::ControllerClient::new(channel);
+        let mut client = controller_proto::controller_client::ControllerClient::new(
+            crate::api_version_ix::stamp_controller(channel),
+        );
         let resp = match client.get_crl(controller_proto::GetCrlRequest {}).await {
             Ok(r) => r.into_inner(),
             Err(e) => {

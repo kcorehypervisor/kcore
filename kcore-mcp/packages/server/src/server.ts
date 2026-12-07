@@ -5,7 +5,7 @@ import { advise, mergeAnswers, normalizeDesired, type Question } from "./advise.
 import { KINDS, findKind } from "./catalog.js";
 import { InputError } from "./names.js";
 import { resolveConnection } from "./connection.js";
-import { callApi, callController, callNode, callNodeCompute, redact, SERVICE_NAMES } from "./grpc.js";
+import { callApi, callController, callNode, callNodeCompute, redact, requireAdvertisedFeatures, SERVICE_NAMES } from "./grpc.js";
 import { requireRpc, rpcCatalog } from "./rpc.js";
 import { createClusterContext } from "./pki.js";
 import { OPERATION_ACTIONS_HINT, bootstrapCertRequest, buildApply, buildDelete, buildOperation, buildPlanCall, buildRead, type RpcCall } from "./requests.js";
@@ -387,6 +387,7 @@ export function createServer(): McpServer {
           return text({ applied: true, plan: local, ...created });
         }
         const options = dial(input.connection, prepared.desired.spec);
+        await requireAdvertisedFeatures(options, ["core"]);
         const responses = [];
         for (const planned of buildApply(prepared.desired.kind, prepared.desired.spec)) {
           const call = await resolveUpsert(planned, options);

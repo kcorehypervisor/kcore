@@ -5,6 +5,7 @@ package kcore.node;
 option go_package = "github.com/kcore/kcore/api/node";
 
 import "google/protobuf/timestamp.proto";
+import "api.proto";
 
 // NodeCompute service handles VM lifecycle operations
 service NodeCompute {
@@ -106,6 +107,10 @@ service NodeInfo {
 // NodeAdmin service provides node-level management operations.
 // Deployments are expected to enforce mTLS on the transport layer.
 service NodeAdmin {
+  // API compatibility identity. Exempt from the version interceptor.
+  // See docs/api-compatibility.md.
+  rpc GetApiInfo(kcore.api.GetApiInfoRequest) returns (kcore.api.ApiInfo);
+
   // ApplyNixConfig replaces the node's /etc/nixos/configuration.nix with the
   // provided content and (optionally) triggers a nixos-rebuild.
   rpc ApplyNixConfig(ApplyNixConfigRequest) returns (ApplyNixConfigResponse);

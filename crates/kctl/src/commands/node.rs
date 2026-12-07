@@ -1369,7 +1369,7 @@ pub async fn reboot(info: &ConnectionInfo, node_id: &str, force: bool) -> Result
 }
 
 async fn reboot_node(
-    client: &mut controller_proto::controller_client::ControllerClient<tonic::transport::Channel>,
+    client: &mut controller_proto::controller_client::ControllerClient<crate::client::MetaChannel>,
     node_id: &str,
     force: bool,
 ) -> Result<()> {

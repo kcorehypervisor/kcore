@@ -762,7 +762,7 @@ const vmFields: Field[] = [
   f("ssh_key_names", "SSH key names", false, "comma separated"),
   long("cloud_init_user_data", "Cloud-init user data"),
   f("anti_affinity", "Anti-affinity group"),
-  f("labels", "Labels", false, "key=value, comma separated"),
+  f("labels", "Labels", false, "key=value. Ceph cache: kcore.io/rbd-cache=writeback|writethrough. Migrate cap: kcore.io/migrate-bytes-per-sec=N"),
   pick("desired_state", "Desired state", ["running", "stopped"]),
   f("gpus", "Whole GPUs"),
   f("vgpus", "vGPU slices", false, "A2-4C"),
@@ -1787,7 +1787,24 @@ export const RESOURCES: Resource[] = [
     kctl: "update version get",
     idField: "version",
     fields: [],
-    list: async () => [releaseRow(rowOf(await controller.getClusterVersion({})))],
+    list: async () => {
+      const version = rowOf(await controller.getClusterVersion({}));
+      let api: Row = {};
+      try {
+        api = rowOf(await controller.getApiInfo({}));
+      } catch {
+        // Older controllers lack GetApiInfo during the warn rollout.
+      }
+      return [
+        releaseRow({
+          ...version,
+          api_generation: api.api_generation ?? api.apiGeneration,
+          product_version: api.product_version ?? api.productVersion,
+          min_peer_version: api.min_peer_version ?? api.minPeerVersion,
+          max_peer_version: api.max_peer_version ?? api.maxPeerVersion,
+        }),
+      ];
+    },
     actions: [
       act(
         "set-version",

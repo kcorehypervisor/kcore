@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+package kcore.api;
+
+option go_package = "github.com/kcore/kcore/api/api";
+
+// Wire and client identity for the API compatibility contract.
+// See docs/api-compatibility.md.
+
+message GetApiInfoRequest {}
+
+message ApiFeature {
+  string id = 1;
+  // Product version that introduced the feature, e.g. "0.9.1".
+  string since = 2;
+  // "stable" or "beta".
+  string stability = 3;
+}
+
+message ApiDeprecation {
+  // Fully-qualified symbol, e.g. "kcore.node.NodeAdmin.ApplyDiskoLayout".
+  string symbol = 1;
+  // Replacement to use instead. Empty when there is none.
+  string replacement = 2;
+  // Product minor that will remove the symbol, e.g. "0.11.0". Empty when permanent.
+  string removed_in = 3;
+  bool permanent = 4;
+}
+
+message ApiKind {
+  // Manifest kind, e.g. "VM".
+  string kind = 1;
+  // Served apiVersion values, e.g. "kcore.io/v1".
+  repeated string api_versions = 2;
+}
+
+message ApiInfo {
+  // Product / crate version, e.g. "0.9.1".
+  string product_version = 1;
+  // Wire contract family. Generation 1 is the packages that ship today.
+  int32 api_generation = 2;
+  // Oldest product version this process will speak to (n-2 by default).
+  string min_peer_version = 3;
+  // Newest product version this process will speak to (its own minor).
+  string max_peer_version = 4;
+  repeated ApiFeature features = 5;
+  repeated ApiDeprecation deprecations = 6;
+  // Controller only: kinds served with their apiVersions.
+  repeated ApiKind kinds = 7;
+}

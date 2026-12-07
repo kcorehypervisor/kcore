@@ -1,3 +1,4 @@
+apiVersion: kcore.io/v1
 kind: VM
 metadata:
   name: web-server
