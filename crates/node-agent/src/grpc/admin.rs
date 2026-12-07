@@ -3521,6 +3521,34 @@ impl proto::node_admin_server::NodeAdmin for AdminService {
         }))
     }
 
+    async fn write_mail_admin_secret(
+        &self,
+        request: Request<proto::WriteMailAdminSecretRequest>,
+    ) -> Result<Response<proto::WriteMailAdminSecretResponse>, Status> {
+        auth::require_peer(&request, &[CN_CONTROLLER_PREFIX])?;
+        let req = request.into_inner();
+        let path =
+            crate::mail::write_admin_secret(&req.content).map_err(Status::invalid_argument)?;
+        Ok(Response::new(proto::WriteMailAdminSecretResponse {
+            success: true,
+            path: path.display().to_string(),
+        }))
+    }
+
+    async fn get_mail_status(
+        &self,
+        request: Request<proto::GetMailStatusRequest>,
+    ) -> Result<Response<proto::GetMailStatusResponse>, Status> {
+        auth::require_peer(&request, &[CN_CONTROLLER_PREFIX])?;
+        let st = crate::mail::status();
+        Ok(Response::new(proto::GetMailStatusResponse {
+            admin_secret_present: st.admin_secret_present,
+            stalwart_active: st.stalwart_active,
+            nginx_active: st.nginx_active,
+            message: st.message,
+        }))
+    }
+
     async fn get_nix_apply_status(
         &self,
         request: Request<proto::GetNixApplyStatusRequest>,

@@ -298,6 +298,15 @@ service Controller {
   // Node agent -> controller: batches of Coraza audit events.
   rpc ReportWafEvents(ReportWafEventsRequest) returns (ReportWafEventsResponse);
 
+  // Mail server (Stalwart on a kcoreOS node). Specs travel as camelCase JSON.
+  rpc PlanMail(PlanMailRequest) returns (PlanMailResponse);
+  rpc CreateMailServer(CreateMailServerRequest) returns (CreateMailServerResponse);
+  rpc GetMailServer(GetMailServerRequest) returns (GetMailServerResponse);
+  rpc ListMailServers(ListMailServersRequest) returns (ListMailServersResponse);
+  rpc DeleteMailServer(DeleteMailServerRequest) returns (DeleteMailServerResponse);
+  // Writes /etc/kcore/mail/admin-secret on the mail server's node.
+  rpc SetMailAdminSecret(SetMailAdminSecretRequest) returns (SetMailAdminSecretResponse);
+
   // ObjectStore (RGW) — S3-compatible object storage on Ceph.
   rpc CreateObjectStore(CreateObjectStoreRequest) returns (CreateObjectStoreResponse);
   rpc GetObjectStore(GetObjectStoreRequest) returns (GetObjectStoreResponse);
@@ -4246,6 +4255,71 @@ message SetIngressSecretRequest {
 message SetIngressSecretResponse {
   bool success = 1;
   repeated string nodes = 2; // nodes the file was written to
+}
+
+// ============================================================================
+// Mail Server (Stalwart)
+// ============================================================================
+
+message MailServerStatus {
+  int64 observed_generation = 1;
+  string phase = 2; // pending | applying | ready | degraded | failed
+  string message = 3;
+  bool admin_secret_set = 4;
+  bool stalwart_active = 5;
+  bool nginx_active = 6;
+  string last_push_error = 7;
+}
+
+message MailServer {
+  string name = 1;
+  int64 generation = 2;
+  string spec_json = 3;
+  MailServerStatus status = 4;
+  google.protobuf.Timestamp created_at = 5;
+  google.protobuf.Timestamp updated_at = 6;
+}
+
+message PlanMailRequest {
+  string name = 1;
+  string spec_json = 2;
+}
+message PlanMailResponse {
+  ApplyAction action = 1;
+  repeated string changed_fields = 2;
+  repeated string errors = 3;
+  repeated string warnings = 4;
+  string nix_fragment = 5;
+  bool admin_secret_set = 6;
+}
+
+message CreateMailServerRequest {
+  string name = 1;
+  string spec_json = 2;
+  // Optional: write the admin secret in the same call. Empty leaves an
+  // existing secret alone; create fails when none has been set yet.
+  bytes admin_secret = 3;
+}
+message CreateMailServerResponse {
+  bool success = 1;
+  MailServer server = 2;
+  ApplyAction action = 3;
+  repeated string changed_fields = 4;
+}
+message GetMailServerRequest { string name = 1; }
+message GetMailServerResponse { MailServer server = 1; }
+message ListMailServersRequest {}
+message ListMailServersResponse { repeated MailServer servers = 1; }
+message DeleteMailServerRequest { string name = 1; }
+message DeleteMailServerResponse { bool success = 1; }
+
+message SetMailAdminSecretRequest {
+  string name = 1; // MailServer name
+  bytes content = 2;
+}
+message SetMailAdminSecretResponse {
+  bool success = 1;
+  string node = 2;
 }
 
 // ============================================================================

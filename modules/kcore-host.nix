@@ -146,6 +146,7 @@ in
     ./kcore-ceph.nix
     ./kcore-containers.nix
     ./kcore-ingress.nix
+    ./kcore-mail.nix
     ./kcore-metrics.nix
     ./kcore-postgresql-cluster.nix
     (lib.mkRemovedOptionModule [

@@ -121,6 +121,7 @@ pkgs.runCommand "kcore-host-eval"
     test ${lib.boolToString cfg.systemd.services.kcore-boot-confirm.enable} = true
     test -n ${lib.escapeShellArg cfg.systemd.services."kcore-vm-guest".serviceConfig.ExecStart}
     echo ${lib.escapeShellArg cfg.environment.etc."kcore/version".text} | grep -q 0.4.2
+    test ${lib.boolToString cfg.kcore.mail.enable} = false
     test ${lib.boolToString cfg.systemd.services.kcore-ingress.serviceConfig.DynamicUser} = true
     test ${lib.boolToString cfg.systemd.services.kcore-ingress.serviceConfig.NoNewPrivileges} = true
     echo ${lib.escapeShellArg cfg.systemd.services.kcore-ingress.serviceConfig.ExecStart} | grep -q hello

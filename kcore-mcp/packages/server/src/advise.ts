@@ -51,6 +51,7 @@ const INTENT: Array<[RegExp, string]> = [
   [/\bwaf polic(?:y|ies)\b/i, "waf-policy"],
   [/\bingress routes?\b/i, "ingress-route"],
   [/\bingress gateways?\b|\bhttps load balancer\b/i, "ingress-gateway"],
+  [/\bmail servers?\b|\bstalwart\b|\bsmtp\b|\bimap\b/i, "mail-server"],
   [/\bcluster updates?\b|\brolling update\b/i, "cluster-update"],
   [/\bvgpu hosts?\b|\bnode vgpu\b/i, "node-vgpu"],
   [/\bclusters?\b|\bcontext\b|\bbootstrap\b/i, "cluster"],
@@ -576,6 +577,37 @@ export function questionsFor(kind: ResourceKind, spec: Record<string, unknown>):
           { choices: ["1", "2", "3", "4"] },
         ),
       ].filter((item) => item.required || (item.id !== "name" && missing(spec, item.id)));
+    case "mail-server":
+      return [
+        question("name", "What should the mail server be called?", "kctl and Terraform refer to it by this name.", missing(spec, "name")),
+        question(
+          "node",
+          "Which kcoreOS node should run Stalwart?",
+          "Prefer a node with its own public IP and PTR record, not a busy hypervisor.",
+          missing(spec, "node"),
+          { example: "node-a" },
+        ),
+        question(
+          "hostname",
+          "What is the public mail hostname?",
+          "It becomes the SMTP banner, the TLS certificate name, and the web admin URL. PTR must match.",
+          missing(spec, "hostname"),
+          { example: "mail.example.com" },
+        ),
+        question(
+          "acme",
+          "What email should Let's Encrypt use, and should the first deploy use staging?",
+          "Staging avoids production rate limits until the certificate path works.",
+          missing(spec, "acme"),
+          { example: "postmaster@example.com, staging true" },
+        ),
+        question(
+          "adminSecret",
+          "What password (or hash) should the fallback admin account use?",
+          "Written to /etc/kcore/mail/admin-secret on the node. Never stored in the controller database.",
+          missing(spec, "adminSecret"),
+        ),
+      ].filter((item) => item.required);
     case "object-store":
       return [
         question("name", "What should the object store be called?", "The RGW service is reconciled under this name.", missing(spec, "name")),

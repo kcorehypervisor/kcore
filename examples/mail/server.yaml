@@ -1,0 +1,20 @@
+# MailServer: Stalwart on one kcoreOS node.
+# The admin secret is write-only. Apply it with:
+#   kctl mail secret set --name mx -f /path/to/admin-secret
+# or put `adminSecretFile` next to this document and use kctl apply -f
+# (kctl reads the file, strips the key from the stored spec, and calls
+# SetMailAdminSecret). Do not commit the secret.
+kind: MailServer
+metadata:
+  name: mx
+spec:
+  node: node-a
+  hostname: mail.example.com
+  extraHostnames:
+    - autoconfig.example.com
+    - mta-sts.example.com
+  acme:
+    email: postmaster@example.com
+    staging: true
+  httpPort: 8080
+  manageSieve: false

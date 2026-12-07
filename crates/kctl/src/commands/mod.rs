@@ -14,6 +14,7 @@ pub mod gpu;
 pub mod image;
 pub mod ingress;
 pub mod kubernetes;
+pub mod mail;
 pub mod migrate_session;
 pub mod network;
 pub mod node;

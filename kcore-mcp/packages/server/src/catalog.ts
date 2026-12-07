@@ -190,6 +190,15 @@ export const KINDS: ResourceKind[] = [
     immutable: ["name"],
   },
   {
+    id: "mail-server",
+    yamlKind: "MailServer",
+    title: "Mail server",
+    summary:
+      "Stalwart mail server on one kcoreOS node. Spec covers hostname, ACME, ManageSieve and the loopback HTTP port. Domains and accounts live in Stalwart. Pass adminSecret once; it is written outside the Nix store and never stored in the controller database.",
+    mutable: ["hostname", "extraHostnames", "acme", "httpPort", "manageSieve", "adminSecret"],
+    immutable: ["name", "node"],
+  },
+  {
     id: "image",
     yamlKind: "Image",
     title: "Node image",

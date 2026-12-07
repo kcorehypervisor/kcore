@@ -22,6 +22,7 @@ mod instant;
 mod issue_screen;
 mod live_migrate;
 mod lvm_ops;
+mod mail;
 mod nixgen_k8s;
 mod nixgen_slurm;
 mod path_safety;

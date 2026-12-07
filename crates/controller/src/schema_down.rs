@@ -475,6 +475,11 @@ ALTER TABLE nodes DROP COLUMN boot_id;",
         sql: "DROP TABLE IF EXISTS node_specs;",
         irreversible: false,
     },
+    SchemaDown {
+        version: 83,
+        sql: crate::db::MAIL_TABLES_DOWN,
+        irreversible: false,
+    },
 ];
 
 #[cfg(test)]

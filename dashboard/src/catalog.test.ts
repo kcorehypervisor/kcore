@@ -153,6 +153,7 @@ describe("Slurm and vGPU controls", () => {
     expect(resource("ingress-gateways").terraform).toEqual(["kcore_ingress_gateway"]);
     expect(resource("ingress-routes").terraform).toEqual(["kcore_ingress_route"]);
     expect(resource("waf-policies").terraform).toEqual(["kcore_waf_policy"]);
+    expect(resource("mail-servers").terraform).toEqual(["kcore_mail_server"]);
     expect(resource("gpus").terraform).toContain("kcore_vgpu_host");
   });
 });
@@ -257,5 +258,26 @@ describe("ingress controls", () => {
   it("sets a gateway secret file", async () => {
     await expect(action("ingress-gateways", "set-secret").run({ name: "edge", secret_name: "dns.env", content: "TOKEN=x" })).resolves.toEqual({ ok: true });
     await expect(action("ingress-gateways", "set-secret").run({ name: "edge", secret_name: "dns.env" })).rejects.toThrow(FormError);
+  });
+});
+
+describe("mail controls", () => {
+  beforeAll(() => {
+    setTransport(createRouterTransport((router) => serveUnary(router, Controller, true)));
+  });
+
+  const resource = (id: string) => RESOURCES.find((candidate) => candidate.id === id)!;
+  const action = (id: string, name: string) => resource(id).actions.find((candidate) => candidate.name === name)!;
+
+  it("plans and sets the admin secret", async () => {
+    expect(resource("mail-servers").checks).toEqual(["plan"]);
+    await expect(
+      action("mail-servers", "plan").run({
+        name: "mx",
+        spec: '{"node":"node-a","hostname":"mail.example.com","acme":{"email":"a@b.c"}}',
+      }),
+    ).resolves.toBeDefined();
+    await expect(action("mail-servers", "set-admin-secret").run({ name: "mx", content: "secret" })).resolves.toEqual({ ok: true });
+    await expect(action("mail-servers", "set-admin-secret").run({ name: "mx" })).rejects.toThrow(FormError);
   });
 });
