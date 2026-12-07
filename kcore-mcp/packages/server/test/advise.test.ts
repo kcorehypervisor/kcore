@@ -118,8 +118,13 @@ test("cluster advice asks for the controller address", () => {
 
 test("ingress resources are recognised and ask for what they need", () => {
   assert.equal(inferKind("set up an ingress gateway for shop.example.com"), "ingress-gateway");
+  assert.equal(inferKind("deploy a mail server with stalwart"), "mail-server");
   assert.equal(inferKind("add an ingress route for the shop"), "ingress-route");
   assert.equal(inferKind("create a waf policy"), "waf-policy");
+  const mail = advise({ kind: "mail-server", spec: {} });
+  assert.ok(mail.blocking.some((q) => q.id === "hostname"));
+  assert.ok(mail.blocking.some((q) => q.id === "adminSecret"));
+
   const gateway = advise({ kind: "ingress-gateway", spec: {} });
   assert.deepEqual(
     gateway.blocking.map((item) => item.id),

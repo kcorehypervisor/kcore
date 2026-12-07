@@ -1,4 +1,5 @@
 mod ingress;
+mod mail;
 mod postgresql;
 mod volume_move_rpc;
 
@@ -1645,6 +1646,8 @@ impl ControllerService {
             &module_features,
         );
         let nix_config = nixgen::with_ingress(nix_config, ingress_nix.as_ref());
+        let mail_nix = self.mail_nix_for_node(&node.id, &node.hostname);
+        let nix_config = nixgen::with_mail(nix_config, mail_nix.as_ref());
 
         for vm in &vms {
             if vm.image_url.is_empty() {
@@ -19943,6 +19946,48 @@ impl controller_proto::controller_server::Controller for ControllerService {
         request: Request<controller_proto::SetIngressSecretRequest>,
     ) -> Result<Response<controller_proto::SetIngressSecretResponse>, Status> {
         self.ingress_set_secret(request).await
+    }
+
+    async fn plan_mail(
+        &self,
+        request: Request<controller_proto::PlanMailRequest>,
+    ) -> Result<Response<controller_proto::PlanMailResponse>, Status> {
+        self.mail_plan(request).await
+    }
+
+    async fn create_mail_server(
+        &self,
+        request: Request<controller_proto::CreateMailServerRequest>,
+    ) -> Result<Response<controller_proto::CreateMailServerResponse>, Status> {
+        self.mail_create(request).await
+    }
+
+    async fn get_mail_server(
+        &self,
+        request: Request<controller_proto::GetMailServerRequest>,
+    ) -> Result<Response<controller_proto::GetMailServerResponse>, Status> {
+        self.mail_get(request).await
+    }
+
+    async fn list_mail_servers(
+        &self,
+        request: Request<controller_proto::ListMailServersRequest>,
+    ) -> Result<Response<controller_proto::ListMailServersResponse>, Status> {
+        self.mail_list(request).await
+    }
+
+    async fn delete_mail_server(
+        &self,
+        request: Request<controller_proto::DeleteMailServerRequest>,
+    ) -> Result<Response<controller_proto::DeleteMailServerResponse>, Status> {
+        self.mail_delete(request).await
+    }
+
+    async fn set_mail_admin_secret(
+        &self,
+        request: Request<controller_proto::SetMailAdminSecretRequest>,
+    ) -> Result<Response<controller_proto::SetMailAdminSecretResponse>, Status> {
+        self.mail_set_admin_secret(request).await
     }
 
     async fn create_object_store(

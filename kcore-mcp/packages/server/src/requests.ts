@@ -100,6 +100,8 @@ export function buildApply(kind: ResourceKind, spec: Record<string, unknown>): R
       return [{ target: "controller", method: "createIngressRoute", request: ingressRequest(spec) }];
     case "waf-policy":
       return [{ target: "controller", method: "createWafPolicy", request: ingressRequest(spec) }];
+    case "mail-server":
+      return [{ target: "controller", method: "createMailServer", request: mailServerRequest(spec) }];
     case "object-store":
       return [{ target: "controller", method: "createObjectStore", request: { objectStore: objectStoreMessage(spec) } }];
     case "cluster-update":
@@ -198,6 +200,10 @@ export function buildRead(kind: ResourceKind, name?: string): RpcCall {
       return named
         ? { target: "controller", method: "getWafPolicy", request: { name: named } }
         : { target: "controller", method: "listWafPolicies", request: {} };
+    case "mail-server":
+      return named
+        ? { target: "controller", method: "getMailServer", request: { name: named } }
+        : { target: "controller", method: "listMailServers", request: {} };
     case "object-store":
       return named
         ? { target: "controller", method: "getObjectStore", request: { name: named } }
@@ -269,6 +275,8 @@ export function buildDelete(kind: ResourceKind, name: string): RpcCall {
       return { target: "controller", method: "deleteIngressRoute", request: { name: id } };
     case "waf-policy":
       return { target: "controller", method: "deleteWafPolicy", request: { name: id } };
+    case "mail-server":
+      return { target: "controller", method: "deleteMailServer", request: { name: id } };
     case "object-store":
       return { target: "controller", method: "deleteObjectStore", request: { name: id } };
     case "slurm-cluster":
@@ -296,6 +304,14 @@ export function buildPlanCall(kind: ResourceKind, spec: Record<string, unknown>,
         gateway,
         documents: [{ kind: kind.yamlKind, name: request.name, specJson: request.specJson }],
       },
+    };
+  }
+  if (kind.id === "mail-server") {
+    const request = mailServerRequest(spec);
+    return {
+      target: "controller",
+      method: "planMail",
+      request: { name: request.name, specJson: request.specJson },
     };
   }
   if (kind.id === "disk-layout") {
@@ -1169,6 +1185,33 @@ function ingressRequest(spec: Record<string, unknown>): { name: string; specJson
   void _name;
   void _kind;
   return { name, specJson: JSON.stringify(rest) };
+}
+
+/**
+ * MailServer create: strip name/kind/adminSecret from the stored spec, and
+ * forward adminSecret only as write-only bytes on CreateMailServer.
+ */
+function mailServerRequest(spec: Record<string, unknown>): {
+  name: string;
+  specJson: string;
+  adminSecret: Uint8Array;
+} {
+  const name = assertName(required(spec, "name", "name"), "name");
+  const {
+    name: _name,
+    kind: _kind,
+    adminSecret: adminSecretRaw,
+    adminSecretFile: _file,
+    ...rest
+  } = spec;
+  void _name;
+  void _kind;
+  void _file;
+  let adminSecret = new Uint8Array();
+  if (typeof adminSecretRaw === "string" && adminSecretRaw.length > 0) {
+    adminSecret = new TextEncoder().encode(adminSecretRaw);
+  }
+  return { name, specJson: JSON.stringify(rest), adminSecret };
 }
 
 function filesystemMessage(spec: Record<string, unknown>): Record<string, unknown> {

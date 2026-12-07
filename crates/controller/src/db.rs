@@ -5,12 +5,14 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 mod auth_store;
 mod ingress_store;
+mod mail_store;
 mod postgresql_store;
 pub use auth_store::{AuthTokenRow, OperatorCredentials};
 pub use ingress_store::{
     IngressGatewayRow, IngressGatewayStatusRow, IngressRouteRow, IngressRouteStatusRow,
     WafEventFilter, WafEventRow, WafPolicyRow, INGRESS_TABLES_DOWN,
 };
+pub use mail_store::{MailServerRow, MailServerStatusRow, MAIL_TABLES_DOWN};
 pub use postgresql_store::{
     PgCertRow, PgClusterRow, PgMemberRow, PgOperationRow, PgSecretRow, POSTGRESQL_TABLES_DOWN,
 };
@@ -1013,7 +1015,7 @@ fn insert_outbox_on(
 }
 
 /// Schema version written by [`Database::migrate`].
-pub const SCHEMA_VERSION: i32 = 84;
+pub const SCHEMA_VERSION: i32 = 85;
 
 /// Oldest schema a previous controller binary can still open after this release.
 /// Versions 57 and 59 only add `node_host_status`. Version 58 is unused so a
@@ -1030,6 +1032,7 @@ pub const SCHEMA_VERSION: i32 = 84;
 /// presented to the controller. Version 72 adds the PostgreSQL cluster
 /// tables, which an older reader never selects. Version 73 adds the
 /// enterprise `subscription` table, which an older reader never selects.
+/// Version 85 adds the mail server tables, which an older reader never selects.
 /// Older readers select the original columns and still open the file.
 pub const MIN_COMPATIBLE_SCHEMA_READER: i32 = 56;
 
@@ -2874,6 +2877,10 @@ impl Database {
                 )?;
                 Ok(())
             })();
+        }
+
+        if version < 85 {
+            conn.execute_batch(mail_store::MAIL_TABLES)?;
         }
 
         const CURRENT_VERSION: i32 = SCHEMA_VERSION;

@@ -175,10 +175,37 @@ source to its users.
 nix build -L .#checks.x86_64-linux.kcore-mail
 ```
 
+## Controller resource
+
+A `MailServer` names one registered kcoreOS node. The controller writes
+`/etc/kcore/mail/admin-secret` and splices `kcore.mail` into that node's Nix
+module (`kcore-vms.nix`), then rebuilds. Domains and accounts still live in
+Stalwart.
+
+```bash
+kctl mail plan -f examples/mail/server.yaml
+kctl apply -f examples/mail/server.yaml   # with adminSecretFile next to the kind, or:
+kctl mail secret set --name mx -f /path/to/admin-secret
+kctl get mail-server mx
+```
+
+| Client | Surface |
+|--------|---------|
+| API | `PlanMail`, `CreateMailServer`, `GetMailServer`, `ListMailServers`, `DeleteMailServer`, `SetMailAdminSecret` |
+| YAML | `kind: MailServer` |
+| Terraform | `kcore_mail_server`, data source `kcore_mail_servers` |
+| MCP | kind `mail-server` |
+
+`node` is immutable. One MailServer per node. The admin secret is write-only:
+never in `spec_json`, Get, or List. Create fails until a secret has been
+written (pass `admin_secret` on create, or create then `SetMailAdminSecret`).
+
+The module remains importable for a NixOS guest you configure by hand. The
+controller never pushes Nix into a guest VM.
+
 ## Out of scope (v1)
 
 - Declarative domains and accounts (they live in Stalwart's directory)
 - Webmail (Stalwart has none; Roundcube or similar can sit behind the same nginx)
 - Clustered Stalwart (FoundationDB or PostgreSQL storage, several nodes)
-- Controller or `kctl` integration
 - The Stalwart enterprise build

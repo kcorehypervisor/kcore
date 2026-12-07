@@ -813,6 +813,91 @@ pub fn with_ingress(config: String, ingress: Option<&IngressNix>) -> String {
     splice_module_block(config, &block)
 }
 
+/// The `kcore.mail` settings of one mail node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailNix {
+    pub hostname: String,
+    pub extra_hostnames: Vec<String>,
+    pub acme_email: String,
+    pub acme_staging: bool,
+    pub http_port: u16,
+    pub manage_sieve: bool,
+}
+
+/// Append `kcore.mail` to a generated node module.
+///
+/// Hostnames and the ACME email must be Nix-safe; anything else leaves the
+/// block out. The admin secret path is fixed at
+/// [`crate::mail_spec::ADMIN_SECRET_PATH`].
+pub fn with_mail(config: String, mail: Option<&MailNix>) -> String {
+    let Some(mail) = mail else {
+        return config;
+    };
+    let Some(block) = render_mail(mail) else {
+        return config;
+    };
+    splice_module_block(config, &block)
+}
+
+/// Render only the `kcore.mail` block (for plan output).
+pub fn render_mail_fragment(mail: &MailNix) -> Option<String> {
+    render_mail(mail)
+}
+
+fn render_mail(mail: &MailNix) -> Option<String> {
+    let unsafe_str = |s: &str| {
+        s.chars()
+            .any(|c| c.is_control() || c == '"' || c == '\\' || c == '$')
+    };
+    if mail.hostname.is_empty() || unsafe_str(&mail.hostname) {
+        return None;
+    }
+    if mail
+        .extra_hostnames
+        .iter()
+        .any(|h| h.is_empty() || unsafe_str(h))
+    {
+        return None;
+    }
+    if mail.acme_email.is_empty() || unsafe_str(&mail.acme_email) {
+        return None;
+    }
+    if mail.http_port == 0 {
+        return None;
+    }
+    let extras = mail
+        .extra_hostnames
+        .iter()
+        .map(|h| format!("\"{}\"", nix_escape(h)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out = String::from("  kcore.mail = {\n    enable = true;\n");
+    out.push_str(&format!(
+        "    hostname = \"{}\";\n",
+        nix_escape(&mail.hostname)
+    ));
+    out.push_str(&format!("    extraHostnames = [ {extras} ];\n"));
+    out.push_str(&format!(
+        "    acme.email = \"{}\";\n",
+        nix_escape(&mail.acme_email)
+    ));
+    out.push_str(&format!(
+        "    acme.staging = {};\n",
+        if mail.acme_staging { "true" } else { "false" }
+    ));
+    out.push_str(&format!(
+        "    adminSecretFile = \"{}\";\n",
+        crate::mail_spec::ADMIN_SECRET_PATH
+    ));
+    out.push_str(&format!("    httpPort = {};\n", mail.http_port));
+    out.push_str(&format!(
+        "    manageSieve.enable = {};\n",
+        if mail.manage_sieve { "true" } else { "false" }
+    ));
+    out.push_str("  };\n");
+    Some(out)
+}
+
 fn splice_module_block(config: String, block: &str) -> String {
     let trimmed = config.trim_end();
     let Some(body) = trimmed.strip_suffix('}') else {
@@ -965,6 +1050,47 @@ mod tests {
         let mut bad = ingress(false);
         bad.acme_email = "a@b\" ;".into();
         assert_eq!(with_ingress(base.clone(), Some(&bad)), base);
+    }
+
+    fn mail() -> MailNix {
+        MailNix {
+            hostname: "mail.example.com".into(),
+            extra_hostnames: vec!["autoconfig.example.com".into()],
+            acme_email: "postmaster@example.com".into(),
+            acme_staging: true,
+            http_port: 8080,
+            manage_sieve: true,
+        }
+    }
+
+    #[test]
+    fn with_mail_appends_a_module_block() {
+        let base = "{ config, pkgs, ... }:\n{\n  networking.hostName = \"n\";\n}\n".to_string();
+        let out = with_mail(base.clone(), Some(&mail()));
+        assert!(out.contains("kcore.mail = {"), "{out}");
+        assert!(out.contains("hostname = \"mail.example.com\";"));
+        assert!(out.contains("extraHostnames = [ \"autoconfig.example.com\" ];"));
+        assert!(out.contains("acme.email = \"postmaster@example.com\";"));
+        assert!(out.contains("acme.staging = true;"));
+        assert!(out.contains("adminSecretFile = \"/etc/kcore/mail/admin-secret\";"));
+        assert!(out.contains("httpPort = 8080;"));
+        assert!(out.contains("manageSieve.enable = true;"));
+        assert!(out.trim_end().ends_with('}'));
+        assert_eq!(
+            with_mail(base, None),
+            "{ config, pkgs, ... }:\n{\n  networking.hostName = \"n\";\n}\n"
+        );
+    }
+
+    #[test]
+    fn with_mail_refuses_unsafe_values() {
+        let base = "{\n}\n".to_string();
+        let mut bad = mail();
+        bad.hostname = "mail\"; evil = true; #".into();
+        assert_eq!(with_mail(base.clone(), Some(&bad)), base);
+        let mut bad = mail();
+        bad.acme_email = "a@b\" ;".into();
+        assert_eq!(with_mail(base.clone(), Some(&bad)), base);
     }
     use crate::db::VolumeRow;
 

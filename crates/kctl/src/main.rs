@@ -122,6 +122,11 @@ enum Command {
         #[command(subcommand)]
         action: IngressAction,
     },
+    /// Mail server: plan a configuration, set the admin secret
+    Mail {
+        #[command(subcommand)]
+        action: MailAction,
+    },
     /// Start a resource
     Start {
         #[command(subcommand)]
@@ -958,6 +963,33 @@ enum IngressSecretAction {
 }
 
 #[derive(Subcommand)]
+enum MailAction {
+    /// Validate a MailServer manifest against the cluster
+    Plan {
+        /// MailServer manifest
+        #[arg(short = 'f', long = "filename", required = true)]
+        file: String,
+    },
+    /// Write the Stalwart admin secret on the mail server's node
+    Secret {
+        #[command(subcommand)]
+        action: MailSecretAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum MailSecretAction {
+    /// Write /etc/kcore/mail/admin-secret on the MailServer's node
+    Set {
+        #[arg(long)]
+        name: String,
+        /// Read the content from this file, or `-` for stdin
+        #[arg(short = 'f', long = "filename")]
+        file: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum IngressWafAction {
     /// Set a route's WAF mode: detect, block or off
     #[command(name = "set-mode")]
@@ -991,6 +1023,9 @@ enum DeleteResource {
     /// Delete a WafPolicy
     #[command(name = "waf-policy", alias = "wafpolicy")]
     WafPolicy { name: String },
+    /// Delete a MailServer
+    #[command(name = "mail-server", alias = "mailserver")]
+    MailServer { name: String },
     /// Delete a virtual machine
     Vm {
         /// VM ID or name
@@ -1535,6 +1570,9 @@ enum GetResource {
         alias = "ingressgateway"
     )]
     IngressGateways { name: Option<String> },
+    /// List MailServers, or describe one when NAME is given
+    #[command(name = "mail-servers", alias = "mail-server", alias = "mailserver")]
+    MailServers { name: Option<String> },
     /// List IngressRoutes, or describe one when NAME is given
     #[command(
         name = "ingress-routes",
@@ -1769,6 +1807,9 @@ enum DescribeResource {
     /// Describe a WafPolicy
     #[command(name = "waf-policy", alias = "wafpolicy")]
     WafPolicy { name: String },
+    /// Describe a MailServer
+    #[command(name = "mail-server", alias = "mailserver")]
+    MailServer { name: String },
     /// Describe a virtual machine
     #[command(alias = "vms")]
     Vm {
@@ -3829,6 +3870,21 @@ async fn main() {
             let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
             commands::ingress::secret_set(&info, gateway, name, file).await
         }
+        Command::Mail {
+            action: MailAction::Plan { file },
+        } => {
+            let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+            commands::mail::plan(&info, file).await
+        }
+        Command::Mail {
+            action:
+                MailAction::Secret {
+                    action: MailSecretAction::Set { name, file },
+                },
+        } => {
+            let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+            commands::mail::secret_set(&info, name, file).await
+        }
         Command::Ingress {
             action:
                 IngressAction::Waf {
@@ -3869,6 +3925,27 @@ async fn main() {
         } => {
             let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
             commands::ingress::delete(&info, commands::ingress::KIND_POLICY, name).await
+        }
+        Command::Delete {
+            resource: DeleteResource::MailServer { name },
+        } => {
+            let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+            commands::mail::delete(&info, name).await
+        }
+        Command::Get {
+            resource: GetResource::MailServers { name },
+        } => {
+            let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+            match name {
+                Some(n) => commands::mail::describe(&info, n).await,
+                None => commands::mail::list(&info).await,
+            }
+        }
+        Command::Describe {
+            resource: DescribeResource::MailServer { name },
+        } => {
+            let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+            commands::mail::describe(&info, name).await
         }
         Command::Get {
             resource: GetResource::IngressGateways { name },

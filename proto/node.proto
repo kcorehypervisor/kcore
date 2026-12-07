@@ -125,6 +125,12 @@ service NodeAdmin {
   rpc ExportIngressStore(ExportIngressStoreRequest) returns (ExportIngressStoreResponse);
   rpc ImportIngressStore(ImportIngressStoreRequest) returns (ImportIngressStoreResponse);
 
+  // Mail server: write the Stalwart admin secret and report unit state.
+  // feature: mail since: 0.9.1
+  rpc WriteMailAdminSecret(WriteMailAdminSecretRequest) returns (WriteMailAdminSecretResponse);
+  // feature: mail since: 0.9.1
+  rpc GetMailStatus(GetMailStatusRequest) returns (GetMailStatusResponse);
+
   // GetNixApplyStatus reports whether the rebuild started by a previous
   // ApplyNixConfig has finished activating. Callers that must observe the new
   // configuration (live migration handoff, drain) poll this before continuing.
@@ -2644,6 +2650,29 @@ message WriteIngressSecretRequest {
   bytes content = 2;
 }
 message WriteIngressSecretResponse { bool success = 1; string path = 2; }
+
+message WriteMailAdminSecretRequest {
+  // feature: mail since: 0.9.1
+  bytes content = 1;
+}
+message WriteMailAdminSecretResponse {
+  // feature: mail since: 0.9.1
+  bool success = 1;
+  // feature: mail since: 0.9.1
+  string path = 2;
+}
+
+message GetMailStatusRequest {}
+message GetMailStatusResponse {
+  // feature: mail since: 0.9.1
+  bool admin_secret_present = 1;
+  // feature: mail since: 0.9.1
+  bool stalwart_active = 2;
+  // feature: mail since: 0.9.1
+  bool nginx_active = 3;
+  // feature: mail since: 0.9.1
+  string message = 4;
+}
 
 message ExportIngressStoreRequest {}
 message ExportIngressStoreResponse {

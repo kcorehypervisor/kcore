@@ -20,6 +20,7 @@ pub const REASON_CLIENT_TOO_OLD: &str = "CLIENT_TOO_OLD";
 pub const REASON_AGENT_AHEAD: &str = "AGENT_AHEAD";
 pub const REASON_PEER_OUTSIDE_WINDOW: &str = "PEER_OUTSIDE_WINDOW";
 pub const FEATURE_CORE: &str = "core";
+pub const FEATURE_MAIL: &str = "mail";
 pub const API_VERSION_V1: &str = "kcore.io/v1";
 pub const API_VERSION_V1BETA1: &str = "kcore.io/v1beta1";
 

@@ -485,6 +485,11 @@ ALTER TABLE nodes DROP COLUMN boot_id;",
         sql: "ALTER TABLE volumes DROP COLUMN ceph_cluster;",
         irreversible: false,
     },
+    SchemaDown {
+        version: 85,
+        sql: crate::db::MAIL_TABLES_DOWN,
+        irreversible: false,
+    },
 ];
 
 #[cfg(test)]

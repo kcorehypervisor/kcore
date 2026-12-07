@@ -25,6 +25,7 @@ The clients are `kctl` (commands and `apply -f` manifests), the Terraform provid
 | Cluster version and canary | `update version` (`--reboot`), `update cluster promote` | `Cluster` `spec.version` / `spec.update` | `kcore_cluster` (`version`, `update`), `kcore_cluster_version` (deprecated) | `set-version` (`reboot`), `promote-update` | Release page | `examples/cluster` |
 | Slurm cluster | yes | `SlurmCluster` | `kcore_slurm_cluster` | `slurm-cluster` | yes | `examples/slurm` |
 | Ingress gateway, route, WAF policy | yes | `IngressGateway`, `IngressRoute`, `WafPolicy` | `kcore_ingress_gateway`, `kcore_ingress_route`, `kcore_waf_policy` | `ingress-gateway`, `ingress-route`, `waf-policy` | yes | `examples/ingress` |
+| Mail server | yes | `MailServer` | `kcore_mail_server` | `mail-server` | yes | `examples/mail` |
 | vGPU host (NVIDIA, Intel, AMD) | yes | `NodeVgpu` | `kcore_vgpu_host` | `node-vgpu` | node actions | `examples/vgpu` |
 | Operator and roles | yes | `Operator` | `kcore_operator` | `operator`, role operations | yes | `examples/operator` |
 | Node | yes | `Node` (`NodeInstall` deprecated), or `Cluster` `spec.nodes` | `kcore_node` (client of `Node`; day-2 spec reconciliation pending), or `kcore_cluster` `node` blocks | `node` (read, delete), `installToDisk` (client of `Node`; day-2 `PlanNodeSpec`/`ApplyNodeSpec` typed tools pending), node operations | yes | `examples/node`, `examples/cluster` |
@@ -52,7 +53,8 @@ MCP:
 Terraform (separate repository, [#11](https://github.com/kcorehypervisor/terraform-provider-kcore/pull/11)):
 
 - `kcore_postgresql` resource and data source.
-- Read-only list data sources: `kcore_volumes`, `kcore_security_groups`, `kcore_ssh_keys`, `kcore_operators`, `kcore_ingress_gateways`, `kcore_ingress_routes`, `kcore_waf_policies`, `kcore_cluster_updates`.
+- `kcore_mail_server` resource and `kcore_mail_servers` data source (write-only `admin_secret`).
+- Read-only list data sources: `kcore_volumes`, `kcore_security_groups`, `kcore_ssh_keys`, `kcore_operators`, `kcore_ingress_gateways`, `kcore_ingress_routes`, `kcore_waf_policies`, `kcore_mail_servers`, `kcore_cluster_updates`.
 - Bindings regenerated from this proto (adds `GetCrlResponse.issuer_pem`).
 
 Dashboard:

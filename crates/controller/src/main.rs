@@ -55,6 +55,7 @@ mod kubernetes_s3;
 mod kubernetes_upgrade;
 mod kubernetes_versions;
 mod local_migrate;
+mod mail_spec;
 mod metrics_targets;
 mod net_policy;
 mod nixgen;

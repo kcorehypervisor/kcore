@@ -1438,6 +1438,63 @@ export const RESOURCES: Resource[] = [
     ],
   },
   {
+    id: "mail-servers",
+    noun: "mail server",
+    title: "Mail servers",
+    group: "Services",
+    terraform: ["kcore_mail_server"],
+    kctl: "get mail-servers",
+    idField: "name",
+    refreshMs: 10000,
+    fields: [f("name", "Name", true), specField("Spec (JSON)"), secret("admin_secret", "Admin secret")],
+    checks: ["plan"],
+    list: async () =>
+      rowsOf(await controller.listMailServers({}), "servers").map((row) => {
+        const status = (row.status ?? {}) as Row;
+        return {
+          ...row,
+          phase: status.phase,
+          message: status.message,
+          admin_secret_set: status.admin_secret_set,
+        };
+      }),
+    create: async (v) => {
+      const resp = await controller.createMailServer({
+        name: required(v, "name"),
+        specJson: specJson(v),
+        adminSecret: new TextEncoder().encode(required(v, "admin_secret")),
+      });
+      return ok(resp, { action: resp.action });
+    },
+    inspect: async (key) => {
+      const server = rowOf(await controller.getMailServer({ name: key })).server as Row;
+      return { detail: { ...server, spec_json: parsedSpec(server) } };
+    },
+    actions: [
+      act("plan", "Plan", false, [], async (v) => {
+        const resp = await controller.planMail({ name: required(v, "name"), specJson: specJson(v) });
+        return { ok: true, plan: resp };
+      }),
+      act(
+        "set-admin-secret",
+        "Set admin secret",
+        true,
+        [secret("content", "Content")],
+        async (v) => {
+          await controller.setMailAdminSecret({
+            name: ident(v),
+            content: new TextEncoder().encode(required(v, "content")),
+          });
+          return { ok: true };
+        },
+      ),
+      act("delete", "Delete", true, [], async (v) => {
+        await controller.deleteMailServer({ name: ident(v) });
+        return { ok: true };
+      }),
+    ],
+  },
+  {
     id: "ingress-routes",
     noun: "ingress route",
     title: "Ingress routes",
