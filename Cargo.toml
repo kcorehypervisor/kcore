@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/kcore-api",
+    "crates/kcore-croit",
     "crates/kcore-gpu",
     "crates/kcore-sanitize",
     "crates/kcore-disko-types",

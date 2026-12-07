@@ -184,6 +184,25 @@ struct ManifestExternal {
     client_keyring: String,
     #[serde(default)]
     client_name: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    ui_url: String,
+    #[serde(default)]
+    clients: Vec<String>,
+    #[serde(default)]
+    croit: Option<ManifestExternalCroit>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifestExternalCroit {
+    api_url: String,
+    token_file: String,
+    #[serde(default)]
+    access: String,
 }
 
 fn parse_manifest(file: &str) -> Result<CephClusterManifest> {
@@ -264,6 +283,18 @@ fn to_proto_spec(spec: &ManifestSpec) -> controller_proto::CephClusterSpec {
                 pool: e.pool.clone(),
                 client_keyring: e.client_keyring.clone(),
                 client_name: e.client_name.clone(),
+                mode: e.mode.clone(),
+                provider: e.provider.clone(),
+                ui_url: e.ui_url.clone(),
+                clients: e.clients.clone(),
+                croit: e
+                    .croit
+                    .as_ref()
+                    .map(|c| controller_proto::CephExternalCroitSpec {
+                        api_url: c.api_url.clone(),
+                        token_file: c.token_file.clone(),
+                        access: c.access.clone(),
+                    }),
             }),
         failure_domain: spec.failure_domain.clone(),
         stretch: spec.stretch,
@@ -439,7 +470,19 @@ pub async fn get(info: &ConnectionInfo, name: &str) -> Result<()> {
         println!("Cache policy: {}", spec.cache_policy);
     }
     if let Some(ext) = &spec.external {
-        println!("External:   monHosts={} pool={}", ext.mon_hosts, ext.pool);
+        println!(
+            "External:   provider={} monHosts={} pool={}",
+            if ext.provider.is_empty() {
+                "generic"
+            } else {
+                &ext.provider
+            },
+            ext.mon_hosts,
+            ext.pool
+        );
+        if !ext.ui_url.is_empty() {
+            println!("UI:         {}", ext.ui_url);
+        }
     }
     if !spec.lost_members.is_empty() {
         println!("Lost members: {}", spec.lost_members.join(", "));
@@ -734,5 +777,32 @@ spec:
         assert_eq!(proto.nodes[0].role, "mon");
         assert_eq!(proto.lost_members, vec!["dead-1".to_string()]);
         assert_eq!(proto.recovery.as_ref().unwrap().max_backfills, 1);
+    }
+
+    #[test]
+    fn to_proto_spec_reads_croit_external_config() {
+        let manifest = r#"
+kind: CephCluster
+metadata:
+  name: croit
+spec:
+  external:
+    mode: external
+    provider: croit
+    uiUrl: https://croit.example/
+    monHosts: "10.0.0.1:6789"
+    pool: kcore-vms
+    clients: [node-1]
+    croit:
+      apiUrl: https://croit.example/api
+      tokenFile: /run/credentials/croit-token
+      access: write
+"#;
+        let manifest: CephClusterManifest = serde_yaml::from_str(manifest).unwrap();
+        let proto = to_proto_spec(&manifest.spec);
+        let external = proto.external.unwrap();
+        assert_eq!(external.provider, "croit");
+        assert_eq!(external.clients, vec!["node-1"]);
+        assert_eq!(external.croit.unwrap().access, "write");
     }
 }

@@ -1,5 +1,6 @@
 # Eval-only guard: kcore.ceph.enable must evaluate (incl. the pinned ceph
 # overlay and firewall ports) without requiring a full system build.
+# Also checks the clientOnly role used by external / croit clusters.
 {
   pkgs,
   lib,
@@ -39,6 +40,31 @@ let
   ranges = cfg.networking.firewall.allowedTCPPortRanges;
   hasPort = p: lib.elem p ports;
   hasRange = from: to: lib.any (r: r.from == from && r.to == to) ranges;
+
+  clientEval = nixosSystem {
+    inherit (pkgs) system;
+    modules = [
+      ../modules/kcore-ceph.nix
+      (_: {
+        networking.hostName = "ceph-client";
+        system.stateVersion = "25.11";
+        boot.loader.grub.enable = false;
+        fileSystems."/" = {
+          device = "nodev";
+          fsType = "tmpfs";
+        };
+        kcore.ceph = {
+          enable = true;
+          clientOnly = true;
+          enableMon = false;
+          enableMgr = false;
+          enableOsd = false;
+          enableDashboard = false;
+        };
+      })
+    ];
+  };
+  clientCfg = clientEval.config;
 in
 assert cfg.kcore.ceph.enable;
 assert hasPort 3300;
@@ -53,6 +79,19 @@ assert cfg.systemd.services ? "ceph-osd@";
 assert cfg.systemd.services ? "ceph-volume-activate";
 assert cfg.systemd.services."ceph-osd@".serviceConfig.ExecStart != null;
 assert cfg.systemd.services.ceph-volume-activate.serviceConfig.ExecStart != null;
+
+# Client-only: package + nbd/rbd, no firewall ports, no mon/mgr/OSD units.
+assert clientCfg.kcore.ceph.enable;
+assert clientCfg.kcore.ceph.clientOnly;
+assert lib.elem "nbd" clientCfg.boot.kernelModules;
+assert lib.elem "rbd" clientCfg.boot.kernelModules;
+assert !(clientCfg.systemd.services ? "ceph-osd@");
+assert !(clientCfg.systemd.services ? "ceph-volume-activate");
+assert !(lib.elem 6789 clientCfg.networking.firewall.allowedTCPPorts);
+assert !(lib.elem 3300 clientCfg.networking.firewall.allowedTCPPorts);
+assert !(clientCfg.services ? "ceph") || !(clientCfg.services.ceph.enable or false);
+assert clientCfg.kcore.ceph.package.pname or clientCfg.kcore.ceph.package.name != "";
+
 pkgs.runCommand "ceph-module-eval-ok" { } ''
   echo ok > "$out"
 ''

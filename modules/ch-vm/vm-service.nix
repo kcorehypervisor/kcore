@@ -241,10 +241,13 @@ let
       # rejects ("secret too big 32"), so images are mapped with rbd-nbd and
       # exposed under the stable /dev/rbd/<pool>/<image> symlink. The nbd daemon
       # runs in its own transient scope so it outlives this unit's cgroup.
+      rbdUserArgs = if cfg.rbdUser != "" then "--id ${lib.escapeShellArg cfg.rbdUser}" else "";
       rbdNbdFunctions = ''
         export PATH="${pkgs.ceph}/bin:${pkgs.jq}/bin:${pkgs.kmod}/bin:${pkgs.util-linux}/bin:$PATH"
+        RBD_USER_ARGS="${rbdUserArgs}"
         nbd_dev() {
-          rbd device list -t nbd --format json 2>/dev/null \
+          # shellcheck disable=SC2086
+          rbd $RBD_USER_ARGS device list -t nbd --format json 2>/dev/null \
             | jq -r --arg p "''${1%%/*}" --arg i "''${1#*/}" \
               '[.[] | select(.pool == $p and .image == $i and ((.snap // "") | . == "" or . == "-"))][0].device // empty'
         }
@@ -258,7 +261,8 @@ let
         map_one() {
           local IMAGE="$1"
           local RBD_DEV="/dev/rbd/$IMAGE"
-          if ! rbd info "$IMAGE" >/dev/null 2>&1; then
+          # shellcheck disable=SC2086
+          if ! rbd $RBD_USER_ARGS info "$IMAGE" >/dev/null 2>&1; then
             echo "ERROR: RBD image $IMAGE does not exist; create/attach the volume via kctl first"
             exit 1
           fi
@@ -269,10 +273,12 @@ let
           # watcher, so a failover looks successful while the guest cannot write.
           if [ -n "$DEV" ]; then
             local watchers
-            watchers="$(rbd status "$IMAGE" --format json 2>/dev/null | jq -r '(.watchers // []) | length' || true)"
+            # shellcheck disable=SC2086
+            watchers="$(rbd $RBD_USER_ARGS status "$IMAGE" --format json 2>/dev/null | jq -r '(.watchers // []) | length' || true)"
             if [ "$watchers" = "0" ]; then
               echo "RBD $IMAGE is mapped at $DEV with no watcher; mapping it again"
-              rbd device unmap -t nbd "$DEV" || true
+              # shellcheck disable=SC2086
+              rbd $RBD_USER_ARGS device unmap -t nbd "$DEV" || true
               DEV=""
             fi
           fi
@@ -280,8 +286,9 @@ let
             modprobe nbd || true
             local CACHE_POLICY="''${KCORE_RBD_CACHE_POLICY:-writeback}"
             case "$CACHE_POLICY" in writeback|writethrough) ;; *) CACHE_POLICY=writeback ;; esac
+            # shellcheck disable=SC2086
             DEV="$(${pkgs.systemd}/bin/systemd-run --scope --quiet --collect -- \
-              rbd device map -t nbd --rbd-cache=true --rbd-cache-policy="$CACHE_POLICY" \
+              rbd $RBD_USER_ARGS device map -t nbd --rbd-cache=true --rbd-cache-policy="$CACHE_POLICY" \
                 --rbd-readahead-trigger-requests=1 --rbd-readahead-max-bytes=4194304 \
                 --rbd-readahead-disable-after-bytes=0 "$IMAGE" | tail -1)"
           fi

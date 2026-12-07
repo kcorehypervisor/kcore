@@ -49,6 +49,8 @@ struct VolumeSpec {
     from_snapshot: Option<String>,
     #[serde(default)]
     encrypt: bool,
+    #[serde(default)]
+    ceph_cluster: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -215,6 +217,7 @@ pub async fn apply_volume(info: &ConnectionInfo, file: &str) -> Result<()> {
             rbd_namespace: String::new(),
             qos_iops: 0,
             qos_bps: 0,
+            ceph_cluster: spec.ceph_cluster.unwrap_or_default(),
         })
         .await?
         .into_inner();

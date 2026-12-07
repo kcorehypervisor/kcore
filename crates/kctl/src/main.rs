@@ -823,6 +823,9 @@ enum CreateResource {
         /// Host-side LUKS over RBD (E2); DEK wrapped by cluster master key
         #[arg(long)]
         encrypt: bool,
+        /// CephCluster name when more than one cluster exists. Empty picks a healthy one.
+        #[arg(long = "ceph-cluster")]
+        ceph_cluster: Option<String>,
     },
     /// Create a crash-consistent snapshot of a volume
     VolumeSnapshot {
@@ -2107,6 +2110,22 @@ enum OperatorAction {
         #[arg(long)]
         role: OperatorRoleArg,
     },
+    /// Grant a scoped storage or Ceph permission
+    Grant {
+        name: String,
+        #[arg(long)]
+        permission: String,
+        #[arg(long, default_value = "")]
+        scope: String,
+    },
+    /// Revoke a scoped storage or Ceph permission
+    Revoke {
+        name: String,
+        #[arg(long)]
+        permission: String,
+        #[arg(long, default_value = "")]
+        scope: String,
+    },
     /// Set the dashboard password and end the operator's web sessions.
     /// Prompts without echo on a terminal, otherwise reads one line from stdin.
     #[command(name = "set-password")]
@@ -2980,6 +2999,7 @@ async fn main() {
                     vm,
                     from_snapshot,
                     encrypt,
+                    ceph_cluster,
                 },
         } => {
             let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
@@ -2993,6 +3013,7 @@ async fn main() {
                 vm.clone(),
                 from_snapshot.clone(),
                 *encrypt,
+                ceph_cluster.as_deref(),
             )
             .await
         }
@@ -4773,6 +4794,28 @@ async fn main() {
         } => {
             let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
             commands::operator::revoke_role(&info, name, *role).await
+        }
+        Command::Operator {
+            action:
+                OperatorAction::Grant {
+                    name,
+                    permission,
+                    scope,
+                },
+        } => {
+            let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+            commands::operator::grant_permission(&info, name, permission, scope).await
+        }
+        Command::Operator {
+            action:
+                OperatorAction::Revoke {
+                    name,
+                    permission,
+                    scope,
+                },
+        } => {
+            let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+            commands::operator::revoke_permission(&info, name, permission, scope).await
         }
         Command::Operator {
             action: OperatorAction::SetPassword { name },

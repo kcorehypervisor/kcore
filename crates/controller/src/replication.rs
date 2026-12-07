@@ -855,6 +855,8 @@ fn apply_replication_event(
         | "operator.delete"
         | "operator_role.grant"
         | "operator_role.revoke"
+        | "operator_permission.grant"
+        | "operator_permission.revoke"
         | "operator_credentials.set"
         | "auth_token.create"
         | "auth_token.revoke"
@@ -1179,6 +1181,21 @@ fn apply_domain_compensation(
                 let _ = db.revoke_operator_role_str(op, role).map_err(|e| {
                     format!("compensate operator_role.grant revoke {op}/{role}: {e}")
                 })?;
+            }
+        }
+        "operator_permission.grant" => {
+            if let (Some(op), Some(permission), Some(scope)) = (
+                loser_body.get("operatorName").and_then(Value::as_str),
+                loser_body.get("permission").and_then(Value::as_str),
+                loser_body.get("scope").and_then(Value::as_str),
+            ) {
+                let _ = db
+                    .revoke_operator_permission(op, permission, scope)
+                    .map_err(|e| {
+                        format!(
+                            "compensate operator_permission.grant revoke {op}/{permission}/{scope}: {e}"
+                        )
+                    })?;
             }
         }
         "disk_layout.create" => {
@@ -2259,6 +2276,25 @@ fn apply_head_to_domain(db: &Database, head: &ReplicationResourceHeadRow) -> Res
             let _ = db
                 .revoke_operator_role_str(op, role)
                 .map_err(|e| format!("revoke operator role {op}/{role}: {e}"))?;
+            Ok(())
+        }
+        "operator_permission.grant" => {
+            let op = required_str(&body, "operatorName", &head.resource_key)?;
+            let permission = required_str(&body, "permission", &head.resource_key)?;
+            let scope = body.get("scope").and_then(Value::as_str).unwrap_or("");
+            db.grant_operator_permission(op, permission, scope)
+                .map_err(|e| format!("grant operator permission {op}/{permission}/{scope}: {e}"))?;
+            Ok(())
+        }
+        "operator_permission.revoke" => {
+            let op = required_str(&body, "operatorName", &head.resource_key)?;
+            let permission = required_str(&body, "permission", &head.resource_key)?;
+            let scope = body.get("scope").and_then(Value::as_str).unwrap_or("");
+            let _ = db
+                .revoke_operator_permission(op, permission, scope)
+                .map_err(|e| {
+                    format!("revoke operator permission {op}/{permission}/{scope}: {e}")
+                })?;
             Ok(())
         }
         "operator_credentials.set" => crate::web_auth::apply_replicated_credentials(db, &body)

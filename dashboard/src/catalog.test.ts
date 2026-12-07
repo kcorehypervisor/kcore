@@ -226,6 +226,46 @@ describe("Ceph controls", () => {
     await expect(ceph().create!(form)).resolves.toMatchObject({ ok: true });
   });
 
+  it("creates an external croit cluster and switches the visible fields", async () => {
+    const form = {
+      name: "croit-san",
+      mode: "external",
+      mon_hosts: "10.0.0.10:6789,10.0.0.11:6789",
+      pool: "kcore-vms",
+      client_name: "client.kcore",
+      client_keyring: "[client.kcore]\nkey = secret",
+      provider: "croit",
+      ui_url: "https://croit.example.com",
+      clients: "node-1,node-2",
+      croit_api_url: "https://croit.example.com/api",
+      croit_token_file: "/run/keys/croit-api-token",
+      croit_access: "read",
+    };
+    await expect(ceph().create!(form)).resolves.toMatchObject({ ok: true });
+    const visible = ceph().fields.filter((field) => !field.visible || field.visible(form)).map((field) => field.name);
+    expect(visible).toEqual(expect.arrayContaining(["mon_hosts", "pool", "client_name", "client_keyring", "provider", "ui_url", "clients", "croit_api_url"]));
+    expect(visible).not.toEqual(expect.arrayContaining(["nodes", "force_wipe", "encrypt_osds"]));
+  });
+
+  it("requires a keyring when an external cluster is first connected", async () => {
+    await expect(
+      ceph().create!({ name: "external", mode: "external", mon_hosts: "10.0.0.10:6789", pool: "vms", client_name: "client.kcore", provider: "generic" }),
+    ).rejects.toThrow(/keyring/i);
+    await expect(
+      ceph().create!({
+        name: "croit-write",
+        mode: "external",
+        mon_hosts: "10.0.0.10:6789",
+        pool: "vms",
+        client_name: "client.kcore",
+        provider: "croit",
+        croit_api_url: "https://croit.example.com/api",
+        croit_token_file: "/run/keys/croit-api-token",
+        croit_access: "write",
+      }),
+    ).resolves.toMatchObject({ ok: true });
+  });
+
   it("refuses a bad role, pool application, or scrub hour", async () => {
     await expect(ceph().create!({ ...base, nodes: JSON.stringify([{ node_id: "n", role: "mds" }]) })).rejects.toThrow(FormError);
     await expect(ceph().create!({ ...base, pools: JSON.stringify([{ name: "p", application: "nfs" }]) })).rejects.toThrow(FormError);
@@ -235,7 +275,7 @@ describe("Ceph controls", () => {
   it("updates from the stored spec", () => {
     const update = ceph().actions.find((candidate) => candidate.name === "update")!;
     expect(update.preload).toBe(true);
-    expect(update.fields.map((field) => field.name)).toEqual(expect.arrayContaining(["pools", "lost_members", "ms_mode", "cache_policy", "image_features"]));
+    expect(update.fields.map((field) => field.name)).toEqual(expect.arrayContaining(["mode", "pools", "lost_members", "ms_mode", "cache_policy", "image_features", "mon_hosts", "ui_url", "croit_api_url"]));
   });
 });
 

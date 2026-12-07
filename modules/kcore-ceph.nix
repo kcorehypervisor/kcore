@@ -96,6 +96,16 @@ in
       type = lib.types.str;
       default = config.networking.hostName;
     };
+    clientOnly = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Install the Ceph package overlay and nbd/rbd modules without mon, mgr or
+        OSD daemons. Use this on hypervisor nodes that map RBD from an external
+        CephCluster (including croit). Pair with ApplyCephClientConfig for
+        ceph.conf and the client keyring.
+      '';
+    };
     enableMon = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -153,15 +163,15 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = cfg.fsid != "";
+        assertion = cfg.clientOnly || cfg.fsid != "";
         message = "kcore.ceph.fsid is required";
       }
       {
-        assertion = cfg.publicNetwork != "";
+        assertion = cfg.clientOnly || cfg.publicNetwork != "";
         message = "kcore.ceph.publicNetwork is required";
       }
       {
-        assertion = cfg.clusterNetwork != "";
+        assertion = cfg.clientOnly || cfg.clusterNetwork != "";
         message = "kcore.ceph.clusterNetwork is required";
       }
       {
@@ -171,6 +181,10 @@ in
       {
         assertion = cfg.enableMon -> cfg.daemonId != "";
         message = "kcore.ceph.daemonId is required when the mon is enabled";
+      }
+      {
+        assertion = !cfg.clientOnly || (!cfg.enableMon && !cfg.enableMgr && !cfg.enableOsd);
+        message = "kcore.ceph.clientOnly requires enableMon, enableMgr and enableOsd to be false";
       }
     ];
     nixpkgs.overlays = [ (_final: _prev: { ceph = cfg.package; }) ];
@@ -185,7 +199,9 @@ in
 
     # Minimal networking fallback so Ceph works before / without NodeNetwork.
     # Public: mon/msgr2 + daemon range. Cluster iface: daemon range + trust.
-    networking.firewall = {
+    # Client-only nodes do not open Ceph ports or run daemons; conf/keyring come
+    # from ApplyCephClientConfig.
+    networking.firewall = lib.mkIf (!cfg.clientOnly) {
       allowedTCPPorts = cephPublicPorts ++ lib.optionals cfg.enableRgw [ cfg.rgwPort ];
       allowedTCPPortRanges = [ cephDaemonRange ];
       interfaces = lib.mkMerge [
@@ -204,20 +220,22 @@ in
       trustedInterfaces = lib.mkIf (cfg.clusterIface != "") [ cfg.clusterIface ];
     };
 
-    networking.interfaces = lib.mkIf (cfg.clusterIface != "" && cfg.clusterAddr != "") {
-      ${cfg.clusterIface}.ipv4.addresses = [
+    networking.interfaces =
+      lib.mkIf (!cfg.clientOnly && cfg.clusterIface != "" && cfg.clusterAddr != "")
         {
-          address = cfg.clusterAddr;
-          prefixLength = clusterPrefixLength;
-        }
-      ];
-    };
+          ${cfg.clusterIface}.ipv4.addresses = [
+            {
+              address = cfg.clusterAddr;
+              prefixLength = clusterPrefixLength;
+            }
+          ];
+        };
 
     # Option names match nixos/modules/services/network-filesystems/ceph.nix
     # (camelCase). The previous mapping used public_network / mon_host / cluster,
     # which are not options, so `nixos-rebuild` rejected the whole Ceph config
     # and a new cluster never formed a quorum.
-    services.ceph = {
+    services.ceph = lib.mkIf (!cfg.clientOnly) {
       enable = true;
       global = {
         inherit (cfg) fsid;

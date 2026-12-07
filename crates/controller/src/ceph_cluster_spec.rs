@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use crate::controller_proto::{
-    CephClusterNodeSpec, CephClusterSpec, CephExternalSpec, CephMirroringSpec, CephPoolSpec,
-    CephRecoverySpec,
+    CephClusterNodeSpec, CephClusterSpec, CephExternalCroitSpec, CephExternalSpec,
+    CephMirroringSpec, CephPoolSpec, CephRecoverySpec,
 };
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -130,6 +130,25 @@ struct StoredExternal {
     client_keyring: String,
     #[serde(default)]
     client_name: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    ui_url: String,
+    #[serde(default)]
+    clients: Vec<String>,
+    #[serde(default)]
+    croit: Option<StoredExternalCroit>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredExternalCroit {
+    api_url: String,
+    token_file: String,
+    #[serde(default)]
+    access: String,
 }
 
 /// The external-cluster settings, when the spec names any mons.
@@ -147,6 +166,29 @@ pub fn validate_spec(spec: &CephClusterSpec) -> Result<(), String> {
         }
         if ext.pool.trim().is_empty() {
             return Err("spec.external.pool is required".into());
+        }
+        let provider = ext.provider.trim();
+        if !provider.is_empty() && provider != "generic" && provider != "croit" {
+            return Err("spec.external.provider must be generic or croit".into());
+        }
+        if provider == "croit" || ext.croit.is_some() {
+            let croit = ext
+                .croit
+                .as_ref()
+                .ok_or("spec.external.croit is required for provider croit")?;
+            if croit.api_url.trim().is_empty() {
+                return Err("spec.external.croit.apiUrl is required".into());
+            }
+            if croit.token_file.trim().is_empty() {
+                return Err("spec.external.croit.tokenFile is required".into());
+            }
+            let access = croit.access.trim();
+            if !access.is_empty() && access != "read" && access != "write" {
+                return Err("spec.external.croit.access must be read or write".into());
+            }
+        }
+        if ext.clients.iter().any(|id| id.trim().is_empty()) {
+            return Err("spec.external.clients cannot contain an empty node id".into());
         }
         return Ok(());
     }
@@ -485,6 +527,15 @@ pub fn spec_to_json(spec: &CephClusterSpec) -> Result<String, serde_json::Error>
             pool: e.pool.clone(),
             client_keyring: e.client_keyring.clone(),
             client_name: e.client_name.clone(),
+            mode: e.mode.clone(),
+            provider: e.provider.clone(),
+            ui_url: e.ui_url.clone(),
+            clients: e.clients.clone(),
+            croit: e.croit.as_ref().map(|c| StoredExternalCroit {
+                api_url: c.api_url.clone(),
+                token_file: c.token_file.clone(),
+                access: c.access.clone(),
+            }),
         }),
         failure_domain: spec.failure_domain.clone(),
         stretch: spec.stretch,
@@ -514,6 +565,15 @@ pub fn spec_from_json(json: &str) -> Result<CephClusterSpec, serde_json::Error> 
             pool: e.pool,
             client_keyring: e.client_keyring,
             client_name: e.client_name,
+            mode: e.mode,
+            provider: e.provider,
+            ui_url: e.ui_url,
+            clients: e.clients,
+            croit: e.croit.map(|c| CephExternalCroitSpec {
+                api_url: c.api_url,
+                token_file: c.token_file,
+                access: c.access,
+            }),
         }),
         failure_domain: s.failure_domain,
         stretch: s.stretch,
@@ -745,10 +805,42 @@ mod tests {
             pool: "vms".into(),
             client_keyring: "[client.kcore]\nkey = ABC".into(),
             client_name: "client.kcore".into(),
+            mode: String::new(),
+            provider: String::new(),
+            ui_url: String::new(),
+            clients: Vec::new(),
+            croit: None,
         });
         assert!(validate_spec(&spec).unwrap_err().contains("mixed"));
         spec.nodes.clear();
         assert!(validate_spec(&spec).is_ok());
+    }
+
+    #[test]
+    fn croit_external_round_trip_preserves_provider_settings() {
+        let mut spec = valid_spec();
+        spec.nodes.clear();
+        spec.external = Some(CephExternalSpec {
+            mon_hosts: "10.0.0.1:6789".into(),
+            pool: "kcore-vms".into(),
+            client_keyring: String::new(),
+            client_name: "client.admin".into(),
+            mode: "external".into(),
+            provider: "croit".into(),
+            ui_url: "https://croit.example/".into(),
+            clients: vec!["node-1".into()],
+            croit: Some(CephExternalCroitSpec {
+                api_url: "https://croit.example/api".into(),
+                token_file: "/run/credentials/croit-token".into(),
+                access: "write".into(),
+            }),
+        });
+        validate_spec(&spec).unwrap();
+        let back = spec_from_json(&spec_to_json(&spec).unwrap()).unwrap();
+        let external = back.external.unwrap();
+        assert_eq!(external.provider, "croit");
+        assert_eq!(external.clients, vec!["node-1"]);
+        assert_eq!(external.croit.unwrap().access, "write");
     }
 
     #[test]

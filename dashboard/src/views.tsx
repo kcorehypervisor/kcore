@@ -91,6 +91,13 @@ function Scalar({ column, value }: { column: Column; value: unknown }) {
 
 function linked(column: Column, value: unknown, children: ReactNode) {
   const query = text(value);
+  if (column.kind === "url" && /^https?:\/\//i.test(query)) {
+    return (
+      <a href={query} target="_blank" rel="noopener noreferrer" onClick={(event) => event.stopPropagation()}>
+        {children}
+      </a>
+    );
+  }
   if (!column.link || !query) return children;
   return (
     <Link to="/r/$id" params={{ id: column.link }} search={{ q: query }} onClick={(event) => event.stopPropagation()}>
@@ -464,7 +471,8 @@ export function RowActions({
   onInspect: (row: Row) => void;
 }) {
   const [menu, setMenu] = useState<{ top: number; left: number } | null>(null);
-  const { primary, rest } = splitActions(resource.actions);
+  const available = resource.actions.filter((action) => !row || !action.visible || action.visible(row));
+  const { primary, rest } = splitActions(available);
   useEffect(() => {
     if (!menu) return;
     function onKey(event: KeyboardEvent) {

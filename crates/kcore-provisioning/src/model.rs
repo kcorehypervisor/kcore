@@ -26,6 +26,8 @@ pub struct Network {
     pub pools: Vec<AddressPool>,
     #[serde(default)]
     pub dhcp_enabled: bool,
+    #[serde(default)]
+    pub dhcp_owner: String,
     #[serde(default = "default_lifetime")]
     pub valid_lifetime: u32,
     #[serde(default)]
@@ -50,6 +52,8 @@ pub struct Reservation {
     pub comment: String,
     #[serde(default)]
     pub static_lease: bool,
+    #[serde(default)]
+    pub ignored: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,13 +115,15 @@ impl Catalog {
                         reservation.mac_address, reservation.network
                     )
                 })?;
-            let net = parse_cidr(&network.cidr)?;
-            let ip = parse_ipv4(&reservation.ip_address)?;
-            if !net.contains(ip) {
-                return Err(format!(
-                    "{} is outside {}",
-                    reservation.ip_address, network.cidr
-                ));
+            if !reservation.ignored || !reservation.ip_address.is_empty() {
+                let net = parse_cidr(&network.cidr)?;
+                let ip = parse_ipv4(&reservation.ip_address)?;
+                if !net.contains(ip) {
+                    return Err(format!(
+                        "{} is outside {}",
+                        reservation.ip_address, network.cidr
+                    ));
+                }
             }
             normalize_mac(&reservation.mac_address)?;
             if !macs.insert(reservation.mac_address.to_ascii_lowercase()) {
@@ -145,7 +151,9 @@ impl Catalog {
     }
 
     pub fn enabled_networks(&self) -> impl Iterator<Item = &Network> {
-        self.networks.iter().filter(|n| n.dhcp_enabled)
+        self.networks
+            .iter()
+            .filter(|n| n.dhcp_enabled && n.dhcp_owner.is_empty())
     }
 }
 
@@ -161,6 +169,12 @@ impl Network {
         }
         if !is_domain(&self.domain) {
             return Err(format!("domain {} is invalid", self.domain));
+        }
+        if self.dhcp_enabled && !self.dhcp_owner.is_empty() {
+            return Err(format!(
+                "network {} cannot enable Kea DHCP while {} owns DHCP",
+                self.name, self.dhcp_owner
+            ));
         }
         if self.dhcp_enabled {
             if self.interface.is_empty() {
@@ -473,6 +487,7 @@ pub(crate) fn sample_catalog() -> Catalog {
                     end: "192.168.40.200".into(),
                 }],
                 dhcp_enabled: true,
+                dhcp_owner: String::new(),
                 valid_lifetime: 1800,
                 next_server: "192.168.40.10".into(),
                 boot_file_name: "http://192.168.40.10/boot".into(),
@@ -489,6 +504,7 @@ pub(crate) fn sample_catalog() -> Catalog {
                     end: "192.168.50.200".into(),
                 }],
                 dhcp_enabled: true,
+                dhcp_owner: String::new(),
                 valid_lifetime: 1800,
                 next_server: String::new(),
                 boot_file_name: String::new(),
@@ -501,6 +517,7 @@ pub(crate) fn sample_catalog() -> Catalog {
             hostname: "node-105".into(),
             comment: "node-105".into(),
             static_lease: true,
+            ignored: false,
         }],
         records: vec![],
     }
@@ -548,6 +565,7 @@ mod tests {
                 hostname: "kvm-node".into(),
                 comment: "node-103 br0/eno1 (Ceph mon)".into(),
                 static_lease: true,
+                ignored: false,
             },
             Reservation {
                 network: "lan".into(),
@@ -556,6 +574,7 @@ mod tests {
                 hostname: "kvm-node".into(),
                 comment: "node-113".into(),
                 static_lease: true,
+                ignored: false,
             },
         ];
         assign_hostnames(&mut rows);
@@ -577,5 +596,22 @@ mod tests {
         catalog.networks[1].pools[0].start = "192.168.41.100".into();
         catalog.networks[1].pools[0].end = "192.168.41.150".into();
         assert!(catalog.validate().unwrap_err().contains("overlaps"));
+    }
+
+    #[test]
+    fn foreign_dhcp_owner_cannot_enable_kea() {
+        let mut catalog = sample_catalog();
+        catalog.networks[0].dhcp_owner = "croit".into();
+        let error = catalog.validate().unwrap_err();
+        assert!(error.contains("cannot enable Kea DHCP"));
+        assert!(error.contains("croit"));
+    }
+
+    #[test]
+    fn ignored_reservation_does_not_need_an_address() {
+        let mut catalog = sample_catalog();
+        catalog.reservations[0].ignored = true;
+        catalog.reservations[0].ip_address.clear();
+        catalog.validate().unwrap();
     }
 }

@@ -95,6 +95,11 @@ describe("cephPools", () => {
     const pools = cephPools({ size: 3, min_size: 2, pools: [{ name: "fast", application: "rbd", size: 2, min_size: 1, pg_num: 64 }] }, null);
     expect(pools).toEqual([expect.objectContaining({ name: "fast", managed: "spec", replicas: "2/1", pg_num: 64, stored_bytes: null })]);
   });
+
+  it("shows the configured external pool instead of the managed default", () => {
+    const pools = cephPools({ external: { pool: "croit-vms" } }, { pools: [{ name: "croit-vms", stored_bytes: 20 }] });
+    expect(pools[0]).toMatchObject({ name: "croit-vms", managed: "external", application: "rbd", stored_bytes: 20 });
+  });
 });
 
 describe("cephMembers", () => {

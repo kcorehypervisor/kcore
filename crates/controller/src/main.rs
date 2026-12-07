@@ -64,6 +64,7 @@ mod object_store_reconciler;
 mod object_store_spec;
 mod path_safety;
 mod pci;
+mod permissions;
 mod pki;
 mod postgresql_cluster_engine;
 mod postgresql_cluster_pki;

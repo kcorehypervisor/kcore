@@ -1050,16 +1050,24 @@ fn validate_external_client_config(
     Ok((name.to_string(), conf))
 }
 
-/// Writes `ceph.conf` and the client keyring under `dir`. Returns whether
-/// either file changed.
+const CEPH_CLIENT_STATE_DIR: &str = "/etc/kcore";
+
+/// Writes `ceph.conf` and the client keyring under `dir`, and the pool/entity
+/// sidecars under `state_dir` (normally `/etc/kcore`). Returns whether anything
+/// changed.
 fn write_external_client_config(
     dir: &Path,
+    state_dir: &Path,
     req: &proto::ApplyCephClientConfigRequest,
 ) -> Result<bool, Status> {
     let (name, conf) = validate_external_client_config(req)?;
     std::fs::create_dir_all(dir)
         .map_err(|e| Status::internal(format!("creating {}: {e}", dir.display())))?;
+    std::fs::create_dir_all(state_dir)
+        .map_err(|e| Status::internal(format!("creating {}: {e}", state_dir.display())))?;
     let keyring_path = dir.join(format!("ceph.{name}.keyring"));
+    let pool_file = state_dir.join("ceph-client-pool");
+    let name_file = state_dir.join("ceph-client-name");
     let mut keyring = req.keyring.trim_end().to_string();
     keyring.push('\n');
     let mut changed = false;
@@ -1076,6 +1084,49 @@ fn write_external_client_config(
             .and_then(|()| std::fs::rename(&tmp, &path))
             .map_err(|e| Status::internal(format!("writing {}: {e}", path.display())))?;
         changed = true;
+    }
+    let pool = req.pool.trim();
+    if !pool.is_empty() {
+        let body = format!("{pool}\n");
+        if !std::fs::read_to_string(&pool_file).is_ok_and(|c| c == body) {
+            std::fs::write(&pool_file, body)
+                .map_err(|e| Status::internal(format!("writing {}: {e}", pool_file.display())))?;
+            changed = true;
+        }
+    }
+    let name_body = format!("{name}\n");
+    if !std::fs::read_to_string(&name_file).is_ok_and(|c| c == name_body) {
+        std::fs::write(&name_file, name_body)
+            .map_err(|e| Status::internal(format!("writing {}: {e}", name_file.display())))?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+fn clear_external_client_config(dir: &Path, state_dir: &Path) -> Result<bool, Status> {
+    let mut changed = false;
+    for path in [
+        dir.join("ceph.conf"),
+        state_dir.join("ceph-client-pool"),
+        state_dir.join("ceph-client-name"),
+    ] {
+        if path.exists() {
+            std::fs::remove_file(&path)
+                .map_err(|e| Status::internal(format!("removing {}: {e}", path.display())))?;
+            changed = true;
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("ceph.client.") && name.ends_with(".keyring") {
+                let path = entry.path();
+                std::fs::remove_file(&path)
+                    .map_err(|e| Status::internal(format!("removing {}: {e}", path.display())))?;
+                changed = true;
+            }
+        }
     }
     Ok(changed)
 }
@@ -4598,7 +4649,11 @@ impl proto::node_admin_server::NodeAdmin for AdminService {
                 "this node runs kcore's own Ceph; refusing to overwrite /etc/ceph for an external cluster",
             ));
         }
-        let changed = write_external_client_config(Path::new("/etc/ceph"), &req)?;
+        let changed = write_external_client_config(
+            Path::new("/etc/ceph"),
+            Path::new(CEPH_CLIENT_STATE_DIR),
+            &req,
+        )?;
         Ok(Response::new(proto::ApplyCephClientConfigResponse {
             success: true,
             message: if changed {
@@ -4608,6 +4663,61 @@ impl proto::node_admin_server::NodeAdmin for AdminService {
             },
             changed,
         }))
+    }
+
+    async fn clear_ceph_client_config(
+        &self,
+        request: Request<proto::ClearCephClientConfigRequest>,
+    ) -> Result<Response<proto::ClearCephClientConfigResponse>, Status> {
+        auth::require_peer(&request, &[CN_CONTROLLER_PREFIX])?;
+        let _ = request.into_inner();
+        if tokio::fs::try_exists(CEPH_NIX_PATH).await.unwrap_or(false) {
+            return Err(Status::failed_precondition(
+                "this node runs kcore's own Ceph; refusing to clear /etc/ceph",
+            ));
+        }
+        let changed =
+            clear_external_client_config(Path::new("/etc/ceph"), Path::new(CEPH_CLIENT_STATE_DIR))?;
+        Ok(Response::new(proto::ClearCephClientConfigResponse {
+            success: true,
+            message: if changed {
+                "external Ceph client config removed".into()
+            } else {
+                "no external Ceph client config present".into()
+            },
+            changed,
+        }))
+    }
+
+    async fn probe_ceph_fence_caps(
+        &self,
+        request: Request<proto::ProbeCephFenceCapsRequest>,
+    ) -> Result<Response<proto::ProbeCephFenceCapsResponse>, Status> {
+        auth::require_peer(&request, &[CN_CONTROLLER_PREFIX])?;
+        let _ = request.into_inner();
+        let client = crate::rbd_nbd::client_args();
+        let mut args: Vec<&str> = client.to_vec();
+        args.extend(["osd", "blocklist", "ls"]);
+        match run_ceph_cmd(&args).await {
+            Ok(out) if out.status.success() => {
+                let detail = String::from_utf8_lossy(&out.stdout);
+                Ok(Response::new(proto::ProbeCephFenceCapsResponse {
+                    blocklist_ok: true,
+                    detail: detail.chars().take(200).collect(),
+                }))
+            }
+            Ok(out) => {
+                let detail = String::from_utf8_lossy(&out.stderr);
+                Ok(Response::new(proto::ProbeCephFenceCapsResponse {
+                    blocklist_ok: false,
+                    detail: detail.trim().to_string(),
+                }))
+            }
+            Err(e) => Ok(Response::new(proto::ProbeCephFenceCapsResponse {
+                blocklist_ok: false,
+                detail: e.to_string(),
+            })),
+        }
     }
 
     async fn drain_ceph_osd(
@@ -8899,27 +9009,42 @@ mod tests {
             client_name: "client.admin".into(),
             keyring: keyring.into(),
             fsid: "e6978b71-0000-4000-8000-000000000000".into(),
+            pool: "kcore-vms".into(),
         }
     }
 
     #[test]
     fn external_client_config_is_written_once_with_a_private_keyring() {
         let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
         let req = client_config_req("[client.admin]\n\tkey = AQBabc==\n");
-        assert!(write_external_client_config(dir.path(), &req).unwrap());
-        assert!(!write_external_client_config(dir.path(), &req).unwrap());
+        assert!(write_external_client_config(dir.path(), state.path(), &req).unwrap());
+        assert!(!write_external_client_config(dir.path(), state.path(), &req).unwrap());
         let conf = std::fs::read_to_string(dir.path().join("ceph.conf")).unwrap();
         assert!(conf.contains("mon_host = 10.0.0.1:6789,10.0.0.2"), "{conf}");
         assert!(conf.contains("keyring = /etc/ceph/ceph.client.admin.keyring"));
         let meta = std::fs::metadata(dir.path().join("ceph.client.admin.keyring")).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(state.path().join("ceph-client-pool"))
+                .unwrap()
+                .trim(),
+            "kcore-vms"
+        );
+        assert_eq!(
+            std::fs::read_to_string(state.path().join("ceph-client-name"))
+                .unwrap()
+                .trim(),
+            "client.admin"
+        );
     }
 
     #[test]
     fn external_client_config_refuses_a_keyring_for_another_entity() {
         let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
         let req = client_config_req("[client.other]\n\tkey = AQBabc==\n");
-        let err = write_external_client_config(dir.path(), &req).unwrap_err();
+        let err = write_external_client_config(dir.path(), state.path(), &req).unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
         let mut bad_mon = client_config_req("[client.admin]\nkey = x\n");
         bad_mon.mon_hosts = "10.0.0.1;rm".into();

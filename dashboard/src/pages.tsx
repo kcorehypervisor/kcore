@@ -25,7 +25,7 @@ import {
 
 type FormValues = Record<string, string | boolean>;
 
-const ESSENTIAL = new Set(["name", "cpu", "memory_bytes", "storage_backend", "storage_size_bytes", "image_url", "image_sha256", "image_path", "desired_state"]);
+const ESSENTIAL = new Set(["name", "cpu", "memory_bytes", "storage_backend", "storage_size_bytes", "image_url", "image_sha256", "image_path", "desired_state", "client_keyring"]);
 
 const LIST_COLUMNS: Record<string, { name: string; kind?: "bool" | "number" }[]> = {
   nics: [{ name: "network" }, { name: "model" }, { name: "mac_address" }],
@@ -105,7 +105,7 @@ function payload(fields: Field[], values: FormValues, keepEmpty = false): Values
   for (const field of fields) {
     const raw = values[field.name];
     if (raw === undefined || raw === "") {
-      if (keepEmpty && field.kind !== "file" && field.kind !== "secret") body[field.name] = field.kind === "bool" ? false : field.kind === "json" ? [] : "";
+      if (keepEmpty && field.kind !== "file" && field.kind !== "secret" && field.kind !== "secret-multiline") body[field.name] = field.kind === "bool" ? false : field.kind === "json" ? [] : "";
       continue;
     }
     if (field.kind === "bool") body[field.name] = Boolean(raw);
@@ -376,7 +376,7 @@ function FileField({ field, onChange }: { field: Field; onChange: (value: string
 function Fields({ fields, values, onChange }: { fields: Field[]; values: FormValues; onChange: (name: string, value: string | boolean) => void }) {
   return (
     <>
-      {fields.map((field) => {
+      {fields.filter((field) => !field.visible || field.visible(values)).map((field) => {
         if (field.kind === "json") return <ListField key={field.name} field={field} value={values[field.name]} onChange={(value) => onChange(field.name, value)} />;
         if (field.kind === "file") return <FileField key={field.name} field={field} onChange={(value) => onChange(field.name, value)} />;
         return (
@@ -393,8 +393,16 @@ function Fields({ fields, values, onChange }: { fields: Field[]; values: FormVal
                   </option>
                 ))}
               </select>
-            ) : field.kind === "multiline" ? (
-              <textarea value={String(values[field.name] ?? "")} placeholder={field.placeholder} onChange={(event) => onChange(field.name, event.target.value)} />
+            ) : field.kind === "multiline" || field.kind === "secret-multiline" ? (
+              <textarea
+                className={field.kind === "secret-multiline" ? "secret-input" : undefined}
+                autoComplete={field.kind === "secret-multiline" ? "new-password" : "off"}
+                spellCheck={field.kind === "secret-multiline" ? false : undefined}
+                value={String(values[field.name] ?? "")}
+                placeholder={field.placeholder}
+                required={field.required}
+                onChange={(event) => onChange(field.name, event.target.value)}
+              />
             ) : field.kind !== "bool" ? (
               <input
                 type={field.kind === "number" ? "number" : field.kind === "secret" ? "password" : "text"}
@@ -688,6 +696,13 @@ function RevealDialog({ reveal, onClose }: { reveal: { title: string; value: Rev
                   Copy
                 </button>
               </div>
+              {key === "url" && /^https?:\/\//i.test(value) ? (
+                <div className="buttons">
+                  <a href={value} target="_blank" rel="noopener noreferrer">
+                    Open storage UI
+                  </a>
+                </div>
+              ) : null}
               <pre className="code">{value || "—"}</pre>
             </section>
           ))}
@@ -711,7 +726,8 @@ function FormDialog({ request, onClose }: { request: FormRequest | null; onClose
   const [submitError, setSubmitError] = useState("");
   const [ready, setReady] = useState(true);
   const [loadError, setLoadError] = useState("");
-  const fields = request?.fields ?? [];
+  const allFields = request?.fields ?? [];
+  const fields = allFields.filter((field) => !field.visible || field.visible(values));
   const up = (field: Field) => ESSENTIAL.has(field.name) || field.required;
   const essential = fields.filter(up);
   const rest = fields.filter((field) => !up(field));
@@ -757,7 +773,7 @@ function FormDialog({ request, onClose }: { request: FormRequest | null; onClose
   async function runCheck(action: Action) {
     if (!request) return;
     try {
-      setNote(pretty(await action.run(payload(request.fields, values))));
+      setNote(pretty(await action.run(payload(request.fields.filter((field) => !field.visible || field.visible(values)), values))));
     } catch (error) {
       setNote(errorMessage(error));
     }
@@ -767,7 +783,7 @@ function FormDialog({ request, onClose }: { request: FormRequest | null; onClose
     <Dialog.Root open={request !== null} onOpenChange={(open) => { if (!open) onClose(); }}>
       <Dialog.Portal>
         <Dialog.Overlay className="overlay" />
-        <Dialog.Content className={fields.some((field) => field.kind === "json" || field.kind === "multiline") || split ? "dialog wide" : "dialog"}>
+        <Dialog.Content className={fields.some((field) => field.kind === "json" || field.kind === "multiline" || field.kind === "secret-multiline") || split ? "dialog wide" : "dialog"}>
           <Dialog.Title>{request ? [request.title, request.hint].filter(Boolean).join(" ") : ""}</Dialog.Title>
           {request?.confirm ? <p>This changes the cluster.</p> : null}
           {request?.requireForce ? <p>Force clears a stranded receive session on the named node. The controller refuses the node that owns the running VM.</p> : null}
