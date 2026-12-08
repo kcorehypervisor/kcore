@@ -229,6 +229,19 @@ service Controller {
   rpc GetNodeSpec(GetNodeSpecRequest) returns (NodeSpecRecord);
   rpc ListNodeSpecs(ListNodeSpecsRequest) returns (ListNodeSpecsResponse);
 
+  // Operator Nix (kind: NixConfig). Fragments land in /etc/nixos/operator.d
+  // on selected nodes. See docs/nix-config.md. ApplyNixConfig stays for VMs.
+  // feature: nix-config since: 0.9.2
+  rpc PlanNixConfigSpec(PlanNixConfigSpecRequest) returns (PlanNixConfigSpecResponse);
+  // feature: nix-config since: 0.9.2
+  rpc ApplyNixConfigSpec(ApplyNixConfigSpecRequest) returns (ApplyNixConfigSpecResponse);
+  // feature: nix-config since: 0.9.2
+  rpc GetNixConfigSpec(GetNixConfigSpecRequest) returns (NixConfigSpecRecord);
+  // feature: nix-config since: 0.9.2
+  rpc ListNixConfigSpecs(ListNixConfigSpecsRequest) returns (ListNixConfigSpecsResponse);
+  // feature: nix-config since: 0.9.2
+  rpc DeleteNixConfigSpec(DeleteNixConfigSpecRequest) returns (DeleteNixConfigSpecResponse);
+
   // ClusterUpdate — flake-pinned kcore / host OS rollouts across nodes.
   rpc CreateClusterUpdate(CreateClusterUpdateRequest) returns (CreateClusterUpdateResponse);
   rpc GetClusterUpdate(GetClusterUpdateRequest) returns (GetClusterUpdateResponse);
@@ -1203,6 +1216,123 @@ message ListNodeSpecsRequest {}
 
 message ListNodeSpecsResponse {
   repeated NodeSpecRecord nodes = 1;
+}
+
+// Operator NixConfig (kind: NixConfig). spec_json is the canonical camelCase
+// spec; secret file bytes travel only on Apply and are never returned.
+message PlanNixConfigSpecRequest {
+  // feature: nix-config since: 0.9.2
+  string name = 1;
+  // feature: nix-config since: 0.9.2
+  string spec_json = 2;
+}
+
+message PlanNixConfigSpecResponse {
+  // feature: nix-config since: 0.9.2
+  ApplyAction action = 1;
+  // feature: nix-config since: 0.9.2
+  uint64 generation = 2;
+  // feature: nix-config since: 0.9.2
+  repeated string changed_fields = 3;
+  // feature: nix-config since: 0.9.2
+  repeated string refused_fields = 4;
+  // feature: nix-config since: 0.9.2
+  bool ok = 5;
+  // feature: nix-config since: 0.9.2
+  string message = 6;
+  // Nodes the selector resolves to for this plan.
+  // feature: nix-config since: 0.9.2
+  repeated string node_ids = 7;
+}
+
+message NixConfigSecretFile {
+  // feature: nix-config since: 0.9.2
+  // Basename under /etc/kcore/secrets/<config>/.
+  string name = 1;
+  // feature: nix-config since: 0.9.2
+  // Write-only. Omitted on get and list.
+  bytes content = 2;
+}
+
+message ApplyNixConfigSpecRequest {
+  // feature: nix-config since: 0.9.2
+  string name = 1;
+  // feature: nix-config since: 0.9.2
+  string spec_json = 2;
+  // feature: nix-config since: 0.9.2
+  repeated NixConfigSecretFile secrets = 3;
+}
+
+message ApplyNixConfigSpecResponse {
+  // feature: nix-config since: 0.9.2
+  ApplyAction action = 1;
+  // feature: nix-config since: 0.9.2
+  uint64 generation = 2;
+  // feature: nix-config since: 0.9.2
+  repeated string changed_fields = 3;
+  // feature: nix-config since: 0.9.2
+  string message = 4;
+}
+
+message GetNixConfigSpecRequest {
+  // feature: nix-config since: 0.9.2
+  string name = 1;
+}
+
+message NixConfigNodeStatus {
+  // feature: nix-config since: 0.9.2
+  string node_id = 1;
+  // feature: nix-config since: 0.9.2
+  uint64 observed_generation = 2;
+  // pending | waiting | building | applied | failed | reverted | conflict
+  // feature: nix-config since: 0.9.2
+  string phase = 3;
+  // feature: nix-config since: 0.9.2
+  string message = 4;
+  // feature: nix-config since: 0.9.2
+  string sha256 = 5;
+  // feature: nix-config since: 0.9.2
+  string toplevel = 6;
+  // JSON object of kcore.operator.outputs on the node.
+  // feature: nix-config since: 0.9.2
+  string outputs_json = 7;
+}
+
+message NixConfigSpecRecord {
+  // feature: nix-config since: 0.9.2
+  string name = 1;
+  // feature: nix-config since: 0.9.2
+  uint64 generation = 2;
+  // feature: nix-config since: 0.9.2
+  string spec_json = 3;
+  // feature: nix-config since: 0.9.2
+  string operator = 4;
+  // feature: nix-config since: 0.9.2
+  string nix_sha256 = 5;
+  // feature: nix-config since: 0.9.2
+  repeated NixConfigNodeStatus nodes = 6;
+  // Secret file basenames only; content is never returned.
+  // feature: nix-config since: 0.9.2
+  repeated string secret_names = 7;
+}
+
+message ListNixConfigSpecsRequest {}
+
+message ListNixConfigSpecsResponse {
+  // feature: nix-config since: 0.9.2
+  repeated NixConfigSpecRecord configs = 1;
+}
+
+message DeleteNixConfigSpecRequest {
+  // feature: nix-config since: 0.9.2
+  string name = 1;
+}
+
+message DeleteNixConfigSpecResponse {
+  // feature: nix-config since: 0.9.2
+  bool success = 1;
+  // feature: nix-config since: 0.9.2
+  string message = 2;
 }
 
 message ListNodesResponse {

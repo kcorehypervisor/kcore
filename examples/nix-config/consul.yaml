@@ -1,0 +1,57 @@
+apiVersion: kcore.io/v1
+kind: NixConfig
+metadata:
+  name: consul-seed
+spec:
+  selector:
+    nodeIds:
+      - node-103
+  nix: |
+    { params, ... }:
+    {
+      services.consul = {
+        enable = true;
+        extraConfig = {
+          server = true;
+          bootstrap_expect = 1;
+          bind_addr = params.self.host;
+        };
+      };
+    }
+  ready:
+    units:
+      - consul.service
+    tcp:
+      - 8301
+    timeoutSeconds: 300
+---
+apiVersion: kcore.io/v1
+kind: NixConfig
+metadata:
+  name: consul-join
+spec:
+  selector:
+    nodeIds:
+      - node-113
+      - node-118
+  dependsOn:
+    - consul-seed
+  rollout:
+    maxParallel: 1
+  params:
+    seedIp:
+      fromNode:
+        node: node-103
+        fact: host
+  nix: |
+    { params, ... }:
+    {
+      services.consul = {
+        enable = true;
+        extraConfig = {
+          server = true;
+          bind_addr = params.self.host;
+          retry_join = [ params.seedIp ];
+        };
+      };
+    }

@@ -17,6 +17,7 @@ pub mod kubernetes;
 pub mod mail;
 pub mod migrate_session;
 pub mod network;
+pub mod nix_config;
 pub mod node;
 pub mod node_resource;
 pub mod object_store;
