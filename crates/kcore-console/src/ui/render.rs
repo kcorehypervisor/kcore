@@ -584,7 +584,7 @@ mod tests {
             health: Health::Ok,
             management_url: "https://192.168.40.103:8443".into(),
             api_endpoint: "192.168.40.103:9091".into(),
-            remote_hint: "kcorectl login https://192.168.40.103:8443".into(),
+            remote_hint: "ssh root@192.168.40.103 · node-agent 192.168.40.103:9091 · kcorectl login https://192.168.40.103:8443".into(),
             ..Meta::default()
         };
 

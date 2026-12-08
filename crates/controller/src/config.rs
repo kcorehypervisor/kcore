@@ -116,7 +116,7 @@ impl WebConfig {
 }
 
 fn default_web_listen_addr() -> String {
-    "0.0.0.0:9443".to_string()
+    "0.0.0.0:8443".to_string()
 }
 
 fn default_web_session_ttl_secs() -> i64 {
@@ -1414,11 +1414,11 @@ webhooks:
         let mut web = WebConfig::default();
         web.apply_env(env(&[])).unwrap();
         assert!(!web.enabled);
-        assert_eq!(web.listen_addr, "0.0.0.0:9443");
+        assert_eq!(web.listen_addr, "0.0.0.0:8443");
 
         web.apply_env(env(&[
             ("KCORE_WEB_ENABLED", "true"),
-            ("KCORE_WEB_LISTEN_ADDR", "10.0.0.5:9443"),
+            ("KCORE_WEB_LISTEN_ADDR", "10.0.0.5:8443"),
             (
                 "KCORE_WEB_UI_DIR",
                 "/nix/store/x-kcore-dashboard/share/kcore-dashboard",
@@ -1426,7 +1426,7 @@ webhooks:
         ]))
         .unwrap();
         assert!(web.enabled);
-        assert_eq!(web.listen_addr, "10.0.0.5:9443");
+        assert_eq!(web.listen_addr, "10.0.0.5:8443");
         assert_eq!(
             web.ui_dir.as_deref(),
             Some("/nix/store/x-kcore-dashboard/share/kcore-dashboard")

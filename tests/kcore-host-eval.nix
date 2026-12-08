@@ -117,7 +117,7 @@ pkgs.runCommand "kcore-host-eval"
     test ${lib.boolToString noDashboardPackage.config.services.kcore.dashboard.enable} = false
     test ${cfg.systemd.services.kcore-controller.environment.KCORE_WEB_ENABLED} = true
     echo ${lib.escapeShellArg cfg.systemd.services.kcore-controller.environment.KCORE_WEB_UI_DIR} | grep -q /share/kcore-dashboard
-    echo ${lib.escapeShellArg (toString cfg.networking.firewall.allowedTCPPorts)} | grep -qw 9443
+    echo ${lib.escapeShellArg (toString cfg.networking.firewall.allowedTCPPorts)} | grep -qw 8443
     test ${lib.boolToString cfg.systemd.services.kcore-boot-confirm.enable} = true
     test -n ${lib.escapeShellArg cfg.systemd.services."kcore-vm-guest".serviceConfig.ExecStart}
     echo ${lib.escapeShellArg cfg.environment.etc."kcore/version".text} | grep -q 0.4.2

@@ -665,25 +665,27 @@
 
                   networking.hostName = "kvm-node";
                   networking.useDHCP = true;
-                  networking.firewall.enable = true;
-                  networking.firewall.allowedTCPPorts = [
-                    22
-                    9090
-                    9091
-                    9443
-                  ];
+                  # Live ISO must be reachable for install the same way the QEMU lab
+                  # is: ssh :22 and node-agent :9091 on every address DHCP gives the
+                  # public NIC. Host firewall stays off here; the installed system
+                  # turns it back on via kcore-node / kcore-host. Edge ACLs (OVH
+                  # Network Firewall) still apply in front of bare metal.
+                  networking.firewall.enable = false;
 
                   users.users.root.initialPassword = "kcore";
                   users.mutableUsers = true;
 
                   services.openssh = {
                     enable = true;
+                    # Bind every interface. Do not pin a single management IP on the
+                    # live ISO: OVH /32 DHCP and QEMU bridges both need root@any.
                     listenAddresses = [
                       {
                         addr = "0.0.0.0";
                         port = 22;
                       }
                     ];
+                    openFirewall = false;
                     settings = {
                       PermitRootLogin = "yes";
                       PasswordAuthentication = true;
