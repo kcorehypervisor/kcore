@@ -540,10 +540,8 @@ pub fn rollout_batch(nodes: &[(String, String)], max_parallel: i32) -> Result<Ve
                 batch.push(id.clone());
                 building += 1;
             }
-            "pending" | "waiting" | "" => {
-                if batch.len() < limit {
-                    batch.push(id.clone());
-                }
+            "pending" | "waiting" | "" if batch.len() < limit => {
+                batch.push(id.clone());
             }
             _ => {}
         }
