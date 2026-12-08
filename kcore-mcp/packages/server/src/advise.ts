@@ -53,6 +53,7 @@ const INTENT: Array<[RegExp, string]> = [
   [/\bingress gateways?\b|\bhttps load balancer\b/i, "ingress-gateway"],
   [/\bmail servers?\b|\bstalwart\b|\bsmtp\b|\bimap\b/i, "mail-server"],
   [/\bcluster updates?\b|\brolling update\b/i, "cluster-update"],
+  [/\bnix configs?\b|\bnixos fragments?\b|\boperator nix\b/i, "nix-config"],
   [/\bvgpu hosts?\b|\bnode vgpu\b/i, "node-vgpu"],
   [/\bclusters?\b|\bcontext\b|\bbootstrap\b/i, "cluster"],
 ];
@@ -680,6 +681,33 @@ export function questionsFor(kind: ResourceKind, spec: Record<string, unknown>):
           { choices: ["canary", "one-at-a-time"], example: "canary" },
         ),
       ].filter((item) => item.required || missing(spec, item.id));
+    case "nix-config": {
+      const selector = spec.selector && typeof spec.selector === "object" && !Array.isArray(spec.selector)
+        ? spec.selector as Record<string, unknown>
+        : {};
+      const hasSelector =
+        selector.allNodes === true ||
+        selector.controllersOnly === true ||
+        (Array.isArray(selector.nodeIds) && selector.nodeIds.length > 0) ||
+        (Array.isArray(selector.labels) && selector.labels.length > 0) ||
+        (Array.isArray(selector.datacenters) && selector.datacenters.length > 0);
+      return [
+        question("name", "What should this Nix configuration be called?", "The immutable name becomes its fragment filename.", missing(spec, "name")),
+        question(
+          "selector",
+          "Which nodes should receive this Nix configuration?",
+          "Set nodeIds, labels, datacenters, allNodes, or controllersOnly.",
+          !hasSelector,
+          { example: "{ nodeIds: [node-103] }" },
+        ),
+        question(
+          "nix",
+          "What NixOS module fragment should be applied?",
+          "The fragment runs as root on every selected node and must not contain secrets.",
+          missing(spec, "nix"),
+        ),
+      ].filter((item) => item.required);
+    }
     default:
       return [];
   }
@@ -859,6 +887,11 @@ export function warningsFor(kind: ResourceKind, spec: Record<string, unknown>): 
     warnings.push("A cluster update can reboot nodes. Plan it, read the blockers, and apply only after the operator agrees.");
     warnings.push(
       "To move every node to a release tag, prefer kcore_operation set-version (kctl update version set): it soaks a canary by default. A canary held in awaiting_promotion continues with kcore_operation promote-update.",
+    );
+  }
+  if (kind.id === "nix-config") {
+    warnings.push(
+      "A NixConfig fragment runs as root on every selected node. Do not put secrets in Nix source; use kctl for secret file content.",
     );
   }
   if (kind.immutable.length > 0) {

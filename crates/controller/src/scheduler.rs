@@ -1,13 +1,34 @@
-use crate::db::NodeRow;
+use crate::db::{Database, NodeRow};
+use std::collections::HashSet;
 
 /// Pick the ready node with the most free memory after accounting for
 /// allocated VMs. Falls back to first-ready when no allocation data
 /// is available.
 pub fn select_node(nodes: &[NodeRow]) -> Option<&NodeRow> {
+    select_node_excluding(nodes, &HashSet::new())
+}
+
+/// Like [`select_node`], but skips node ids that have a NixConfig in
+/// `conflict` (operator fragment broke a later rebuild).
+pub fn select_node_excluding<'a>(
+    nodes: &'a [NodeRow],
+    conflicted: &HashSet<String>,
+) -> Option<&'a NodeRow> {
     nodes
         .iter()
-        .filter(|n| n.status == "ready" && n.approval_status == "approved")
+        .filter(|n| {
+            n.status == "ready" && n.approval_status == "approved" && !conflicted.contains(&n.id)
+        })
         .max_by_key(|n| free_capacity(n, Overcommit::default()))
+}
+
+/// Node ids that currently have any NixConfig in phase `conflict`.
+pub fn nix_config_conflict_nodes(db: &Database) -> HashSet<String> {
+    db.list_nix_config_nodes_in_phase("conflict")
+        .unwrap_or_default()
+        .into_iter()
+        .map(|n| n.node_id)
+        .collect()
 }
 
 /// Pick the ready node that can fit the requested resources and has the
@@ -123,11 +144,28 @@ pub fn select_with_constraints<'a>(
     requested_memory: i64,
     constraints: &Constraints<'_>,
 ) -> Option<&'a NodeRow> {
+    select_with_constraints_excluding(
+        nodes,
+        requested_cpu,
+        requested_memory,
+        constraints,
+        &HashSet::new(),
+    )
+}
+
+pub fn select_with_constraints_excluding<'a>(
+    nodes: &'a [NodeRow],
+    requested_cpu: i32,
+    requested_memory: i64,
+    constraints: &Constraints<'_>,
+    conflicted: &HashSet<String>,
+) -> Option<&'a NodeRow> {
     nodes
         .iter()
         .filter(|node| {
             node.status == "ready"
                 && node.approval_status == "approved"
+                && !conflicted.contains(&node.id)
                 && (constraints.dc.is_empty() || node.dc_id == constraints.dc)
                 && node_has_capacity(
                     node,
@@ -254,6 +292,18 @@ mod tests {
     fn select_node_for_vm_returns_none_when_no_fit() {
         let nodes = vec![node("n1", 4, 8_000_000_000, 4, 8_000_000_000)];
         assert!(select_node_for_vm(&nodes, 2, 4_000_000_000).is_none());
+    }
+
+    #[test]
+    fn skips_nix_config_conflict_nodes() {
+        let nodes = vec![
+            node("n1", 8, 16_000_000_000, 1, 1_000_000_000),
+            node("n2", 8, 16_000_000_000, 1, 2_000_000_000),
+        ];
+        let mut conflicted = HashSet::new();
+        conflicted.insert("n1".into());
+        let picked = select_node_excluding(&nodes, &conflicted).unwrap();
+        assert_eq!(picked.id, "n2");
     }
 
     #[test]

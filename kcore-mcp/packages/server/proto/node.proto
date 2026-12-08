@@ -204,6 +204,18 @@ service NodeAdmin {
   // on its new management address. Controller only.
   rpc ConfirmNodeConfig(ConfirmNodeConfigRequest) returns (ConfirmNodeConfigResponse);
 
+  // Operator NixConfig fragments under /etc/nixos/operator.d. Controller only.
+  // The request carries the node's full desired set; the agent makes the
+  // directory match. See docs/nix-config.md.
+  // feature: nix-config since: 0.9.2
+  rpc CheckOperatorNix(CheckOperatorNixRequest) returns (CheckOperatorNixResponse);
+  // feature: nix-config since: 0.9.2
+  rpc ApplyOperatorNix(ApplyOperatorNixRequest) returns (ApplyOperatorNixResponse);
+  // feature: nix-config since: 0.9.2
+  rpc ConfirmOperatorNix(ConfirmOperatorNixRequest) returns (ConfirmOperatorNixResponse);
+  // feature: nix-config since: 0.9.2
+  rpc GetOperatorNixStatus(GetOperatorNixStatusRequest) returns (GetOperatorNixStatusResponse);
+
   // Cluster rollouts: prepare / activate pinned flake outputs (see docs/cluster-updates.md).
   rpc PrepareSystemUpdate(PrepareSystemUpdateRequest) returns (PrepareSystemUpdateResponse);
   rpc ActivateSystemUpdate(ActivateSystemUpdateRequest) returns (ActivateSystemUpdateResponse);
@@ -1439,6 +1451,120 @@ message ConfirmNodeConfigRequest {
 message ConfirmNodeConfigResponse {
   bool confirmed = 1;
   string message = 2;
+}
+
+message OperatorNixSecretFile {
+  // Absolute path under /etc/kcore/secrets/<config>/.
+  // feature: nix-config since: 0.9.2
+  string path = 1;
+  // feature: nix-config since: 0.9.2
+  uint32 mode = 2;
+  // feature: nix-config since: 0.9.2
+  bytes content = 3;
+}
+
+message OperatorNixFragment {
+  // feature: nix-config since: 0.9.2
+  string name = 1;
+  // feature: nix-config since: 0.9.2
+  string nix = 2;
+  // Resolved parameters JSON written next to the fragment as <name>.json.
+  // feature: nix-config since: 0.9.2
+  string params_json = 3;
+  // feature: nix-config since: 0.9.2
+  repeated OperatorNixSecretFile secrets = 4;
+  // Optional ready gate after confirm.
+  // feature: nix-config since: 0.9.2
+  repeated string ready_units = 5;
+  // feature: nix-config since: 0.9.2
+  repeated int32 ready_tcp_ports = 6;
+  // feature: nix-config since: 0.9.2
+  int32 ready_timeout_seconds = 7;
+}
+
+message CheckOperatorNixRequest {
+  // Full desired set for this node (may be empty to remove every fragment).
+  // feature: nix-config since: 0.9.2
+  repeated OperatorNixFragment fragments = 1;
+  // When true, also build without operator.d to classify a failure as conflict.
+  // feature: nix-config since: 0.9.2
+  bool classify_conflict = 2;
+}
+
+message CheckOperatorNixResponse {
+  // feature: nix-config since: 0.9.2
+  bool ok = 1;
+  // feature: nix-config since: 0.9.2
+  string message = 2;
+  // Units that would restart (switch-to-configuration dry-activate).
+  // feature: nix-config since: 0.9.2
+  repeated string restart_units = 3;
+  // feature: nix-config since: 0.9.2
+  bool reboot_required = 4;
+  // Set when classify_conflict found the failure in operator.d.
+  // feature: nix-config since: 0.9.2
+  bool conflict = 5;
+  // feature: nix-config since: 0.9.2
+  string conflict_fragment = 6;
+}
+
+message ApplyOperatorNixRequest {
+  // Generation the controller is applying. Echoed in ConfirmOperatorNix.
+  // feature: nix-config since: 0.9.2
+  uint64 generation = 1;
+  // feature: nix-config since: 0.9.2
+  repeated OperatorNixFragment fragments = 2;
+}
+
+message ApplyOperatorNixResponse {
+  // feature: nix-config since: 0.9.2
+  bool accepted = 1;
+  // feature: nix-config since: 0.9.2
+  string message = 2;
+  // feature: nix-config since: 0.9.2
+  string apply_id = 3;
+}
+
+message ConfirmOperatorNixRequest {
+  // feature: nix-config since: 0.9.2
+  uint64 generation = 1;
+}
+
+message ConfirmOperatorNixResponse {
+  // feature: nix-config since: 0.9.2
+  bool confirmed = 1;
+  // feature: nix-config since: 0.9.2
+  string message = 2;
+}
+
+message GetOperatorNixStatusRequest {}
+
+message OperatorNixFragmentStatus {
+  // feature: nix-config since: 0.9.2
+  string name = 1;
+  // feature: nix-config since: 0.9.2
+  string sha256 = 2;
+  // feature: nix-config since: 0.9.2
+  bool drift = 3;
+  // feature: nix-config since: 0.9.2
+  string outputs_json = 4;
+}
+
+message GetOperatorNixStatusResponse {
+  // feature: nix-config since: 0.9.2
+  uint64 observed_generation = 1;
+  // pending | waiting | building | applied | failed | reverted | conflict
+  // feature: nix-config since: 0.9.2
+  string phase = 2;
+  // feature: nix-config since: 0.9.2
+  string message = 3;
+  // feature: nix-config since: 0.9.2
+  string toplevel = 4;
+  // feature: nix-config since: 0.9.2
+  repeated OperatorNixFragmentStatus fragments = 5;
+  // Ready-gate progress after confirm, when configured.
+  // feature: nix-config since: 0.9.2
+  bool ready = 6;
 }
 
 // Image management

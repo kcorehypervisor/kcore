@@ -58,6 +58,8 @@ mod local_migrate;
 mod mail_spec;
 mod metrics_targets;
 mod net_policy;
+mod nix_config;
+mod nix_config_reconciler;
 mod nixgen;
 mod node_client;
 mod node_reconciler;
@@ -249,6 +251,7 @@ async fn main() -> anyhow::Result<()> {
         },
     );
     node_reconciler::spawn_node_spec_reconciler(database.clone(), clients.clone());
+    nix_config_reconciler::spawn_nix_config_reconciler(database.clone(), clients.clone());
     slurm_cluster_reconciler::spawn_slurm_cluster_reconciler(
         database.clone(),
         clients.clone(),

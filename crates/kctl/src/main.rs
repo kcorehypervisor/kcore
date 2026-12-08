@@ -329,7 +329,7 @@ enum Command {
         #[command(subcommand)]
         resource: RevokeResource,
     },
-    /// Apply a NixOS configuration to the controller
+    /// Apply a typed resource manifest
     Apply {
         /// Path to the NixOS configuration file
         #[arg(short = 'f', long = "filename")]
@@ -624,6 +624,18 @@ enum RevokeResource {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum CreateResource {
+    /// Create or update an operator Nix fragment
+    #[command(name = "nix-config", alias = "nixconfig")]
+    NixConfig {
+        /// Resource name and operator.d basename
+        name: String,
+        /// Nix module file
+        #[arg(short = 'f', long = "file", visible_alias = "filename")]
+        file: String,
+        /// Target node ID (repeatable)
+        #[arg(long = "node", required = true)]
+        nodes: Vec<String>,
+    },
     /// Create a virtual machine
     Vm {
         /// VM name (optional if using -f)
@@ -1014,6 +1026,9 @@ enum IngressWafAction {
 
 #[derive(Subcommand)]
 enum DeleteResource {
+    /// Delete a NixConfig
+    #[command(name = "nix-config", alias = "nixconfig")]
+    NixConfig { name: String },
     /// Delete an IngressGateway
     #[command(name = "ingress-gateway", alias = "ingressgateway")]
     IngressGateway { name: String },
@@ -1563,6 +1578,9 @@ enum ClusterCmd {
 
 #[derive(Subcommand)]
 enum GetResource {
+    /// List NixConfigs, or describe one when NAME is given
+    #[command(name = "nix-configs", alias = "nix-config", alias = "nixconfig")]
+    NixConfigs { name: Option<String> },
     /// List IngressGateways, or describe one when NAME is given
     #[command(
         name = "ingress-gateways",
@@ -2004,15 +2022,6 @@ enum NodeAction {
     Delete {
         /// Node ID to delete
         node_id: String,
-    },
-    /// Apply a NixOS configuration to a node
-    ApplyNix {
-        /// Path to the NixOS configuration file
-        #[arg(short = 'f', long = "filename")]
-        file: String,
-        /// Write config without running nixos-rebuild
-        #[arg(long)]
-        no_rebuild: bool,
     },
     /// Validate/apply a day-2 disk layout on a node (built on disko)
     #[command(visible_alias = "apply-disko")]
@@ -2847,6 +2856,12 @@ async fn main() {
 
     let result = match &cli.command {
         Command::Create {
+            resource: CreateResource::NixConfig { name, file, nodes },
+        } => {
+            let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+            commands::nix_config::create(&info, name, file, nodes).await
+        }
+        Command::Create {
             resource:
                 CreateResource::Vm {
                     name,
@@ -3140,6 +3155,12 @@ async fn main() {
         } => pki::write_node_pki(certs_dir, host, out, *run_controller)
             .map_err(|err| anyhow::anyhow!(err)),
 
+        Command::Delete {
+            resource: DeleteResource::NixConfig { name },
+        } => {
+            let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+            commands::nix_config::delete(&info, name).await
+        }
         Command::Delete {
             resource:
                 DeleteResource::Vm {
@@ -3629,6 +3650,15 @@ async fn main() {
             }
         }
 
+        Command::Get {
+            resource: GetResource::NixConfigs { name },
+        } => {
+            let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+            match name {
+                Some(name) => commands::nix_config::get(&info, name).await,
+                None => commands::nix_config::list(&info).await,
+            }
+        }
         Command::Get {
             resource: GetResource::Vms { name, target_node },
         } => {
@@ -4389,12 +4419,6 @@ async fn main() {
         }
 
         Command::Node {
-            action: NodeAction::ApplyNix { file, no_rebuild },
-        } => {
-            let info = resolve_node(&cli).unwrap_or_else(|e| fatal(&e));
-            commands::node::apply_nix(&info, file, !no_rebuild).await
-        }
-        Command::Node {
             action:
                 NodeAction::ApplyDisk {
                     file,
@@ -5099,17 +5123,27 @@ async fn main() {
                 commands::apply::read_documents(file).unwrap_or_else(|e| fatal(&format!("{e:#}")));
             let classified = commands::apply::classify_documents(&documents)
                 .unwrap_or_else(|e| fatal(&format!("{e:#}")));
-            let local = classified.iter().filter(|d| d.local.is_some()).count();
-            if local == 0 {
+            let bootstrap = classified
+                .iter()
+                .filter(|d| {
+                    matches!(
+                        d.local,
+                        Some(commands::apply::LocalManifestKind::Cluster)
+                            | Some(commands::apply::LocalManifestKind::Node)
+                            | Some(commands::apply::LocalManifestKind::NodeInstall)
+                    )
+                })
+                .count();
+            if bootstrap == 0 {
                 if *dry_run {
                     commands::apply::print_documents(&documents)
                 } else {
                     let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
                     commands::apply::apply_documents(&info, &documents, file).await
                 }
-            } else if local != classified.len() {
+            } else if bootstrap != classified.len() {
                 fatal(
-                    "this file mixes Cluster/NodeInstall with controller resources; \
+                    "this file mixes Cluster/Node/NodeInstall with controller resources; \
                      apply the bootstrap documents from their own file",
                 )
             } else if *dry_run {
@@ -5143,6 +5177,9 @@ async fn main() {
                             commands::node::install_from_manifest_str(&doc.content, &config_path)
                                 .await
                         }
+                        Some(commands::apply::LocalManifestKind::NixConfig) => {
+                            unreachable!("NixConfig is a controller resource")
+                        }
                         None => unreachable!("every document is a local kind"),
                     };
                     if outcome.is_err() {
@@ -5162,6 +5199,9 @@ async fn main() {
             // to invoke.
             let classified = commands::apply::classify_manifest(file)
                 .unwrap_or_else(|e| fatal(&format!("{e:#}")));
+            if classified.kind.is_none() {
+                fatal("manifest has no kind: field; operator Nix must use kind: NixConfig");
+            }
             match classified.local {
                 Some(commands::apply::LocalManifestKind::Cluster) => {
                     let config_path = cli
@@ -5196,6 +5236,17 @@ async fn main() {
                             .clone()
                             .unwrap_or_else(config::default_config_path);
                         commands::node::install_from_manifest(file, &config_path).await
+                    }
+                }
+                Some(commands::apply::LocalManifestKind::NixConfig) => {
+                    if *dry_run {
+                        println!("--- dry run ---");
+                        print!("{}", classified.content);
+                        println!("--- end ---");
+                        Ok(())
+                    } else {
+                        let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+                        commands::apply::apply(&info, file, false).await
                     }
                 }
                 None => {
@@ -5240,10 +5291,18 @@ async fn main() {
                     let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
                     commands::slurm::plan_from_file(&info, file).await
                 }
+                Some(ref k)
+                    if matches!(k.as_str(), "nixconfig" | "nix-config" | "nix_config") =>
+                {
+                    let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+                    commands::nix_config::plan_from_file(&info, file).await
+                }
                 Some(other) => fatal(&format!(
-                    "kctl diff currently supports kind: DiskLayout, CephCluster, SlurmCluster, or Node (got {other})"
+                    "kctl diff currently supports kind: DiskLayout, CephCluster, SlurmCluster, Node, or NixConfig (got {other})"
                 )),
-                None => fatal("manifest has no kind: field"),
+                None => fatal(
+                    "manifest has no kind: field; operator Nix must use kind: NixConfig",
+                ),
             }
         }
 

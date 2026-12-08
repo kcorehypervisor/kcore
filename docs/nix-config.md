@@ -1,6 +1,6 @@
 # Operator Nix (`kind: NixConfig`)
 
-Status: design. Nothing here is built.
+Status: implemented.
 
 `kind: NixConfig` lets an operator configure a node's NixOS in plain Nix,
 through `kctl`, YAML or Terraform. It exists so that kcore does not need an API
@@ -10,7 +10,7 @@ Typed kinds stay for what the controller has to reason about: VMs, Ceph,
 Kubernetes, PostgreSQL, Slurm. `NixConfig` is for what it does not need to
 understand: NTP, sysctl, users, kernel parameters, monitoring agents, packages.
 
-## What a node has today
+## What a node had before NixConfig
 
 A flake host has no `imports` list to edit. `/etc/nixos/flake.nix` calls
 `kcore.lib.mkNode { root = ./.; }`. `mkNode` imports the files named in
@@ -25,12 +25,15 @@ one writer.
 | `kcore-ceph.nix`, `kcore-slurm.nix`, `kcore-kubernetes.nix`, `kcore-postgresql-cluster.nix` | node agent, from the typed kinds |
 | `flake.nix`, `flake.lock`, `legacy-configuration.nix` | version updates |
 
-There is no slot for operator Nix. Two raw paths exist and neither is one:
+There was no slot for operator Nix. Two raw paths existed and neither was one:
 
 - `kctl apply -f` on a file with no `kind` overwrites the controller's
   `/etc/nixos/configuration.nix`. `mkNode` does not import that file.
 - `kctl node apply-nix` calls the node's `ApplyNixConfig`, which writes
   `kcore-vms.nix`. The controller renders that file again on the next VM change.
+
+Both kctl paths are removed. Operator fragments now go through the typed
+`NixConfig` resource.
 
 ## Layout
 
@@ -357,7 +360,7 @@ Proto, controller plan and apply, kctl manifest, Terraform schema, MCP catalog,
 5. Parameters with `fromNode` and `params.self`, `dependsOn`, `ready`, rollout.
 6. Outputs and `fromConfig`. `secretFiles`.
 7. Remove the two raw `ApplyNixConfig` paths: `kctl apply -f` without a `kind`
-   and `kctl node apply-nix`.
+   and `kctl node apply-nix`. Done.
 
 Steps 1 to 4 are useful without the rest.
 

@@ -1030,27 +1030,6 @@ fn storage_backend_to_proto(value: &str) -> i32 {
     }
 }
 
-pub async fn apply_nix(info: &ConnectionInfo, file: &str, rebuild: bool) -> Result<()> {
-    let content = std::fs::read_to_string(file).with_context(|| format!("reading {file}"))?;
-
-    let mut client = client::node_admin_client(info).await?;
-    let resp = client
-        .apply_nix_config(node_proto::ApplyNixConfigRequest {
-            configuration_nix: content,
-            rebuild,
-            apply_id: String::new(),
-        })
-        .await?
-        .into_inner();
-
-    if resp.success {
-        println!("{}", resp.message);
-        Ok(())
-    } else {
-        anyhow::bail!("Apply failed: {}", resp.message);
-    }
-}
-
 pub async fn apply_disk_layout(
     info: &ConnectionInfo,
     file: &str,
