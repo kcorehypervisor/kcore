@@ -849,13 +849,53 @@ pub fn ceph_snapshot_volume(
     Ok(full)
 }
 
+/// Image ids from `rbd snap unprotect` when a child still holds the snap.
+/// A deleted clone sits in trash and still counts; `rbd children` does not list it.
+pub fn unprotect_child_ids(stderr: &str) -> Vec<String> {
+    if !stderr.contains("cannot unprotect") || !stderr.contains("child") {
+        return Vec::new();
+    }
+    let Some(open) = stderr.find('[') else {
+        return Vec::new();
+    };
+    let rest = &stderr[open + 1..];
+    let Some(close) = rest.find(']') else {
+        return Vec::new();
+    };
+    rest[..close]
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .filter(|id| !id.is_empty())
+        .map(|id| id.to_string())
+        .collect()
+}
+
 pub fn ceph_delete_snapshot(
     backend_handle: &str,
     snapshot_name: &str,
     unprotect: bool,
 ) -> Result<(), StorageError> {
     let plan = rbd_delete_snapshot_command_plan(backend_handle, snapshot_name, unprotect)?;
-    run_argv_plan(&plan, ErrorKind::Internal)
+    match run_argv_plan(&plan, ErrorKind::Internal) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let ids = unprotect_child_ids(err.message());
+            let pool = backend_handle.split('/').next().unwrap_or("").trim();
+            if ids.is_empty() || pool.is_empty() {
+                return Err(err);
+            }
+            let mut purged = false;
+            for id in &ids {
+                let spec = format!("{pool}/{id}");
+                if run_cmd("rbd", &["trash", "rm", &spec], ErrorKind::Internal).is_ok() {
+                    purged = true;
+                }
+            }
+            if !purged {
+                return Err(err);
+            }
+            run_argv_plan(&plan, ErrorKind::Internal)
+        }
+    }
 }
 
 pub fn ceph_clone_volume(
@@ -2496,6 +2536,16 @@ cidr:192.168.47.4:0/32 2026-10-27T15:47:53.253734+0000
         let del_blocked = rbd_delete_snapshot_command_plan(parent, snap, true).expect("del");
         assert_eq!(del_blocked[0][2], "unprotect");
         assert_eq!(del_blocked[1][2], "rm");
+    }
+
+    #[test]
+    fn unprotect_error_names_the_trash_child() {
+        let stderr = "librbd::SnapshotUnprotectRequest: cannot unprotect: at least 1 child(ren) [2bc7e8c2c10bf] in pool 'kcore-vms'\nrbd: unprotecting snap failed: (16) Device or resource busy";
+        assert_eq!(
+            unprotect_child_ids(stderr),
+            vec!["2bc7e8c2c10bf".to_string()]
+        );
+        assert!(unprotect_child_ids("rbd: snap is protected").is_empty());
     }
 
     fn ensure_image_keeps_existing_file_when_hash_diverged() {

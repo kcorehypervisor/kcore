@@ -866,7 +866,7 @@ async fn drain_member(
     Err(format!("{NOT_HEALTHY_YET} {message}"))
 }
 
-async fn wait_for_nix_apply(
+pub(crate) async fn wait_for_nix_apply(
     admin: &mut crate::node_proto::node_admin_client::NodeAdminClient<
         crate::node_client::NodeChannel,
     >,
@@ -1183,6 +1183,44 @@ pub(crate) fn generate_ceph_nix(
     )
 }
 
+/// Nix for a hypervisor that maps RBD from a Ceph cluster kcore does not run.
+/// Installs the Ceph client tools and the nbd module, and starts no daemon.
+pub(crate) fn generate_external_client_nix(
+    spec: &crate::controller_proto::CephClusterSpec,
+) -> String {
+    let cache = spec.cache_policy.trim();
+    let features = spec.image_features.trim();
+    let mut env_lines = String::new();
+    if !cache.is_empty() {
+        env_lines.push_str(&format!(
+            "\n  environment.variables.KCORE_RBD_CACHE_POLICY = \"{}\";",
+            nix_escape(cache)
+        ));
+    }
+    if !features.is_empty() {
+        env_lines.push_str(&format!(
+            "\n  environment.variables.KCORE_RBD_IMAGE_FEATURES = \"{}\";",
+            nix_escape(features)
+        ));
+    }
+    format!(
+        r#"{{ ... }}: {{
+  kcore.ceph = {{
+    enable = true;
+    clientOnly = true;
+    enableMon = false;
+    enableMgr = false;
+    enableOsd = false;
+    enableMds = false;
+    enableRgw = false;
+    enableRbdMirror = false;
+    enableDashboard = false;
+  }};{env_lines}
+}}
+"#
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1221,6 +1259,21 @@ mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn generate_external_client_nix_installs_tools_and_no_daemon() {
+        let nix = generate_external_client_nix(&CephClusterSpec {
+            cache_policy: "writethrough".into(),
+            image_features: "layering,exclusive-lock".into(),
+            ..Default::default()
+        });
+        assert!(nix.contains("clientOnly = true"));
+        assert!(nix.contains("enableMon = false"));
+        assert!(nix.contains("enableOsd = false"));
+        assert!(nix.contains("KCORE_RBD_CACHE_POLICY = \"writethrough\""));
+        assert!(nix.contains("KCORE_RBD_IMAGE_FEATURES = \"layering,exclusive-lock\""));
+        assert!(!nix.contains("daemonId"));
     }
 
     #[test]

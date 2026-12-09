@@ -667,6 +667,12 @@ pub struct VolumeRow {
     /// CephCluster that owns this volume's pool. Empty for legacy rows.
     pub ceph_cluster: String,
     pub created_at: String,
+    /// Soft IOPS cap stored on the RBD image. 0 means unset.
+    pub qos_iops: i64,
+    /// Soft bytes-per-second cap stored on the RBD image. 0 means unset.
+    pub qos_bps: i64,
+    /// RBD namespace. Empty is the pool default.
+    pub rbd_namespace: String,
 }
 
 impl VolumeRow {
@@ -721,6 +727,19 @@ impl VolumeRow {
             mount_point: String::new(),
             ceph_cluster: String::new(),
             created_at: String::new(),
+            qos_iops: 0,
+            qos_bps: 0,
+            rbd_namespace: String::new(),
+        }
+    }
+
+    /// `pool/image`, or `pool/namespace/image` when the volume is namespaced.
+    pub fn rbd_image_spec(&self) -> String {
+        let namespace = self.rbd_namespace.trim();
+        if namespace.is_empty() {
+            format!("{}/{}", self.pool, self.image)
+        } else {
+            format!("{}/{}/{}", self.pool, namespace, self.image)
         }
     }
 
@@ -752,6 +771,9 @@ impl VolumeRow {
             mount_point: String::new(),
             ceph_cluster: String::new(),
             created_at: String::new(),
+            qos_iops: 0,
+            qos_bps: 0,
+            rbd_namespace: String::new(),
         }
     }
 
@@ -1015,7 +1037,7 @@ fn insert_outbox_on(
 }
 
 /// Schema version written by [`Database::migrate`].
-pub const SCHEMA_VERSION: i32 = 85;
+pub const SCHEMA_VERSION: i32 = 86;
 
 /// Oldest schema a previous controller binary can still open after this release.
 /// Versions 57 and 59 only add `node_host_status`. Version 58 is unused so a
@@ -2881,6 +2903,17 @@ impl Database {
 
         if version < 85 {
             conn.execute_batch(mail_store::MAIL_TABLES)?;
+        }
+
+        if version < 86 {
+            add_column_if_missing(&conn, "volumes", "qos_iops", "INTEGER NOT NULL DEFAULT 0")?;
+            add_column_if_missing(&conn, "volumes", "qos_bps", "INTEGER NOT NULL DEFAULT 0")?;
+            add_column_if_missing(
+                &conn,
+                "volumes",
+                "rbd_namespace",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
         }
 
         const CURRENT_VERSION: i32 = SCHEMA_VERSION;
@@ -6449,14 +6482,15 @@ impl Database {
                 guest_format_json, generation, parent_snapshot_id,
                 guest_visible_bytes, guest_checked_at, encrypted, wrapped_dek,
                 host_node_id, fs_type, mount_point, ceph_cluster,
-                created_at
+                created_at, qos_iops, qos_bps, rbd_namespace
              )
              VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                 ?16, ?17, ?18, ?19,
                 ?20, ?21, ?22, ?23,
-                COALESCE(NULLIF(?24, ''), datetime('now'))
+                COALESCE(NULLIF(?24, ''), datetime('now')),
+                ?25, ?26, ?27
              )
              ON CONFLICT(id) DO UPDATE SET
                name=excluded.name,
@@ -6480,7 +6514,10 @@ impl Database {
                host_node_id=excluded.host_node_id,
                fs_type=excluded.fs_type,
                mount_point=excluded.mount_point,
-               ceph_cluster=excluded.ceph_cluster",
+               ceph_cluster=excluded.ceph_cluster,
+               qos_iops=excluded.qos_iops,
+               qos_bps=excluded.qos_bps,
+               rbd_namespace=excluded.rbd_namespace",
             params![
                 row.id,
                 row.name,
@@ -6505,7 +6542,10 @@ impl Database {
                 row.fs_type,
                 row.mount_point,
                 row.ceph_cluster,
-                row.created_at
+                row.created_at,
+                row.qos_iops,
+                row.qos_bps,
+                row.rbd_namespace
             ],
         )?;
         Ok(())
@@ -6537,6 +6577,9 @@ impl Database {
             mount_point: r.get(21)?,
             ceph_cluster: r.get(22)?,
             created_at: r.get(23)?,
+            qos_iops: r.get(24)?,
+            qos_bps: r.get(25)?,
+            rbd_namespace: r.get(26)?,
         })
     }
 
@@ -6545,7 +6588,7 @@ impl Database {
             storage_class, attach_state, serial, source_json, guest_format_json,
             generation, parent_snapshot_id, guest_visible_bytes, guest_checked_at,
             encrypted, wrapped_dek, host_node_id, fs_type, mount_point, ceph_cluster,
-            created_at
+            created_at, qos_iops, qos_bps, rbd_namespace
          FROM volumes";
 
     /// Root volume for a VM (attach_state may still be attached). None when the
@@ -12085,6 +12128,9 @@ mod tests {
             mount_point: String::new(),
             ceph_cluster: String::new(),
             created_at: String::new(),
+            qos_iops: 0,
+            qos_bps: 0,
+            rbd_namespace: String::new(),
         }
     }
 

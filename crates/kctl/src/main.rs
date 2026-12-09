@@ -1159,6 +1159,20 @@ enum AttachResource {
         #[arg(long)]
         vm: String,
     },
+    /// Share a SharedFilesystem into a stopped VM as virtio-fs
+    SharedFilesystem {
+        name: String,
+        #[arg(long)]
+        vm: String,
+        #[arg(long)]
+        filesystem: String,
+        /// Guest mount tag. Defaults to the filesystem name.
+        #[arg(long)]
+        tag: Option<String>,
+        /// Host directory to share. Defaults to /var/lib/kcore/virtiofs/<vm>/<tag>.
+        #[arg(long)]
+        source_path: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3267,6 +3281,27 @@ async fn main() {
         } => {
             let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
             commands::volume::attach(&info, name, vm).await
+        }
+        Command::Attach {
+            resource:
+                AttachResource::SharedFilesystem {
+                    name,
+                    vm,
+                    filesystem,
+                    tag,
+                    source_path,
+                },
+        } => {
+            let info = resolve_controller(&cli).unwrap_or_else(|e| fatal(&e));
+            commands::volume::attach_shared_filesystem(
+                &info,
+                name,
+                vm,
+                filesystem,
+                tag.as_deref(),
+                source_path.as_deref(),
+            )
+            .await
         }
         Command::Detach {
             resource: DetachResource::Volume { name },

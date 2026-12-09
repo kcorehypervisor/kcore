@@ -609,10 +609,24 @@ fn validate_disk_path(path: &str, field: &str) -> Result<(), Status> {
 }
 
 fn validate_apply_ceph_config_args(ceph_nix: &str, fsid: &str) -> Result<(), Status> {
-    if ceph_nix.trim().is_empty() || fsid.trim().is_empty() {
+    if ceph_nix.trim().is_empty() {
+        return Err(Status::invalid_argument("ceph_nix is required"));
+    }
+    // A client-only fragment installs the package and maps someone else's
+    // cluster. It has no mon to mkfs, so the fsid can arrive later with the
+    // keyring.
+    if !ceph_nix_is_client_only(ceph_nix) && fsid.trim().is_empty() {
         return Err(Status::invalid_argument("ceph_nix and fsid are required"));
     }
     Ok(())
+}
+
+/// True when the fragment is the external-client role: Ceph tools, no daemon.
+fn ceph_nix_is_client_only(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.split('#').next().unwrap_or(line);
+        line.contains("clientOnly") && line.contains("true")
+    })
 }
 
 async fn sync_bundled_ceph_module() -> Result<(), Status> {
@@ -3869,6 +3883,8 @@ impl proto::node_admin_server::NodeAdmin for AdminService {
         // RPC before the controller ever saw the keyring — the retry minted a
         // second key set over a mon that already had the first.
         let tools = ceph_authtool_present();
+        let client_only =
+            !req.mon && !req.mgr && !req.osd && ceph_nix_is_client_only(&req.ceph_nix);
         if req.rebuild && (nix_changed || !tools) {
             let apply_id = format!("ceph-{}", uuid_like_suffix());
             write_apply_state(&apply_id, NIX_APPLY_RUNNING, "queued");
@@ -3892,6 +3908,21 @@ impl proto::node_admin_server::NodeAdmin for AdminService {
                 keyring: stored_bootstrap_bytes(&req.fsid),
                 apply_id,
                 daemons_started: false,
+            }));
+        }
+
+        if client_only {
+            if !tools {
+                return Err(Status::failed_precondition(
+                    "ceph client tools are not installed; retry with rebuild",
+                ));
+            }
+            return Ok(Response::new(proto::ApplyCephConfigResponse {
+                success: true,
+                message: format!("Ceph client tools current at {CEPH_NIX_PATH}"),
+                keyring: Vec::new(),
+                apply_id: String::new(),
+                daemons_started: true,
             }));
         }
 
@@ -4692,7 +4723,9 @@ impl proto::node_admin_server::NodeAdmin for AdminService {
             ));
         }
         // Drop the empty teardown/installer stub so later checks stay clear.
-        if !ceph_nix.trim().is_empty() {
+        // A clientOnly fragment is the package install for this external
+        // cluster; removing it would take rbd off the agent's PATH.
+        if !ceph_nix.trim().is_empty() && !ceph_nix_is_client_only(&ceph_nix) {
             let _ = tokio::fs::remove_file(CEPH_NIX_PATH).await;
         }
         let changed = write_external_client_config(
@@ -9027,6 +9060,14 @@ mod tests {
   kcore.ceph.daemonId = "node-107";
 }"#;
         assert!(runs_kcore_own_ceph(member));
+        let client = r#"{ ... }: {
+  kcore.ceph.clientOnly = true;
+  kcore.ceph.enableMon = false;
+}"#;
+        assert!(!runs_kcore_own_ceph(client));
+        assert!(ceph_nix_is_client_only(client));
+        assert!(!ceph_nix_is_client_only(member));
+        assert!(!ceph_nix_is_client_only("{ ... }: {}"));
     }
 
     fn pool_req(pool: &str) -> proto::EnsureCephPoolRequest {
@@ -9345,6 +9386,7 @@ mod tests {
         assert!(validate_apply_ceph_config_args("{ }", "fsid").is_ok());
         assert!(validate_apply_ceph_config_args("", "fsid").is_err());
         assert!(validate_apply_ceph_config_args("{ }", "  ").is_err());
+        assert!(validate_apply_ceph_config_args("{ kcore.ceph.clientOnly = true; }", "").is_ok());
         assert!(validate_apply_ceph_config_args("  ", "").is_err());
     }
 

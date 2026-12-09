@@ -51,6 +51,12 @@ struct VolumeSpec {
     encrypt: bool,
     #[serde(default)]
     ceph_cluster: Option<String>,
+    #[serde(default)]
+    shared_filesystem: Option<String>,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    source_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,11 +124,16 @@ fn parse_volume(data: &str) -> Result<VolumeManifest> {
         bail!("spec.node is required for {storage_class} volumes");
     }
     let from_snapshot = manifest.spec.from_snapshot.as_deref().unwrap_or("");
+    let shared = manifest.spec.shared_filesystem.as_deref().unwrap_or("");
     let size = match &manifest.spec.size_bytes {
         Some(size) => size.bytes().context("spec.sizeBytes")?,
         None => 0,
     };
-    if size < 0 || (size == 0 && from_snapshot.is_empty()) {
+    if !shared.is_empty() {
+        if manifest.spec.vm.as_deref().unwrap_or("").is_empty() {
+            bail!("spec.vm is required when spec.sharedFilesystem is set");
+        }
+    } else if size < 0 || (size == 0 && from_snapshot.is_empty()) {
         bail!("spec.sizeBytes must be positive unless spec.fromSnapshot is set");
     }
     Ok(manifest)
@@ -199,6 +210,17 @@ pub async fn apply_volume(info: &ConnectionInfo, file: &str) -> Result<()> {
         Err(status) => return Err(status.into()),
     }
     let spec = manifest.spec;
+    if let Some(filesystem) = spec.shared_filesystem.as_deref() {
+        return crate::commands::volume::attach_shared_filesystem(
+            info,
+            &name,
+            spec.vm.as_deref().unwrap_or(""),
+            filesystem,
+            spec.tag.as_deref(),
+            spec.source_path.as_deref(),
+        )
+        .await;
+    }
     let size = match &spec.size_bytes {
         Some(size) => size.bytes()?,
         None => 0,
@@ -336,6 +358,14 @@ mod tests {
     fn a_volume_is_checked_before_it_is_sent() {
         let bad = |yaml: &str| parse_volume(yaml).unwrap_err().to_string();
         assert!(bad("kind: Volume\nmetadata: {name: d}\nspec: {}\n").contains("sizeBytes"));
+        parse_volume(
+            "kind: Volume\nmetadata: {name: share}\nspec: {vm: web, sharedFilesystem: kcore, tag: data}\n",
+        )
+        .unwrap();
+        assert!(
+            bad("kind: Volume\nmetadata: {name: share}\nspec: {sharedFilesystem: kcore}\n")
+                .contains("spec.vm")
+        );
         assert!(bad(
             "kind: Volume\nmetadata: {name: d}\nspec: {sizeBytes: 1G, storageClass: nfs}\n"
         )
