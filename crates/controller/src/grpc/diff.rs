@@ -18,7 +18,7 @@
 //!
 //! | Kind          | Mutable                                  | Immutable                                                                                                                                   |
 //! | ------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-//! | VM            | `cpu`, `memory_bytes`, `desired_state`   | `disks`, `nics`, `storage_backend`, `storage_size_bytes`, `pci_devices`, `target_node`, `target_dc`, `ssh_key_names`, `cloud_init_user_data`, `image_*`    |
+//! | VM            | `cpu`, `memory_bytes`, `desired_state`, `target_node` | `disks`, `nics`, `storage_backend`, `storage_size_bytes`, `pci_devices`, `target_dc`, `ssh_key_names`, `cloud_init_user_data`, `image_*`    |
 //! | Container     | `env`, `ports`, `desired_state`          | `image`, `command`, `network`, `storage_backend`, `storage_size_bytes`, `mount_target`                                                      |
 //! | Network       | *(none)*                                 | all fields                                                                                                                                  |
 //! | SshKey        | *(none)*                                 | `public_key`                                                                                                                                |
@@ -142,13 +142,11 @@ pub fn diff_vm(
         diff.immutable.push("cloud_init_user_data".into());
     }
 
-    // target_node: only reject if an explicit, different node was requested.
+    // target_node: a different node is a migrate. The caller resolves an
+    // address to a node id before diffing, and runs MigrateVm for the change.
+    // An empty incoming value leaves the VM where it is.
     if !incoming.target_node.is_empty() && stored.node_id != incoming.target_node {
-        // Allow address-based match (target_node may be "host:port").
-        // Controller resolves it to a node row; if caller wants to be strict
-        // it must pass the resolved node_id. We only flag the obvious id
-        // mismatch here.
-        diff.immutable.push("target_node".into());
+        diff.mutable.push("target_node".into());
     }
     // target_dc has no stored-per-VM equivalent today; if set and a dc is
     // recorded on the node, the controller preflight already enforces it. We
@@ -686,6 +684,32 @@ mod tests {
     }
 
     #[test]
+    fn vm_target_node_change_is_a_migrate() {
+        let stored = sample_vm();
+        let spec = sample_vm_spec(stored.cpu, stored.memory_bytes);
+        let same = VmApply {
+            spec: &spec,
+            image_url: "",
+            image_sha256: "",
+            image_path: "",
+            cloud_init_user_data: "",
+            ssh_key_names: &[],
+            storage_backend: "",
+            storage_size_bytes: 0,
+            target_node: &stored.node_id,
+            target_dc: "",
+        };
+        let same_diff = diff_vm(&stored, &[], &same);
+        assert!(same_diff.is_unchanged());
+        let moved = VmApply {
+            target_node: "node-other",
+            ..same
+        };
+        let moved_diff = diff_vm(&stored, &[], &moved);
+        assert_eq!(moved_diff.mutable, vec!["target_node".to_string()]);
+        assert!(moved_diff.immutable.is_empty());
+    }
+
     fn vm_desired_state_change_is_mutable() {
         let mut stored = sample_vm();
         stored.auto_start = true;

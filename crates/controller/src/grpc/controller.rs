@@ -2227,7 +2227,13 @@ impl ControllerService {
                 vol.storage_class.clone()
             },
             storage_size_bytes: vol.size_bytes,
-            backend_handle: if vol.encrypted {
+            backend_handle: if vol.role == VolumeRow::ROLE_FILESYSTEM {
+                if vol.mount_point.trim().is_empty() {
+                    format!("virtiofs:{}", vol.image)
+                } else {
+                    vol.mount_point.clone()
+                }
+            } else if vol.encrypted {
                 format!(
                     "/dev/mapper/{}",
                     crate::volume_crypto::mapper_name_for_serial(&vol.serial)
@@ -2236,7 +2242,7 @@ impl ControllerService {
                 crate::host_volume::device_path(&vol.storage_class, &vol.pool, &vol.image)
                     .unwrap_or_default()
             } else {
-                format!("/dev/rbd/{}/{}", vol.pool, vol.image)
+                format!("/dev/rbd/{}", vol.rbd_image_spec())
             },
             image_format: "raw".into(),
             vm_state: vm
@@ -2247,9 +2253,9 @@ impl ControllerService {
             encrypted: vol.encrypted,
             mount_point: vol.mount_point.clone(),
             fs_type: vol.fs_type.clone(),
-            rbd_namespace: String::new(),
-            qos_iops: 0,
-            qos_bps: 0,
+            rbd_namespace: vol.rbd_namespace.clone(),
+            qos_iops: vol.qos_iops,
+            qos_bps: vol.qos_bps,
             ceph_cluster: vol.ceph_cluster.clone(),
         }
     }
@@ -5109,15 +5115,17 @@ impl ControllerService {
 
     /// Upsert path for `CreateVm`: compare incoming spec against the stored
     /// VM row, reject any immutable-field changes, and apply mutable-field
-    /// changes (cpu, memory_bytes, desired_state) via the existing update and
-    /// desired-state paths. Returns `UPDATED` (with the changed_fields list)
-    /// or `UNCHANGED` when the incoming spec already matches storage.
+    /// changes (cpu, memory_bytes, desired_state, target_node) via the existing
+    /// update, desired-state, and migrate paths. A different `target_node` is
+    /// a migrate (live on Ceph). Returns `UPDATED` (with the changed_fields
+    /// list) or `UNCHANGED` when the incoming spec already matches storage.
     async fn upsert_existing_vm(
         &self,
         actor: &str,
         req: controller_proto::CreateVmRequest,
         spec: controller_proto::VmSpec,
         stored: VmRow,
+        migrate_metadata: tonic::metadata::MetadataMap,
     ) -> Result<Response<controller_proto::CreateVmResponse>, Status> {
         let stored_ssh = self
             .db
@@ -5273,6 +5281,7 @@ impl ControllerService {
         }
 
         let mut changed_fields: Vec<String> = Vec::new();
+        let mut result_node = stored.node_id.clone();
 
         let cpu_changed = diff.mutable.iter().any(|f| f == "cpu");
         let mem_changed = diff.mutable.iter().any(|f| f == "memory_bytes");
@@ -5369,6 +5378,25 @@ impl ControllerService {
             );
         }
 
+        if diff.mutable.iter().any(|f| f == "target_node") {
+            use crate::controller_proto::controller_server::Controller;
+            let mut mig = Request::new(controller_proto::MigrateVmRequest {
+                vm_id: stored.id.clone(),
+                target_node: resolved_target_node.clone(),
+                allow_cold_fallback: false,
+                ignore_admission_control: req.ignore_admission_control,
+                gpus: Vec::new(),
+                vgpus: Vec::new(),
+            });
+            *mig.metadata_mut() = migrate_metadata;
+            let moved = Controller::migrate_vm(self, mig).await?.into_inner();
+            if !moved.success {
+                return Err(Status::failed_precondition(moved.message));
+            }
+            changed_fields.push("target_node".into());
+            result_node = moved.target_node;
+        }
+
         let mut final_state_enum = current_state_enum;
         if diff.mutable.iter().any(|f| f == "desired_state") {
             let want_running = matches!(
@@ -5395,7 +5423,7 @@ impl ControllerService {
 
         Ok(Response::new(controller_proto::CreateVmResponse {
             vm_id: stored.id,
-            node_id: stored.node_id,
+            node_id: result_node,
             state: final_state_enum,
             action: controller_proto::ApplyAction::Updated as i32,
             changed_fields,
@@ -5505,6 +5533,19 @@ impl ControllerService {
                 match self.ensure_admin_client_for_node(&node).await {
                     Ok(admin) => return Ok(admin),
                     Err(e) => last = format!("{}: {e}", member.node_id),
+                }
+            }
+        }
+        // External clusters have no members. Any approved client that already
+        // talks to the cluster can list and purge RBD trash.
+        if let Ok(nodes) = self.db.list_nodes() {
+            for node in nodes {
+                if !self.is_healthy_ceph_member(&node.id).unwrap_or(false) {
+                    continue;
+                }
+                match self.ensure_admin_client_for_node(&node).await {
+                    Ok(admin) => return Ok(admin),
+                    Err(e) => last = format!("{}: {e}", node.id),
                 }
             }
         }
@@ -10352,6 +10393,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
     ) -> Result<Response<controller_proto::CreateVmResponse>, Status> {
         self.require_operator(&request, OperatorRole::BackupOperator)?;
         let actor = Self::audit_actor(&request);
+        let migrate_metadata = request.metadata().clone();
         let mut req = request.into_inner();
         let spec = req
             .spec
@@ -10389,7 +10431,9 @@ impl controller_proto::controller_server::Controller for ControllerService {
                 .into_iter()
                 .find(|v| v.name == name_key)
             {
-                return self.upsert_existing_vm(&actor, req, spec, existing).await;
+                return self
+                    .upsert_existing_vm(&actor, req, spec, existing, migrate_metadata)
+                    .await;
             }
         }
 
@@ -11184,6 +11228,9 @@ impl controller_proto::controller_server::Controller for ControllerService {
             }
             if let Some(mut storage) = self.clients.get_storage(&node.address) {
                 for vol in &volumes {
+                    if vol.role == VolumeRow::ROLE_FILESYSTEM {
+                        continue;
+                    }
                     if vol.role == VolumeRow::ROLE_DATA && !delete_data {
                         continue;
                     }
@@ -11209,6 +11256,13 @@ impl controller_proto::controller_server::Controller for ControllerService {
                 self.db
                     .delete_root_volume_by_vm(&db_vm.id)
                     .map_err(|e| Status::internal(format!("deleting root volume row: {e}")))?;
+                for vol in &volumes {
+                    if vol.role == VolumeRow::ROLE_FILESYSTEM {
+                        self.db.delete_volume_by_id(&vol.id).map_err(|e| {
+                            Status::internal(format!("deleting virtio-fs volume: {e}"))
+                        })?;
+                    }
+                }
             }
         }
 
@@ -16377,6 +16431,9 @@ impl controller_proto::controller_server::Controller for ControllerService {
             req.size_bytes
         };
         let mut row = VolumeRow::new_data(name, size);
+        row.qos_iops = req.qos_iops.max(0);
+        row.qos_bps = req.qos_bps.max(0);
+        row.rbd_namespace = req.rbd_namespace.trim().to_string();
         if !req.guest_format_json.trim().is_empty() {
             row.guest_format_json = req.guest_format_json;
         }
@@ -16418,7 +16475,17 @@ impl controller_proto::controller_server::Controller for ControllerService {
                 .map_err(|e| Status::internal(format!("cloning RBD volume: {e}")))?;
         } else {
             let mut parameters = HashMap::new();
-            parameters.insert("rbd_pool".into(), pool);
+            parameters.insert("rbd_pool".into(), pool.clone());
+            let namespace = req.rbd_namespace.trim();
+            if !namespace.is_empty() {
+                parameters.insert("rbd_namespace".into(), namespace.to_string());
+            }
+            if req.qos_iops > 0 {
+                parameters.insert("qos_iops".into(), req.qos_iops.to_string());
+            }
+            if req.qos_bps > 0 {
+                parameters.insert("qos_bps".into(), req.qos_bps.to_string());
+            }
             storage
                 .create_volume(node_proto::CreateVolumeRequest {
                     volume_id: row.image.clone(),
@@ -16440,7 +16507,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
             let mapper = crate::volume_crypto::mapper_name_for_serial(&row.serial);
             storage
                 .format_encrypted_volume(node_proto::FormatEncryptedVolumeRequest {
-                    rbd_device: format!("{}/{}", row.pool, row.image),
+                    rbd_device: row.rbd_image_spec(),
                     dek: dek.clone(),
                     mapper_name: mapper.clone(),
                 })
@@ -16551,6 +16618,131 @@ impl controller_proto::controller_server::Controller for ControllerService {
         }))
     }
 
+    async fn attach_shared_filesystem(
+        &self,
+        request: Request<controller_proto::AttachSharedFilesystemRequest>,
+    ) -> Result<Response<controller_proto::AttachSharedFilesystemResponse>, Status> {
+        self.require_permission(&request, Permission::VolumeAttach, "")?;
+        let actor = Self::audit_actor(&request);
+        let req = request.into_inner();
+        let name = req.name.trim();
+        if name.is_empty() {
+            return Err(Status::invalid_argument("name is required"));
+        }
+        if self
+            .resolve_volume_row(name)
+            .map_err(|e| Status::internal(e.to_string()))?
+            .is_some()
+        {
+            return Err(Status::already_exists(format!(
+                "volume '{name}' already exists"
+            )));
+        }
+        let filesystem = req.filesystem.trim();
+        if filesystem.is_empty() {
+            return Err(Status::invalid_argument("filesystem is required"));
+        }
+        let fs = self
+            .db
+            .get_shared_filesystem(filesystem)
+            .map_err(|e| Status::internal(e.to_string()))?
+            .ok_or_else(|| {
+                Status::not_found(format!("shared filesystem '{filesystem}' not found"))
+            })?;
+        let phase = self
+            .db
+            .get_shared_filesystem_status(&fs.name)
+            .map_err(|e| Status::internal(e.to_string()))?
+            .map(|status| status.phase)
+            .unwrap_or_default();
+        if phase != "healthy" {
+            return Err(Status::failed_precondition(format!(
+                "shared filesystem '{}' is {phase}; wait until it is healthy",
+                fs.name
+            )));
+        }
+        let tag = {
+            let raw = req.tag.trim();
+            let tag = if raw.is_empty() { filesystem } else { raw };
+            if tag.is_empty()
+                || !tag
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err(Status::invalid_argument(
+                    "tag must be letters, digits, '-' or '_'",
+                ));
+            }
+            tag.to_string()
+        };
+        let source = req.source_path.trim();
+        if !source.is_empty() && (!source.starts_with('/') || source.contains("..")) {
+            return Err(Status::invalid_argument(
+                "sourcePath must be an absolute path without '..'",
+            ));
+        }
+        let vm = self
+            .resolve_vm_row(req.vm.trim())?
+            .ok_or_else(|| Status::not_found(format!("VM '{}' not found", req.vm.trim())))?;
+        if self.vm_is_live(&vm).await? {
+            return Err(Status::failed_precondition(
+                "stop the VM before attaching virtio-fs; live migrate cannot move these mounts",
+            ));
+        }
+        let spec = crate::shared_filesystem_spec::spec_from_json(&fs.spec_json)
+            .map_err(|e| Status::internal(format!("decode shared filesystem: {e}")))?;
+        let slot = self
+            .db
+            .next_data_slot_for_vm(&vm.id)
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let mut row = VolumeRow::new_data(name, 0);
+        row.role = VolumeRow::ROLE_FILESYSTEM.into();
+        row.pool = fs.name.clone();
+        row.image = tag;
+        row.mount_point = source.to_string();
+        row.vm_id = vm.id.clone();
+        row.slot = slot;
+        row.attach_state = VolumeRow::ATTACH_ATTACHED.into();
+        row.storage_class = "ceph".into();
+        row.ceph_cluster = spec.ceph_cluster;
+        self.db
+            .upsert_volume(&row)
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let node = self
+            .db
+            .get_node(&vm.node_id)
+            .map_err(|e| Status::internal(e.to_string()))?
+            .ok_or_else(|| Status::failed_precondition("VM node missing"))?;
+        if let Err(error) = self.push_config_and_await_apply(&node).await {
+            let _ = self.db.delete_volume_by_id(&row.id);
+            return Err(error);
+        }
+        self.log_replication_event(
+            &actor,
+            Some("volume.attach-filesystem"),
+            EVT_VOLUME_ATTACH,
+            &format!("volume/{}", row.name),
+            serde_json::json!({
+                "id": row.id,
+                "name": row.name,
+                "vmId": row.vm_id,
+                "filesystem": fs.name,
+                "tag": row.image,
+                "sourcePath": row.mount_point,
+            }),
+        );
+        Ok(Response::new(
+            controller_proto::AttachSharedFilesystemResponse {
+                success: true,
+                message: format!(
+                    "attached filesystem '{}' to '{}' as virtio-fs tag '{}'",
+                    fs.name, vm.name, row.image
+                ),
+                volume: Some(self.volume_info_from_row(&row, Some(&vm))),
+            },
+        ))
+    }
+
     async fn attach_volume(
         &self,
         request: Request<controller_proto::AttachVolumeRequest>,
@@ -16657,6 +16849,11 @@ impl controller_proto::controller_server::Controller for ControllerService {
             .map_err(|e| Status::internal(e.to_string()))?
             .ok_or_else(|| Status::failed_precondition("attached VM missing"))?;
         let live = self.vm_is_live(&vm).await?;
+        if row.role == VolumeRow::ROLE_FILESYSTEM && live {
+            return Err(Status::failed_precondition(
+                "stop the VM before detaching a virtio-fs mount",
+            ));
+        }
         let node = self
             .db
             .get_node(&vm.node_id)
@@ -16746,6 +16943,26 @@ impl controller_proto::controller_server::Controller for ControllerService {
                 snapshots.len()
             )));
         }
+        if row.role == VolumeRow::ROLE_FILESYSTEM {
+            self.db
+                .delete_volume_by_id(&row.id)
+                .map_err(|e| Status::internal(e.to_string()))?;
+            self.log_replication_event(
+                &actor,
+                Some("volume.delete"),
+                EVT_VOLUME_DELETE,
+                &format!("volume/{}", row.name),
+                serde_json::json!({
+                    "id": row.id,
+                    "name": row.name,
+                    "role": row.role,
+                }),
+            );
+            return Ok(Response::new(controller_proto::DeleteVolumeResponse {
+                success: true,
+                message: format!("deleted volume '{}'", row.name),
+            }));
+        }
         if crate::host_volume::is_host(&row.storage_class) {
             return self.delete_host_volume(actor, row).await;
         }
@@ -16757,7 +16974,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
             let _ = self.clients.connect(&node.address).await;
         }
         if let Some(mut storage) = self.clients.get_storage(&node.address) {
-            let handle = format!("{}/{}", row.pool, row.image);
+            let handle = row.rbd_image_spec();
             storage
                 .delete_volume(node_proto::DeleteVolumeRequest {
                     backend_handle: handle,
@@ -25808,6 +26025,9 @@ mod tests {
             mount_point: String::new(),
             ceph_cluster: String::new(),
             created_at: String::new(),
+            qos_iops: 0,
+            qos_bps: 0,
+            rbd_namespace: String::new(),
         }
     }
 

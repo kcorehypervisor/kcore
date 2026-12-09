@@ -435,12 +435,24 @@ let
           # CephFS is mounted by the node agent / operator into source before start.
           # virtiofsd only shares the directory; cold migrate remounts on the destination.
           rm -f "${fs.socket}"
+          mkdir -p /var/log/kcore
+          # virtiofsd 1.13 stays in the foreground. There is no --daemonize.
           ${pkgs.virtiofsd}/bin/virtiofsd \
             --socket-path "${fs.socket}" \
             --shared-dir "${fs.source}" \
             --cache auto \
             --sandbox namespace \
-            --daemonize
+            >/var/log/kcore/virtiofs-${vmName}-${fs.tag}.log 2>&1 &
+          for _ in $(seq 1 50); do
+            if [ -S "${fs.socket}" ]; then
+              break
+            fi
+            sleep 0.1
+          done
+          if [ ! -S "${fs.socket}" ]; then
+            echo "virtiofsd did not create ${fs.socket}" >&2
+            exit 1
+          fi
         '') virtiofsEntries}
       '';
 

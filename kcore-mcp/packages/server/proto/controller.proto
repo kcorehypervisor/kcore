@@ -159,6 +159,9 @@ service Controller {
   rpc CreateVolume(CreateVolumeRequest) returns (CreateVolumeResponse);
   rpc GetVolume(GetVolumeRequest) returns (GetVolumeResponse);
   rpc AttachVolume(AttachVolumeRequest) returns (AttachVolumeResponse);
+  // virtio-fs: share a SharedFilesystem into a stopped VM. Cold migrate only.
+  // feature: shared-filesystem since: 0.9.2
+  rpc AttachSharedFilesystem(AttachSharedFilesystemRequest) returns (AttachSharedFilesystemResponse);
   rpc DetachVolume(DetachVolumeRequest) returns (DetachVolumeResponse);
   rpc DeleteVolume(DeleteVolumeRequest) returns (DeleteVolumeResponse);
 
@@ -2504,6 +2507,31 @@ message AttachVolumeRequest {
 message AttachVolumeResponse {
   bool success = 1;
   string message = 2;
+  VolumeInfo volume = 3;
+}
+
+message AttachSharedFilesystemRequest {
+  // feature: shared-filesystem since: 0.9.2
+  string name = 1;
+  // feature: shared-filesystem since: 0.9.2
+  string vm = 2;
+  // SharedFilesystem resource name.
+  // feature: shared-filesystem since: 0.9.2
+  string filesystem = 3;
+  // Mount tag presented to the guest. Empty uses the filesystem name.
+  // feature: shared-filesystem since: 0.9.2
+  string tag = 4;
+  // Host directory virtiofsd shares. Empty uses /var/lib/kcore/virtiofs/<vm>/<tag>.
+  // feature: shared-filesystem since: 0.9.2
+  string source_path = 5;
+}
+
+message AttachSharedFilesystemResponse {
+  // feature: shared-filesystem since: 0.9.2
+  bool success = 1;
+  // feature: shared-filesystem since: 0.9.2
+  string message = 2;
+  // feature: shared-filesystem since: 0.9.2
   VolumeInfo volume = 3;
 }
 

@@ -497,6 +497,13 @@ DROP TABLE IF EXISTS nix_config_nodes;
 DROP TABLE IF EXISTS nix_configs;",
         irreversible: false,
     },
+    SchemaDown {
+        version: 87,
+        sql: "ALTER TABLE volumes DROP COLUMN qos_iops;
+ALTER TABLE volumes DROP COLUMN qos_bps;
+ALTER TABLE volumes DROP COLUMN rbd_namespace;",
+        irreversible: false,
+    },
 ];
 
 #[cfg(test)]
