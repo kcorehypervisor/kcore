@@ -26,6 +26,7 @@ The clients are `kctl` (commands and `apply -f` manifests), the Terraform provid
 | Slurm cluster | yes | `SlurmCluster` | `kcore_slurm_cluster` | `slurm-cluster` | yes | `examples/slurm` |
 | Ingress gateway, route, WAF policy | yes | `IngressGateway`, `IngressRoute`, `WafPolicy` | `kcore_ingress_gateway`, `kcore_ingress_route`, `kcore_waf_policy` | `ingress-gateway`, `ingress-route`, `waf-policy` | yes | `examples/ingress` |
 | Mail server | yes | `MailServer` | `kcore_mail_server` | `mail-server` | yes | `examples/mail` |
+| Operator Nix configuration | yes | `NixConfig` | `kcore_nix_config` | `nix-config` | no | `examples/nix-config` |
 | vGPU host (NVIDIA, Intel, AMD) | yes | `NodeVgpu` | `kcore_vgpu_host` | `node-vgpu` | node actions | `examples/vgpu` |
 | Operator and roles | yes | `Operator` | `kcore_operator` | `operator`, role operations | yes | `examples/operator` |
 | Node | yes | `Node` (`NodeInstall` deprecated), or `Cluster` `spec.nodes` | `kcore_node` (client of `Node`; day-2 spec reconciliation pending), or `kcore_cluster` `node` blocks | `node` (read, delete), `installToDisk` (client of `Node`; day-2 `PlanNodeSpec`/`ApplyNodeSpec` typed tools pending), node operations | yes | `examples/node`, `examples/cluster` |
@@ -39,7 +40,7 @@ kctl:
 - `apply -f` takes several documents in one file, separated by `---`. All are checked before the first is applied.
 - New `apply -f` kinds `Volume` (create if missing, immutable after), `SnapshotPolicy` (upsert) and `Operator` (create, then reconcile roles).
 - `apply -f` routes `KubernetesCluster` and `ClusterUpdate`. Both were only reachable through their own subcommands.
-- `apply -f` refuses an unknown `kind`. It used to send the file to the controller as a NixOS configuration, which turned a misspelled kind into a configuration push. A file with no `kind` is still treated as Nix.
+- `apply -f` refuses an unknown or missing `kind`. Operator Nix must use `kind: NixConfig`; kind-less files are no longer sent through the legacy raw-Nix RPC.
 - Examples with a parse test for `CephCluster`, `SharedFilesystem`, `ObjectStore`, `ObjectUser`, `KubernetesCluster`, `DiskLayout` and `ClusterUpdate`.
 - The `ClusterUpdate` example in `docs/cluster-updates.md` used keys that `kctl` ignores (`drainPolicy`, `rollbackPolicy`, `strategy.type`). It now matches the real fields.
 

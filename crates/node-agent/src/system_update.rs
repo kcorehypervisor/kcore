@@ -1689,6 +1689,150 @@ pub fn disarm_node_config_guard(generation: u64) -> Result<Option<NodeConfigGuar
     Ok(Some(state))
 }
 
+/// Operator Nix has an independent guard slot so confirming a `Node` change
+/// can never confirm an operator fragment change (or vice versa).
+pub const OPERATOR_NIX_GUARD_STATE: &str = "/var/lib/kcore/operator-nix-guard.json";
+pub const OPERATOR_NIX_GUARD_UNIT: &str = "kcore-operator-nix-guard";
+pub const OPERATOR_NIX_GUARD_SECONDS: u64 = 300;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorNixGuardState {
+    pub generation: u64,
+    pub previous_toplevel: String,
+    pub backup_dir: String,
+}
+
+/// Shell run by the operator-Nix timer. The backup contains the complete old
+/// operator.d and only the per-config secret directories owned by the old or
+/// new set; unrelated directories under /etc/kcore/secrets are untouched.
+pub fn operator_nix_guard_script(
+    generation: u64,
+    previous: &str,
+    backup_dir: &Path,
+    state_file: &Path,
+) -> String {
+    let dir = backup_dir.display();
+    let state = state_file.display();
+    format!(
+        r#"set -u
+[ -f "{state}" ] || exit 0
+rm -f "{state}"
+systemctl stop {OPERATOR_NIX_GUARD_UNIT}.timer 2>/dev/null || true
+rm -rf "{operator_dir}"
+if [ -f "{dir}/operator.d.present" ]; then
+  mkdir -p "{operator_parent}"
+  cp -a "{dir}/operator.d" "{operator_dir}"
+fi
+if [ -f "{dir}/secret-names" ]; then
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    rm -rf "{secrets_root}/$name"
+    if [ -d "{dir}/secrets/$name" ]; then
+      mkdir -p "{secrets_root}"
+      cp -a "{dir}/secrets/$name" "{secrets_root}/$name"
+    fi
+  done < "{dir}/secret-names"
+fi
+mkdir -p "/var/lib/kcore"
+printf '{{"generation":%s,"phase":"reverted","message":"operator Nix confirmation timed out","applyId":"","toplevel":"%s"}}\n' "{generation}" "{previous}" > "{status_file}"
+rm -rf "{dir}"
+nix-env -p {SYSTEM_PROFILE} --set {previous}
+{previous}/bin/switch-to-configuration switch
+"#,
+        operator_dir = crate::operator_nix::OPERATOR_D,
+        operator_parent = Path::new(crate::operator_nix::OPERATOR_D)
+            .parent()
+            .unwrap_or_else(|| Path::new("/etc/nixos"))
+            .display(),
+        secrets_root = crate::operator_nix::SECRETS_ROOT,
+        status_file = crate::operator_nix::OPERATOR_NIX_STATUS,
+    )
+}
+
+/// Read the currently armed operator-Nix guard state, if any.
+pub fn read_operator_nix_guard() -> Option<OperatorNixGuardState> {
+    let raw = fs::read_to_string(OPERATOR_NIX_GUARD_STATE).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Arm the independent 300-second revert guard for `ApplyOperatorNix`.
+pub fn arm_operator_nix_guard(
+    generation: u64,
+    previous_toplevel: &str,
+    backup_dir: &Path,
+) -> Result<(), String> {
+    if previous_toplevel.is_empty() {
+        return Err("cannot tell which generation is running; refusing to switch".into());
+    }
+    let state_path = Path::new(OPERATOR_NIX_GUARD_STATE);
+    if let Some(parent) = state_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    }
+    let state = OperatorNixGuardState {
+        generation,
+        previous_toplevel: previous_toplevel.to_string(),
+        backup_dir: backup_dir.display().to_string(),
+    };
+    let json = serde_json::to_string_pretty(&state)
+        .map_err(|e| format!("serializing operator-Nix guard state: {e}"))?;
+    fs::write(state_path, json).map_err(|e| format!("writing {OPERATOR_NIX_GUARD_STATE}: {e}"))?;
+
+    stop_operator_nix_guard_unit();
+    let tools = resolved(Path::new("/run/current-system/sw"));
+    let script = operator_nix_guard_script(generation, previous_toplevel, backup_dir, state_path);
+    let status = Command::new("systemd-run")
+        .args([
+            &format!("--unit={OPERATOR_NIX_GUARD_UNIT}"),
+            &format!("--on-active={OPERATOR_NIX_GUARD_SECONDS}"),
+            "--timer-property=AccuracySec=1s",
+            &format!("--setenv=PATH={tools}/bin"),
+            "--collect",
+            &format!("{tools}/bin/sh"),
+            "-c",
+            &script,
+        ])
+        .status()
+        .map_err(|e| format!("systemd-run: {e}"))?;
+    if !status.success() {
+        let _ = fs::remove_file(state_path);
+        return Err("could not arm the operator-Nix switch guard".into());
+    }
+    Ok(())
+}
+
+fn stop_operator_nix_guard_unit() {
+    let _ = Command::new("systemctl")
+        .args([
+            "stop",
+            &format!("{OPERATOR_NIX_GUARD_UNIT}.timer"),
+            &format!("{OPERATOR_NIX_GUARD_UNIT}.service"),
+        ])
+        .status();
+    let _ = Command::new("systemctl")
+        .args([
+            "reset-failed",
+            &format!("{OPERATOR_NIX_GUARD_UNIT}.service"),
+        ])
+        .status();
+}
+
+/// Disarm the operator-Nix guard only when its generation matches.
+pub fn disarm_operator_nix_guard(generation: u64) -> Result<Option<OperatorNixGuardState>, String> {
+    let Some(state) = read_operator_nix_guard() else {
+        return Ok(None);
+    };
+    if state.generation != generation {
+        return Ok(None);
+    }
+    stop_operator_nix_guard_unit();
+    let _ = fs::remove_file(OPERATOR_NIX_GUARD_STATE);
+    if !state.backup_dir.is_empty() {
+        let _ = fs::remove_dir_all(&state.backup_dir);
+    }
+    Ok(Some(state))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2137,5 +2281,23 @@ mod tests {
             "kcore":{"locked":{"path":"/nix/store/x"}},
             "nixpkgs":{"locked":{"path":"/nix/store/y"}}}}"#;
         assert_eq!(locked_nixpkgs_rev(iso), None);
+    }
+
+    #[test]
+    fn operator_nix_guard_has_an_independent_state_and_unit() {
+        assert_ne!(OPERATOR_NIX_GUARD_STATE, NODE_CONFIG_GUARD_STATE);
+        assert_ne!(OPERATOR_NIX_GUARD_UNIT, NODE_CONFIG_GUARD_UNIT);
+        assert_eq!(OPERATOR_NIX_GUARD_SECONDS, 300);
+        let script = operator_nix_guard_script(
+            12,
+            "/nix/store/old-system",
+            Path::new("/var/lib/kcore/operator-nix-backup/12"),
+            Path::new(OPERATOR_NIX_GUARD_STATE),
+        );
+        assert!(script.contains("rm -rf \"/etc/nixos/operator.d\""));
+        assert!(script.contains("secret-names"));
+        assert!(script.contains("/etc/kcore/secrets/$name"));
+        assert!(script.contains("/nix/store/old-system/bin/switch-to-configuration switch"));
+        assert!(script.contains("\"phase\":\"reverted\""));
     }
 }

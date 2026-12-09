@@ -1,5 +1,6 @@
 mod ingress;
 mod mail;
+mod nix_config;
 mod postgresql;
 mod volume_move_rpc;
 
@@ -1978,7 +1979,15 @@ impl ControllerService {
             anti_affinity,
             groups_on_node: &groups,
         };
-        Ok(crate::scheduler::select_with_constraints(nodes, cpu, memory, &constraints).cloned())
+        let conflicted = crate::scheduler::nix_config_conflict_nodes(&self.db);
+        Ok(crate::scheduler::select_with_constraints_excluding(
+            nodes,
+            cpu,
+            memory,
+            &constraints,
+            &conflicted,
+        )
+        .cloned())
     }
 
     fn preflight_vm_create_on_node(
@@ -12606,7 +12615,8 @@ impl controller_proto::controller_server::Controller for ControllerService {
                 .db
                 .list_nodes()
                 .map_err(|e| Status::internal(e.to_string()))?;
-            scheduler::select_node(&nodes)
+            let conflicted = scheduler::nix_config_conflict_nodes(&self.db);
+            scheduler::select_node_excluding(&nodes, &conflicted)
                 .cloned()
                 .ok_or_else(|| Status::unavailable("no ready nodes"))?
         };
@@ -13041,9 +13051,12 @@ impl controller_proto::controller_server::Controller for ControllerService {
                 .db
                 .list_nodes()
                 .map_err(|e| Status::internal(e.to_string()))?;
+            let conflicted = scheduler::nix_config_conflict_nodes(&self.db);
             let candidates: Vec<NodeRow> = nodes
                 .into_iter()
-                .filter(|candidate| !occupied.contains(&candidate.id))
+                .filter(|candidate| {
+                    !occupied.contains(&candidate.id) && !conflicted.contains(&candidate.id)
+                })
                 .collect();
             scheduler::select_node(&candidates)
                 .cloned()
@@ -18890,6 +18903,41 @@ impl controller_proto::controller_server::Controller for ControllerService {
         self.require_operator(&request, OperatorRole::ReadOnly)?;
         let _ = request.into_inner();
         self.list_node_specs_impl().await
+    }
+
+    async fn plan_nix_config_spec(
+        &self,
+        request: Request<controller_proto::PlanNixConfigSpecRequest>,
+    ) -> Result<Response<controller_proto::PlanNixConfigSpecResponse>, Status> {
+        self.nix_config_plan(request).await
+    }
+
+    async fn apply_nix_config_spec(
+        &self,
+        request: Request<controller_proto::ApplyNixConfigSpecRequest>,
+    ) -> Result<Response<controller_proto::ApplyNixConfigSpecResponse>, Status> {
+        self.nix_config_apply(request).await
+    }
+
+    async fn get_nix_config_spec(
+        &self,
+        request: Request<controller_proto::GetNixConfigSpecRequest>,
+    ) -> Result<Response<controller_proto::NixConfigSpecRecord>, Status> {
+        self.nix_config_get(request).await
+    }
+
+    async fn list_nix_config_specs(
+        &self,
+        request: Request<controller_proto::ListNixConfigSpecsRequest>,
+    ) -> Result<Response<controller_proto::ListNixConfigSpecsResponse>, Status> {
+        self.nix_config_list(request).await
+    }
+
+    async fn delete_nix_config_spec(
+        &self,
+        request: Request<controller_proto::DeleteNixConfigSpecRequest>,
+    ) -> Result<Response<controller_proto::DeleteNixConfigSpecResponse>, Status> {
+        self.nix_config_delete(request).await
     }
 
     async fn plan_ceph_cluster(

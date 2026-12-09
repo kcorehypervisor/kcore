@@ -1,0 +1,15 @@
+apiVersion: kcore.io/v1
+kind: NixConfig
+metadata:
+  name: chrony
+spec:
+  selector:
+    nodeIds:
+      - node-103
+      - node-113
+  nix: |
+    { pkgs, ... }:
+    {
+      services.chrony.enable = true;
+      environment.systemPackages = [ pkgs.htop ];
+    }

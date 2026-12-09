@@ -401,6 +401,35 @@ pub struct NodeSpecRow {
 }
 
 #[derive(Debug, Clone)]
+pub struct NixConfigRow {
+    pub name: String,
+    pub generation: i64,
+    pub spec_json: String,
+    pub operator: String,
+    pub nix_sha256: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NixConfigNodeRow {
+    pub name: String,
+    pub node_id: String,
+    pub observed_generation: i64,
+    pub phase: String,
+    pub message: String,
+    pub sha256: String,
+    pub toplevel: String,
+    pub outputs_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NixConfigSecretRow {
+    pub name: String,
+    pub file_name: String,
+    pub secret_ct: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct CephClusterRow {
     pub name: String,
     pub generation: i64,
@@ -1037,7 +1066,7 @@ fn insert_outbox_on(
 }
 
 /// Schema version written by [`Database::migrate`].
-pub const SCHEMA_VERSION: i32 = 86;
+pub const SCHEMA_VERSION: i32 = 87;
 
 /// Oldest schema a previous controller binary can still open after this release.
 /// Versions 57 and 59 only add `node_host_status`. Version 58 is unused so a
@@ -2905,7 +2934,51 @@ impl Database {
             conn.execute_batch(mail_store::MAIL_TABLES)?;
         }
 
+        const NIX_CONFIG_TABLES: &str = "CREATE TABLE IF NOT EXISTS nix_configs (
+                    name TEXT PRIMARY KEY,
+                    generation INTEGER NOT NULL,
+                    spec_json TEXT NOT NULL,
+                    operator TEXT NOT NULL DEFAULT '',
+                    nix_sha256 TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );
+                CREATE TABLE IF NOT EXISTS nix_config_nodes (
+                    name TEXT NOT NULL REFERENCES nix_configs(name) ON DELETE CASCADE,
+                    node_id TEXT NOT NULL,
+                    observed_generation INTEGER NOT NULL DEFAULT 0,
+                    phase TEXT NOT NULL DEFAULT 'pending',
+                    message TEXT NOT NULL DEFAULT '',
+                    sha256 TEXT NOT NULL DEFAULT '',
+                    toplevel TEXT NOT NULL DEFAULT '',
+                    outputs_json TEXT NOT NULL DEFAULT '{}',
+                    PRIMARY KEY (name, node_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_nix_config_nodes_phase
+                    ON nix_config_nodes(phase);
+                CREATE TABLE IF NOT EXISTS nix_config_secrets (
+                    name TEXT NOT NULL REFERENCES nix_configs(name) ON DELETE CASCADE,
+                    file_name TEXT NOT NULL,
+                    secret_ct TEXT NOT NULL,
+                    PRIMARY KEY (name, file_name)
+                );";
+
         if version < 86 {
+            conn.execute_batch(NIX_CONFIG_TABLES)?;
+        }
+
+        // A pre-release build stamped schema 86 for the volume QoS columns
+        // before nix_configs landed on main as 86. Create the tables if that
+        // database is missing them.
+        let nix_configs_present: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'nix_configs'",
+            [],
+            |row| row.get(0),
+        )?;
+        if nix_configs_present == 0 {
+            conn.execute_batch(NIX_CONFIG_TABLES)?;
+        }
+
+        if version < 87 {
             add_column_if_missing(&conn, "volumes", "qos_iops", "INTEGER NOT NULL DEFAULT 0")?;
             add_column_if_missing(&conn, "volumes", "qos_bps", "INTEGER NOT NULL DEFAULT 0")?;
             add_column_if_missing(
@@ -5534,6 +5607,251 @@ impl Database {
             })
         })?;
         rows.collect()
+    }
+
+    pub fn get_nix_config(&self, name: &str) -> Result<Option<NixConfigRow>, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT name, generation, spec_json, operator, nix_sha256, updated_at
+             FROM nix_configs WHERE name = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![name], |row| {
+            Ok(NixConfigRow {
+                name: row.get(0)?,
+                generation: row.get(1)?,
+                spec_json: row.get(2)?,
+                operator: row.get(3)?,
+                nix_sha256: row.get(4)?,
+                updated_at: row.get(5)?,
+            })
+        })?;
+        rows.next().transpose()
+    }
+
+    pub fn list_nix_configs(&self) -> Result<Vec<NixConfigRow>, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT name, generation, spec_json, operator, nix_sha256, updated_at
+             FROM nix_configs ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(NixConfigRow {
+                name: row.get(0)?,
+                generation: row.get(1)?,
+                spec_json: row.get(2)?,
+                operator: row.get(3)?,
+                nix_sha256: row.get(4)?,
+                updated_at: row.get(5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn upsert_nix_config(
+        &self,
+        name: &str,
+        spec_json: &str,
+        operator: &str,
+        nix_sha256: &str,
+    ) -> Result<NixConfigRow, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO nix_configs (name, generation, spec_json, operator, nix_sha256, updated_at)
+             VALUES (?1, 1, ?2, ?3, ?4, datetime('now'))
+             ON CONFLICT(name) DO UPDATE SET
+               generation = nix_configs.generation + 1,
+               spec_json = excluded.spec_json,
+               operator = excluded.operator,
+               nix_sha256 = excluded.nix_sha256,
+               updated_at = datetime('now')",
+            params![name, spec_json, operator, nix_sha256],
+        )?;
+        drop(conn);
+        self.get_nix_config(name)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)
+    }
+
+    pub fn delete_nix_config(&self, name: &str) -> Result<bool, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let rows = conn.execute("DELETE FROM nix_configs WHERE name = ?1", params![name])?;
+        Ok(rows > 0)
+    }
+
+    pub fn list_nix_config_nodes(
+        &self,
+        name: &str,
+    ) -> Result<Vec<NixConfigNodeRow>, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT name, node_id, observed_generation, phase, message, sha256, toplevel, outputs_json
+             FROM nix_config_nodes WHERE name = ?1 ORDER BY node_id ASC",
+        )?;
+        let rows = stmt.query_map(params![name], |row| {
+            Ok(NixConfigNodeRow {
+                name: row.get(0)?,
+                node_id: row.get(1)?,
+                observed_generation: row.get(2)?,
+                phase: row.get(3)?,
+                message: row.get(4)?,
+                sha256: row.get(5)?,
+                toplevel: row.get(6)?,
+                outputs_json: row.get(7)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn list_nix_config_nodes_in_phase(
+        &self,
+        phase: &str,
+    ) -> Result<Vec<NixConfigNodeRow>, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT name, node_id, observed_generation, phase, message, sha256, toplevel, outputs_json
+             FROM nix_config_nodes WHERE phase = ?1 ORDER BY name, node_id",
+        )?;
+        let rows = stmt.query_map(params![phase], |row| {
+            Ok(NixConfigNodeRow {
+                name: row.get(0)?,
+                node_id: row.get(1)?,
+                observed_generation: row.get(2)?,
+                phase: row.get(3)?,
+                message: row.get(4)?,
+                sha256: row.get(5)?,
+                toplevel: row.get(6)?,
+                outputs_json: row.get(7)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn replace_nix_config_nodes(
+        &self,
+        name: &str,
+        node_ids: &[String],
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM nix_config_nodes WHERE name = ?1",
+            params![name],
+        )?;
+        for node_id in node_ids {
+            conn.execute(
+                "INSERT INTO nix_config_nodes
+                   (name, node_id, observed_generation, phase, message, sha256, toplevel, outputs_json)
+                 VALUES (?1, ?2, 0, 'pending', '', '', '', '{}')",
+                params![name, node_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn set_nix_config_node_status(
+        &self,
+        name: &str,
+        node_id: &str,
+        observed_generation: i64,
+        phase: &str,
+        message: &str,
+        sha256: &str,
+        toplevel: &str,
+        outputs_json: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let rows = conn.execute(
+            "UPDATE nix_config_nodes
+             SET observed_generation = ?3,
+                 phase = ?4,
+                 message = ?5,
+                 sha256 = ?6,
+                 toplevel = ?7,
+                 outputs_json = ?8
+             WHERE name = ?1 AND node_id = ?2",
+            params![
+                name,
+                node_id,
+                observed_generation,
+                phase,
+                message,
+                sha256,
+                toplevel,
+                outputs_json
+            ],
+        )?;
+        Ok(rows > 0)
+    }
+
+    pub fn list_nix_configs_needing_reconcile(&self) -> Result<Vec<NixConfigRow>, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT c.name, c.generation, c.spec_json, c.operator, c.nix_sha256, c.updated_at
+             FROM nix_configs c
+             JOIN nix_config_nodes n ON n.name = c.name
+             WHERE n.observed_generation < c.generation
+               AND n.phase NOT IN ('failed', 'reverted', 'conflict')
+             ORDER BY c.name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(NixConfigRow {
+                name: row.get(0)?,
+                generation: row.get(1)?,
+                spec_json: row.get(2)?,
+                operator: row.get(3)?,
+                nix_sha256: row.get(4)?,
+                updated_at: row.get(5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn replace_nix_config_secrets(
+        &self,
+        name: &str,
+        secrets: &[(String, String)],
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM nix_config_secrets WHERE name = ?1",
+            params![name],
+        )?;
+        for (file_name, secret_ct) in secrets {
+            conn.execute(
+                "INSERT INTO nix_config_secrets (name, file_name, secret_ct)
+                 VALUES (?1, ?2, ?3)",
+                params![name, file_name, secret_ct],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list_nix_config_secrets(
+        &self,
+        name: &str,
+    ) -> Result<Vec<NixConfigSecretRow>, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT name, file_name, secret_ct FROM nix_config_secrets
+             WHERE name = ?1 ORDER BY file_name ASC",
+        )?;
+        let rows = stmt.query_map(params![name], |row| {
+            Ok(NixConfigSecretRow {
+                name: row.get(0)?,
+                file_name: row.get(1)?,
+                secret_ct: row.get(2)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn node_has_nix_config_conflict(&self, node_id: &str) -> Result<bool, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM nix_config_nodes
+             WHERE node_id = ?1 AND phase = 'conflict'",
+            params![node_id],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
     }
 
     pub fn upsert_ceph_cluster(&self, row: &CephClusterRow) -> Result<(), rusqlite::Error> {
