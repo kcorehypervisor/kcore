@@ -292,6 +292,10 @@ in
         mode = "0644";
       };
 
+      # The node agent formats volumes with mkfs.xfs from the system profile.
+      # ext4 tools arrive with the root filesystem; xfs does not.
+      environment.systemPackages = [ pkgs.xfsprogs ];
+
       systemd.tmpfiles.rules = [
         "d /var/lib/kcore 0755 root root -"
         "d /var/lib/kcore/images 0755 root root -"

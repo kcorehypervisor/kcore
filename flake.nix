@@ -739,6 +739,9 @@
                     pkgs.nixos-install-tools
                     pkgs.dosfstools
                     pkgs.e2fsprogs
+                    # mkfs.xfs. The kernel module is already in the image. PostgreSQL
+                    # volumes need reflink so a major upgrade can roll back.
+                    pkgs.xfsprogs
                     pkgs.cloud-hypervisor
                     pkgs.qemu-utils
                     pkgs.cloud-utils
