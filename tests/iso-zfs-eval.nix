@@ -22,6 +22,9 @@ assert lib.assertMsg (
 assert lib.assertMsg (
   !(builtins.elem "zfs" isoConfig.boot.kernelModules)
 ) "kcore-iso must not load the ZFS module at boot";
+assert lib.assertMsg (!isoConfig.networking.firewall.enable)
+  "kcore-iso must disable the host firewall so ssh :22 and node-agent :9091 are reachable for install";
+assert lib.assertMsg isoConfig.services.openssh.enable "kcore-iso must enable openssh";
 pkgs.runCommand "iso-zfs-eval" { } ''
   echo ok > $out
 ''

@@ -86,7 +86,7 @@ assert lib.assertMsg
 assert lib.assertMsg (
   builtins.elem 22 configured.networking.firewall.interfaces.br0.allowedTCPPorts
   && builtins.elem 9091 configured.networking.firewall.interfaces.br0.allowedTCPPorts
-  && builtins.elem 9443 configured.networking.firewall.interfaces.br0.allowedTCPPorts
+  && builtins.elem 8443 configured.networking.firewall.interfaces.br0.allowedTCPPorts
 ) "br0 must allow management and ssh ports when managementAddress is on br0";
 assert lib.assertMsg
   (builtins.elem 22 configured.networking.firewall.interfaces.enp2s0f1np1.allowedTCPPorts)
@@ -95,8 +95,8 @@ assert lib.assertMsg (
   defaultSshAddrs == [ "0.0.0.0" ]
 ) "unconfigured node must keep sshd listening on 0.0.0.0";
 assert lib.assertMsg (
-  unconfigured.services.kcore.dashboard.listenAddress == "0.0.0.0:9443"
-) "unconfigured node must keep dashboard listening on 0.0.0.0:9443";
+  unconfigured.services.kcore.dashboard.listenAddress == "0.0.0.0:8443"
+) "unconfigured node must keep dashboard listening on 0.0.0.0:8443";
 assert lib.assertMsg (
   unconfigured.services.openssh.settings.PasswordAuthentication == true
 ) "unconfigured node must keep PasswordAuthentication true";

@@ -202,7 +202,7 @@ in
       };
       listenAddress = lib.mkOption {
         type = lib.types.str;
-        default = "0.0.0.0:9443";
+        default = "0.0.0.0:8443";
         description = "Address of the controller's web listener (gRPC-web, bearer tokens, TLS).";
       };
       openFirewall = lib.mkOption {
