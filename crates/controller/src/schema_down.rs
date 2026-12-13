@@ -504,6 +504,17 @@ ALTER TABLE volumes DROP COLUMN qos_bps;
 ALTER TABLE volumes DROP COLUMN rbd_namespace;",
         irreversible: false,
     },
+    SchemaDown {
+        version: 88,
+        sql: "DROP TABLE IF EXISTS security_group_node_attachments;
+DROP TABLE IF EXISTS security_group_chains;
+ALTER TABLE security_group_rules DROP COLUMN host_port_end;
+ALTER TABLE security_group_rules DROP COLUMN iif;
+ALTER TABLE security_group_rules DROP COLUMN jump;
+ALTER TABLE security_group_rules DROP COLUMN action;
+ALTER TABLE security_group_rules DROP COLUMN chain;",
+        irreversible: false,
+    },
 ];
 
 #[cfg(test)]

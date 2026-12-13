@@ -299,6 +299,11 @@
               inherit (pkgs) lib;
               nixosSystem = inputs.nixpkgs.lib.nixosSystem;
             };
+            host-firewall-module-eval = import ./tests/host-firewall-module-eval.nix {
+              inherit pkgs;
+              inherit (pkgs) lib;
+              nixosSystem = inputs.nixpkgs.lib.nixosSystem;
+            };
             kcore-backup-host-eval = import ./tests/kcore-backup-host-eval.nix {
               inherit pkgs;
               inherit (pkgs) lib;

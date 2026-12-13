@@ -1,0 +1,40 @@
+kind: SecurityGroup
+metadata:
+  name: limburg-mgmt
+spec:
+  description: source-restrict controller ports on br0
+  chains:
+    - name: mgmt
+      policy: return
+  rules:
+    - id: enter
+      action: jump
+      jump: mgmt
+      protocol: all
+    - id: ssh
+      chain: mgmt
+      protocol: tcp
+      hostPort: 22
+      sourceCidr: 192.168.40.0/24
+      iif: br0
+    - id: api
+      chain: mgmt
+      protocol: tcp
+      hostPort: 9090
+      hostPortEnd: 9092
+      sourceCidr: 192.168.40.0/24
+      iif: br0
+    - id: dashboard
+      chain: mgmt
+      protocol: tcp
+      hostPort: 9443
+      sourceCidr: 192.168.40.0/24
+    - id: metrics
+      chain: mgmt
+      protocol: tcp
+      hostPort: 8428
+      sourceCidr: 192.168.40.0/24
+  attachments:
+    - kind: node
+      target: node-107
+      interface: br0

@@ -1065,16 +1065,39 @@ enum SecurityGroupTargetKind {
   SECURITY_GROUP_TARGET_KIND_UNSPECIFIED = 0;
   SECURITY_GROUP_TARGET_KIND_VM = 1;
   SECURITY_GROUP_TARGET_KIND_NETWORK = 2;
+  // feature: host-firewall since: 0.9.2
+  SECURITY_GROUP_TARGET_KIND_NODE = 3;
 }
 
 message SecurityGroupRule {
   string id = 1;
-  string protocol = 2; // tcp|udp
+  string protocol = 2; // tcp|udp|icmp|all (NAT path accepts tcp|udp only)
   int32 host_port = 3;
   int32 target_port = 4; // defaults to host_port when unset
   string source_cidr = 5; // optional, defaults to 0.0.0.0/0
   string target_vm = 6; // optional VM id/name for DNAT target
   bool enable_dnat = 7; // when true, map host_port to target_vm:target_port
+  // feature: host-firewall since: 0.9.2
+  string chain = 8; // empty means the shared host base chain kcore-input
+  // feature: host-firewall since: 0.9.2
+  string action = 9; // accept|drop|reject|jump; default accept
+  // feature: host-firewall since: 0.9.2
+  string jump = 10; // target chain when action is jump
+  // feature: host-firewall since: 0.9.2
+  string iif = 11; // empty means the node attachment interface
+  // feature: host-firewall since: 0.9.2
+  int32 host_port_end = 12; // inclusive range end; 0 means single host_port
+}
+
+message SecurityGroupChain {
+  // feature: host-firewall since: 0.9.2
+  string name = 1;
+  // feature: host-firewall since: 0.9.2
+  string hook = 2; // input|forward|output|"" (empty = regular chain)
+  // feature: host-firewall since: 0.9.2
+  string policy = 3; // continue|accept|drop|return
+  // feature: host-firewall since: 0.9.2
+  int32 priority = 4; // hook chains only
 }
 
 message SecurityGroup {
@@ -1082,13 +1105,19 @@ message SecurityGroup {
   string description = 2;
   repeated SecurityGroupRule rules = 3;
   google.protobuf.Timestamp created_at = 4;
+  // feature: host-firewall since: 0.9.2
+  repeated SecurityGroupChain chains = 5;
 }
 
 message SecurityGroupAttachment {
   string security_group = 1;
   SecurityGroupTargetKind target_kind = 2;
-  string target_id = 3;   // vm id/name or network name
+  string target_id = 3;   // vm id/name, network name, or node id
   string target_node = 4; // optional node scope for network attachments
+  // feature: host-firewall since: 0.9.2
+  string interface = 5;   // node attachments: default br0 / management iface
+  // feature: host-firewall since: 0.9.2
+  bool allow_lockout = 6; // node attachments: permit claiming SSH without accept
 }
 
 message CreateSecurityGroupRequest {
@@ -1130,6 +1159,10 @@ message AttachSecurityGroupRequest {
   SecurityGroupTargetKind target_kind = 2;
   string target_id = 3;
   string target_node = 4;
+  // feature: host-firewall since: 0.9.2
+  string interface = 5;
+  // feature: host-firewall since: 0.9.2
+  bool allow_lockout = 6;
 }
 
 message AttachSecurityGroupResponse {

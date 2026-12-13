@@ -2039,10 +2039,58 @@ fn apply_head_to_domain(db: &Database, head: &ReplicationResourceHeadRow) -> Res
                             .get("enableDnat")
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
+                        chain: rule
+                            .get("chain")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        action: rule
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .unwrap_or("accept")
+                            .to_string(),
+                        jump: rule
+                            .get("jump")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        iif: rule
+                            .get("iif")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        host_port_end: rule.get("hostPortEnd").and_then(Value::as_i64).unwrap_or(0)
+                            as i32,
                     })
                     .collect::<Vec<_>>();
                 db.replace_security_group_rules(name, &rules)
                     .map_err(|e| format!("replace security group rules for {name}: {e}"))?;
+            }
+            if let Some(chain_vals) = body.get("chains").and_then(Value::as_array) {
+                let chains = chain_vals
+                    .iter()
+                    .filter_map(|chain| {
+                        let chain_name = chain.get("name").and_then(Value::as_str)?;
+                        Some(crate::db::SecurityGroupChainRow {
+                            security_group: name.to_string(),
+                            name: chain_name.to_string(),
+                            hook: chain
+                                .get("hook")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            policy: chain
+                                .get("policy")
+                                .and_then(Value::as_str)
+                                .unwrap_or("return")
+                                .to_string(),
+                            priority: chain.get("priority").and_then(Value::as_i64).unwrap_or(0)
+                                as i32,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                db.replace_security_group_chains(name, &chains)
+                    .map_err(|e| format!("replace security group chains for {name}: {e}"))?;
             }
             Ok(())
         }
@@ -2072,6 +2120,21 @@ fn apply_head_to_domain(db: &Database, head: &ReplicationResourceHeadRow) -> Res
                             format!(
                                 "attach security group {sg} to network {target_id} on {node_id}: {e}"
                             )
+                        })?
+                }
+                3 => {
+                    ensure_replicated_node_exists(db, target_id)?;
+                    let interface = body
+                        .get("interface")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let allow_lockout = body
+                        .get("allowLockout")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    db.attach_security_group_to_node(sg, target_id, interface, allow_lockout)
+                        .map_err(|e| {
+                            format!("attach security group {sg} to node {target_id}: {e}")
                         })?
                 }
                 other => {
@@ -2106,6 +2169,13 @@ fn apply_head_to_domain(db: &Database, head: &ReplicationResourceHeadRow) -> Res
                             format!(
                                 "detach security group {sg} from network {target_id} on {node_id}: {e}"
                             )
+                        })?;
+                }
+                3 => {
+                    let _ = db
+                        .detach_security_group_from_node(sg, target_id)
+                        .map_err(|e| {
+                            format!("detach security group {sg} from node {target_id}: {e}")
                         })?;
                 }
                 other => {
