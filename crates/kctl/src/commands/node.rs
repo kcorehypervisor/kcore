@@ -551,7 +551,7 @@ fn default_os_size() -> String {
 pub struct NodeInstallListen {
     /// NIC that carries the management plane after install, e.g. `eth1`.
     pub interface: String,
-    /// Static IPv4 address with prefix on that NIC, e.g. `10.10.5.2/24`.
+    /// Static IPv4 address with prefix on that NIC, e.g. `198.51.100.2/24`.
     pub address: String,
 }
 
@@ -576,7 +576,7 @@ pub fn validate_listen(interface: Option<&str>, address: Option<&str>) -> Result
         anyhow::bail!("listen interface {iface:?} is not a valid NIC name");
     }
     let (ip_text, prefix_text) = addr.split_once('/').ok_or_else(|| {
-        anyhow::anyhow!("listen address {addr:?} must be IPv4 CIDR, e.g. 10.10.5.2/24")
+        anyhow::anyhow!("listen address {addr:?} must be IPv4 CIDR, e.g. 198.51.100.2/24")
     })?;
     let ip: std::net::Ipv4Addr = ip_text.parse().map_err(|_| {
         anyhow::anyhow!("listen address {addr:?}: {ip_text:?} is not an IPv4 address")
@@ -1671,7 +1671,7 @@ kind: NodeInstall
 metadata:
   name: pmv1c7xs-waw1
 spec:
-  node: 57.128.232.65:9091
+  node: 203.0.113.10:9091
   runController: true
   raid:
     level: 1
@@ -1712,13 +1712,13 @@ spec:
         let yaml = r#"
 kind: NodeInstall
 spec:
-  node: 57.128.232.65:9091
+  node: 203.0.113.10:9091
   raid:
     level: 1
     disks: [/dev/nvme0n1, /dev/nvme1n1]
   listen:
     interface: eth1
-    address: 10.10.5.2/24
+    address: 198.51.100.2/24
 "#;
         let manifest: super::NodeInstallManifest =
             serde_yaml::from_str(yaml).expect("parse listen");
@@ -1730,7 +1730,7 @@ spec:
         )
         .expect("valid listen");
         assert_eq!(iface, "eth1");
-        assert_eq!(addr, "10.10.5.2/24");
+        assert_eq!(addr, "198.51.100.2/24");
     }
 
     #[test]
@@ -1758,7 +1758,7 @@ spec:
   osDisk: /dev/sda
   listen:
     interface: eth1
-    address: 10.10.5.2/24
+    address: 198.51.100.2/24
     port: 9999
 "#;
         let err = serde_yaml::from_str::<super::NodeInstallManifest>(yaml).unwrap_err();
@@ -1769,19 +1769,19 @@ spec:
     fn validate_listen_rejects_bad_input() {
         // Only one half of the pair.
         assert!(super::validate_listen(Some("eth1"), None).is_err());
-        assert!(super::validate_listen(None, Some("10.10.5.2/24")).is_err());
+        assert!(super::validate_listen(None, Some("198.51.100.2/24")).is_err());
         // Empty values from an empty `listen:` block.
         assert!(super::validate_listen(Some(""), Some("")).is_err());
         // NIC names that would be unsafe to write into NixOS config.
-        assert!(super::validate_listen(Some("eth1\"; x"), Some("10.10.5.2/24")).is_err());
+        assert!(super::validate_listen(Some("eth1\"; x"), Some("198.51.100.2/24")).is_err());
         assert!(
-            super::validate_listen(Some("averyveryverylongname"), Some("10.10.5.2/24")).is_err()
+            super::validate_listen(Some("averyveryverylongname"), Some("198.51.100.2/24")).is_err()
         );
         // Not CIDR, bad octets, bad prefix, non-unicast.
-        assert!(super::validate_listen(Some("eth1"), Some("10.10.5.2")).is_err());
+        assert!(super::validate_listen(Some("eth1"), Some("198.51.100.2")).is_err());
         assert!(super::validate_listen(Some("eth1"), Some("10.10.5.300/24")).is_err());
-        assert!(super::validate_listen(Some("eth1"), Some("10.10.5.2/0")).is_err());
-        assert!(super::validate_listen(Some("eth1"), Some("10.10.5.2/33")).is_err());
+        assert!(super::validate_listen(Some("eth1"), Some("198.51.100.2/0")).is_err());
+        assert!(super::validate_listen(Some("eth1"), Some("198.51.100.2/33")).is_err());
         assert!(super::validate_listen(Some("eth1"), Some("0.0.0.0/24")).is_err());
         assert!(super::validate_listen(Some("eth1"), Some("127.0.0.1/8")).is_err());
         assert!(super::validate_listen(Some("eth1"), Some("fd00::2/64")).is_err());

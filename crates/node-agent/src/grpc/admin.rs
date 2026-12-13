@@ -517,7 +517,7 @@ fn validate_unicast_ipv4(ip_text: &str, field: &str) -> Result<std::net::Ipv4Add
 fn validate_unicast_ipv4_cidr(address: &str, field: &str) -> Result<(), Status> {
     let (ip_text, prefix_text) = address.split_once('/').ok_or_else(|| {
         Status::invalid_argument(format!(
-            "{field} {address:?} must be IPv4 CIDR, e.g. 10.10.5.2/24"
+            "{field} {address:?} must be IPv4 CIDR, e.g. 198.51.100.2/24"
         ))
     })?;
     validate_unicast_ipv4(ip_text, field)?;
@@ -10663,11 +10663,11 @@ mod tests {
     #[test]
     fn validate_listen_accepts_pair_and_rejects_partial_or_unsafe() {
         validate_listen("", "").expect("unset is fine");
-        validate_listen("eth1", "10.10.5.2/24").expect("valid pair");
+        validate_listen("eth1", "198.51.100.2/24").expect("valid pair");
         assert!(validate_listen("eth1", "").is_err());
-        assert!(validate_listen("", "10.10.5.2/24").is_err());
-        assert!(validate_listen("eth1;rm", "10.10.5.2/24").is_err());
-        assert!(validate_listen("eth1", "10.10.5.2").is_err());
+        assert!(validate_listen("", "198.51.100.2/24").is_err());
+        assert!(validate_listen("eth1;rm", "198.51.100.2/24").is_err());
+        assert!(validate_listen("eth1", "198.51.100.2").is_err());
         assert!(validate_listen("eth1", "255.255.255.255/32").is_err());
     }
 
@@ -10677,15 +10677,15 @@ mod tests {
             os_disk: "/dev/sda".to_string(),
             run_controller: true,
             listen_interface: "eth1".to_string(),
-            listen_address: "10.10.5.2/24".to_string(),
+            listen_address: "198.51.100.2/24".to_string(),
             management: Some(proto::NodeManagementConfig {
-                management_address: "57.128.232.65".to_string(),
-                ssh_listen_addresses: vec!["57.128.232.65".to_string(), "10.10.5.2".to_string()],
+                management_address: "203.0.113.10".to_string(),
+                ssh_listen_addresses: vec!["203.0.113.10".to_string(), "198.51.100.2".to_string()],
                 ssh_authorized_keys: vec!["ssh-ed25519 AAAA admin@laptop".to_string()],
                 ssh_password_authentication: Some(false),
                 interfaces: vec![proto::InterfaceAddress {
                     name: "enp2s0f1np1".to_string(),
-                    cidrs: vec!["10.10.5.2/24".to_string()],
+                    cidrs: vec!["198.51.100.2/24".to_string()],
                 }],
             }),
             ..Default::default()
@@ -10697,12 +10697,12 @@ mod tests {
             .windows(2)
             .map(|w| (w[0].as_str(), w[1].as_str()))
             .collect();
-        assert!(pairs.contains(&("--management-address", "57.128.232.65")));
-        assert!(pairs.contains(&("--ssh-listen-address", "57.128.232.65")));
-        assert!(pairs.contains(&("--ssh-listen-address", "10.10.5.2")));
+        assert!(pairs.contains(&("--management-address", "203.0.113.10")));
+        assert!(pairs.contains(&("--ssh-listen-address", "203.0.113.10")));
+        assert!(pairs.contains(&("--ssh-listen-address", "198.51.100.2")));
         assert!(pairs.contains(&("--ssh-authorized-key", "ssh-ed25519 AAAA admin@laptop")));
         assert!(pairs.contains(&("--ssh-password-auth", "false")));
-        assert!(pairs.contains(&("--interface-address", "enp2s0f1np1=10.10.5.2/24")));
+        assert!(pairs.contains(&("--interface-address", "enp2s0f1np1=198.51.100.2/24")));
     }
 
     #[test]
@@ -10732,7 +10732,7 @@ mod tests {
             validate_node_management_config(&proto::NodeManagementConfig {
                 interfaces: vec![proto::InterfaceAddress {
                     name: "eth0;bad".to_string(),
-                    cidrs: vec!["10.10.5.2/24".to_string()],
+                    cidrs: vec!["198.51.100.2/24".to_string()],
                 }],
                 ..Default::default()
             })
@@ -10742,7 +10742,7 @@ mod tests {
             validate_node_management_config(&proto::NodeManagementConfig {
                 interfaces: vec![proto::InterfaceAddress {
                     name: "eth0".to_string(),
-                    cidrs: vec!["10.10.5.2/33".to_string()],
+                    cidrs: vec!["198.51.100.2/33".to_string()],
                 }],
                 ..Default::default()
             })
@@ -10759,12 +10759,12 @@ customField: keep-me
 nested:
   other: true
 ";
-        let updated = rewrite_yaml_listen_field(agent_yaml, "listenAddr", "10.10.5.2:9091");
+        let updated = rewrite_yaml_listen_field(agent_yaml, "listenAddr", "198.51.100.2:9091");
         assert_eq!(
             updated,
             "\
 nodeId: node-1
-listenAddr: \"10.10.5.2:9091\" # grpc
+listenAddr: \"198.51.100.2:9091\" # grpc
 customField: keep-me
 nested:
   other: true
@@ -10777,15 +10777,14 @@ pki:
   httpListenAddr: 0.0.0.0:9092
   caCertFile: /etc/kcore/certs/ca.crt
 ";
-        let updated =
-            rewrite_yaml_listen_field(controller_yaml, "listenAddr", "57.128.232.65:9090");
-        let updated = rewrite_yaml_listen_field(&updated, "httpListenAddr", "57.128.232.65:9092");
+        let updated = rewrite_yaml_listen_field(controller_yaml, "listenAddr", "203.0.113.10:9090");
+        let updated = rewrite_yaml_listen_field(&updated, "httpListenAddr", "203.0.113.10:9092");
         assert_eq!(
             updated,
             "\
-listenAddr: 57.128.232.65:9090
+listenAddr: 203.0.113.10:9090
 pki:
-  httpListenAddr: 57.128.232.65:9092
+  httpListenAddr: 203.0.113.10:9092
   caCertFile: /etc/kcore/certs/ca.crt
 "
         );
@@ -10794,35 +10793,35 @@ pki:
     #[test]
     fn kcore_node_json_serializes_camel_case_schema() {
         let mgmt = proto::NodeManagementConfig {
-            management_address: "57.128.232.65".to_string(),
-            ssh_listen_addresses: vec!["57.128.232.65".to_string()],
+            management_address: "203.0.113.10".to_string(),
+            ssh_listen_addresses: vec!["203.0.113.10".to_string()],
             ssh_authorized_keys: vec!["ssh-ed25519 AAAA admin@laptop".to_string()],
             ssh_password_authentication: Some(false),
             interfaces: vec![proto::InterfaceAddress {
                 name: "enp2s0f1np1".to_string(),
-                cidrs: vec!["10.10.5.2/24".to_string()],
+                cidrs: vec!["198.51.100.2/24".to_string()],
             }],
         };
         let v: serde_json::Value =
             serde_json::to_value(KcoreNodeJson::from(&mgmt)).expect("json value");
-        assert_eq!(v["managementAddress"], "57.128.232.65");
-        assert_eq!(v["ssh"]["listenAddresses"][0], "57.128.232.65");
+        assert_eq!(v["managementAddress"], "203.0.113.10");
+        assert_eq!(v["ssh"]["listenAddresses"][0], "203.0.113.10");
         assert_eq!(
             v["ssh"]["authorizedKeys"][0],
             "ssh-ed25519 AAAA admin@laptop"
         );
         assert_eq!(v["ssh"]["passwordAuthentication"], false);
         assert_eq!(v["interfaces"][0]["name"], "enp2s0f1np1");
-        assert_eq!(v["interfaces"][0]["cidrs"][0], "10.10.5.2/24");
+        assert_eq!(v["interfaces"][0]["cidrs"][0], "198.51.100.2/24");
     }
 
     #[test]
     fn build_install_command_args_listen_pair() {
         let req = proto::InstallToDiskRequest {
             os_disk: "/dev/sda".to_string(),
-            controller: "10.10.5.2:9090".to_string(),
+            controller: "198.51.100.2:9090".to_string(),
             listen_interface: "eth1".to_string(),
-            listen_address: "10.10.5.2/24".to_string(),
+            listen_address: "198.51.100.2/24".to_string(),
             ..Default::default()
         };
         let args = build_install_command_args(&req).expect("args");
@@ -10835,14 +10834,14 @@ pki:
             .iter()
             .position(|a| a == "--listen-address")
             .expect("--listen-address passed");
-        assert_eq!(args[pos + 1], "10.10.5.2/24");
+        assert_eq!(args[pos + 1], "198.51.100.2/24");
     }
 
     #[test]
     fn build_install_command_args_without_listen_omits_flags() {
         let req = proto::InstallToDiskRequest {
             os_disk: "/dev/sda".to_string(),
-            controller: "10.10.5.2:9090".to_string(),
+            controller: "198.51.100.2:9090".to_string(),
             ..Default::default()
         };
         let args = build_install_command_args(&req).expect("args");

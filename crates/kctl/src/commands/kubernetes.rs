@@ -757,7 +757,7 @@ pub async fn scale(
     for node_id in add_control_plane {
         let parts: Vec<&str> = node_id.split(':').collect();
         if parts.len() != 2 {
-            bail!("control-plane format must be node_id:address (e.g., node-108:192.168.40.108)");
+            bail!("control-plane format must be node_id:address (e.g., node-108:192.0.2.108)");
         }
         add_nodes.push(controller_proto::KubernetesNodeSpec {
             node_id: parts[0].to_string(),
@@ -773,7 +773,7 @@ pub async fn scale(
     for node_id in add_workers {
         let parts: Vec<&str> = node_id.split(':').collect();
         if parts.len() != 2 {
-            bail!("worker format must be node_id:address (e.g., node-110:192.168.40.110)");
+            bail!("worker format must be node_id:address (e.g., node-110:192.0.2.110)");
         }
         add_nodes.push(controller_proto::KubernetesNodeSpec {
             node_id: parts[0].to_string(),

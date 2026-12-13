@@ -500,21 +500,21 @@ test("a CephCluster apply refuses bad lifecycle fields", () => {
 
 test("install-node supports controller installs and NodeManagementConfig", () => {
   const call = buildOperation("install-node", {
-    node: "57.128.232.65:9091",
+    node: "203.0.113.10:9091",
     hostname: "kcorev1c7xs-waw1",
     dcId: "WAW1",
     runController: true,
     raidDisks: ["/dev/nvme0n1", "/dev/nvme1n1"],
     osPartitionSize: "100G",
     storageBackend: "zfs",
-    management: { address: "57.128.232.65" },
+    management: { address: "203.0.113.10" },
     ssh: {
-      listenAddresses: ["57.128.232.65", "10.10.5.2"],
+      listenAddresses: ["203.0.113.10", "198.51.100.2"],
       authorizedKeys: ["ssh-ed25519 AAAA admin@laptop"],
       passwordAuthentication: false,
     },
     network: {
-      interfaces: [{ name: "enp2s0f1np1", addresses: ["10.10.5.2/24"] }],
+      interfaces: [{ name: "enp2s0f1np1", addresses: ["198.51.100.2/24"] }],
     },
   });
   assert.equal(call.target, "node");
@@ -524,11 +524,11 @@ test("install-node supports controller installs and NodeManagementConfig", () =>
   assert.deepEqual(call.request.raidDisks, ["/dev/nvme0n1", "/dev/nvme1n1"]);
   assert.equal(call.request.osPartitionSize, "100G");
   assert.deepEqual(call.request.management, {
-    managementAddress: "57.128.232.65",
-    sshListenAddresses: ["57.128.232.65", "10.10.5.2"],
+    managementAddress: "203.0.113.10",
+    sshListenAddresses: ["203.0.113.10", "198.51.100.2"],
     sshAuthorizedKeys: ["ssh-ed25519 AAAA admin@laptop"],
     sshPasswordAuthentication: false,
-    interfaces: [{ name: "enp2s0f1np1", cidrs: ["10.10.5.2/24"] }],
+    interfaces: [{ name: "enp2s0f1np1", cidrs: ["198.51.100.2/24"] }],
   });
 
   assert.throws(
@@ -542,10 +542,10 @@ test("kind: Node plan and apply call PlanNodeSpec and ApplyNodeSpec", () => {
   assert.ok(kind);
   const spec = {
     name: "kcorev1c7xs-waw1",
-    installer: { address: "57.128.232.65:9091", insecure: true },
+    installer: { address: "203.0.113.10:9091", insecure: true },
     dcId: "WAW1",
-    management: { address: "57.128.232.65" },
-    ssh: { listenAddresses: ["57.128.232.65"], passwordAuthentication: false },
+    management: { address: "203.0.113.10" },
+    ssh: { listenAddresses: ["203.0.113.10"], passwordAuthentication: false },
   };
   const plan = buildPlanCall(kind, spec);
   assert.equal(plan.target, "controller");

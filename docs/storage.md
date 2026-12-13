@@ -66,7 +66,7 @@ level-1 md arrays; the OS array is LUKS + ext4 `/`, and the data array follows
 `--storage-backend` (default filesystem at `/var/lib/kcore/volumes`).
 
 ```bash
-kctl --node 57.128.232.65:9091 node install \
+kctl --node 203.0.113.10:9091 node install \
   --raid-disk /dev/nvme0n1 \
   --raid-disk /dev/nvme1n1 \
   --os-partition-size 100G \
@@ -82,7 +82,7 @@ metadata:
   name: pmv1c7xs-waw1
 spec:
   installer:
-    address: 57.128.232.65:9091
+    address: 203.0.113.10:9091
     insecure: true
   hostname: pmv1c7xs-waw1
   controller:

@@ -44,16 +44,16 @@ let
     (mkEval [
       {
         kcore.node = {
-          managementAddress = "57.128.232.65";
+          managementAddress = "203.0.113.10";
           ssh = {
             listenAddresses = [
-              "57.128.232.65"
-              "10.10.5.2"
+              "203.0.113.10"
+              "198.51.100.2"
             ];
             authorizedKeys = [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest admin@laptop" ];
             passwordAuthentication = false;
           };
-          interfaces.enp2s0f1np1.cidrs = [ "10.10.5.2/24" ];
+          interfaces.enp2s0f1np1.cidrs = [ "198.51.100.2/24" ];
         };
       }
     ]).config;
@@ -64,29 +64,29 @@ let
   defaultSshAddrs = map (a: a.addr) unconfigured.services.openssh.listenAddresses;
 in
 assert lib.assertMsg (
-  builtins.elem "57.128.232.65" sshAddrs && builtins.elem "10.10.5.2" sshAddrs
-) "sshd listenAddresses must contain both 57.128.232.65 and 10.10.5.2";
+  builtins.elem "203.0.113.10" sshAddrs && builtins.elem "198.51.100.2" sshAddrs
+) "sshd listenAddresses must contain both 203.0.113.10 and 198.51.100.2";
 assert lib.assertMsg (
   configured.services.openssh.settings.PasswordAuthentication == false
 ) "PasswordAuthentication must be false";
 assert lib.assertMsg (
   configured.networking.interfaces.enp2s0f1np1.ipv4.addresses == [
     {
-      address = "10.10.5.2";
+      address = "198.51.100.2";
       prefixLength = 24;
     }
   ]
-) "static address 10.10.5.2/24 must be set on enp2s0f1np1";
+) "static address 198.51.100.2/24 must be set on enp2s0f1np1";
 assert lib.assertMsg (
   configured.networking.interfaces.enp2s0f1np1.useDHCP == false
 ) "useDHCP must be false on static interface enp2s0f1np1";
 assert lib.assertMsg
-  (lib.hasPrefix "57.128.232.65:" configured.services.kcore.dashboard.listenAddress)
-  "dashboard listenAddress must start with 57.128.232.65:";
+  (lib.hasPrefix "203.0.113.10:" configured.services.kcore.dashboard.listenAddress)
+  "dashboard listenAddress must start with 203.0.113.10:";
 assert lib.assertMsg (
   builtins.elem 22 configured.networking.firewall.interfaces.br0.allowedTCPPorts
   && builtins.elem 9091 configured.networking.firewall.interfaces.br0.allowedTCPPorts
-  && builtins.elem 9443 configured.networking.firewall.interfaces.br0.allowedTCPPorts
+  && builtins.elem 8443 configured.networking.firewall.interfaces.br0.allowedTCPPorts
 ) "br0 must allow management and ssh ports when managementAddress is on br0";
 assert lib.assertMsg
   (builtins.elem 22 configured.networking.firewall.interfaces.enp2s0f1np1.allowedTCPPorts)
@@ -95,8 +95,8 @@ assert lib.assertMsg (
   defaultSshAddrs == [ "0.0.0.0" ]
 ) "unconfigured node must keep sshd listening on 0.0.0.0";
 assert lib.assertMsg (
-  unconfigured.services.kcore.dashboard.listenAddress == "0.0.0.0:9443"
-) "unconfigured node must keep dashboard listening on 0.0.0.0:9443";
+  unconfigured.services.kcore.dashboard.listenAddress == "0.0.0.0:8443"
+) "unconfigured node must keep dashboard listening on 0.0.0.0:8443";
 assert lib.assertMsg (
   unconfigured.services.openssh.settings.PasswordAuthentication == true
 ) "unconfigured node must keep PasswordAuthentication true";

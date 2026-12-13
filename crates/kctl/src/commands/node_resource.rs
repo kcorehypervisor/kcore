@@ -854,7 +854,7 @@ metadata:
   name: kcorev1c7xs-waw1
 spec:
   installer:
-    address: 57.128.232.65:9091
+    address: 203.0.113.10:9091
     insecure: true
   hostname: kcorev1c7xs-waw1
   dcId: WAW1
@@ -871,15 +871,15 @@ spec:
     zfsPoolName: tank0
     zfsDatasetPrefix: kcore-
   management:
-    address: 57.128.232.65
+    address: 203.0.113.10
   ssh:
-    listenAddresses: [57.128.232.65, 10.10.5.2]
+    listenAddresses: [203.0.113.10, 198.51.100.2]
     authorizedKeys: ["ssh-ed25519 AAAA... admin@laptop"]
     passwordAuthentication: false
   network:
     interfaces:
       - name: enp2s0f1np1
-        addresses: [10.10.5.2/24]
+        addresses: [198.51.100.2/24]
 "#;
 
     #[test]
@@ -889,15 +889,15 @@ spec:
         assert_eq!(m.spec.dc_id, "WAW1");
         assert!(m.spec.controller.run);
         let mgmt = m.to_management_config().expect("management config");
-        assert_eq!(mgmt.management_address, "57.128.232.65");
+        assert_eq!(mgmt.management_address, "203.0.113.10");
         assert_eq!(
             mgmt.ssh_listen_addresses,
-            vec!["57.128.232.65", "10.10.5.2"]
+            vec!["203.0.113.10", "198.51.100.2"]
         );
         assert_eq!(mgmt.ssh_password_authentication, Some(false));
         assert_eq!(mgmt.interfaces.len(), 1);
         assert_eq!(mgmt.interfaces[0].name, "enp2s0f1np1");
-        assert_eq!(mgmt.interfaces[0].cidrs, vec!["10.10.5.2/24"]);
+        assert_eq!(mgmt.interfaces[0].cidrs, vec!["198.51.100.2/24"]);
     }
 
     #[test]
@@ -931,14 +931,14 @@ metadata:
 spec:
   network:
     interfaces:
-      - addresses: [10.10.5.2/24]
+      - addresses: [198.51.100.2/24]
         name: enp2s0f1np1
   ssh:
     passwordAuthentication: false
     authorizedKeys: ["ssh-ed25519 AAAA... admin@laptop"]
-    listenAddresses: [57.128.232.65, 10.10.5.2]
+    listenAddresses: [203.0.113.10, 198.51.100.2]
   management:
-    address: 57.128.232.65
+    address: 203.0.113.10
   storage:
     zfsDatasetPrefix: kcore-
     zfsPoolName: tank0
@@ -1017,31 +1017,31 @@ spec:
         assert_eq!(req.raid_disks, vec!["/dev/nvme0n1", "/dev/nvme1n1"]);
         assert_eq!(req.os_partition_size, "100G");
         let mgmt = req.management.expect("management populated");
-        assert_eq!(mgmt.management_address, "57.128.232.65");
+        assert_eq!(mgmt.management_address, "203.0.113.10");
     }
 
     #[test]
     fn build_management_config_from_cli_groups_interfaces() {
         let cfg = build_management_config_from_cli(
-            Some("10.10.5.2"),
-            &["10.10.5.2".to_string()],
+            Some("198.51.100.2"),
+            &["198.51.100.2".to_string()],
             &["ssh-ed25519 AAAA".to_string()],
             Some(false),
             &[
-                "eth1=10.10.5.2/24".to_string(),
-                "eth1=10.10.6.2/24".to_string(),
+                "eth1=198.51.100.2/24".to_string(),
+                "eth1=198.51.101.2/24".to_string(),
             ],
         )
         .unwrap()
         .expect("some config");
-        assert_eq!(cfg.management_address, "10.10.5.2");
-        assert_eq!(cfg.ssh_listen_addresses, vec!["10.10.5.2"]);
+        assert_eq!(cfg.management_address, "198.51.100.2");
+        assert_eq!(cfg.ssh_listen_addresses, vec!["198.51.100.2"]);
         assert_eq!(cfg.ssh_password_authentication, Some(false));
         assert_eq!(cfg.interfaces.len(), 1);
         assert_eq!(cfg.interfaces[0].name, "eth1");
         assert_eq!(
             cfg.interfaces[0].cidrs,
-            vec!["10.10.5.2/24", "10.10.6.2/24"]
+            vec!["198.51.100.2/24", "198.51.101.2/24"]
         );
     }
 

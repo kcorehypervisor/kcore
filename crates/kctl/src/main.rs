@@ -252,7 +252,7 @@ enum Command {
     /// The live image listens on port 9091 without TLS, like the hypervisor
     /// installer. Pass `-k` and `--node`.
     ///
-    /// Example: kctl --node 192.168.40.120 -k vault install --os-disk /dev/nvme0n1 --data-disk /dev/sda
+    /// Example: kctl --node 192.0.2.20 -k vault install --os-disk /dev/nvme0n1 --data-disk /dev/sda
     Vault {
         #[command(subcommand)]
         action: VaultAction,
@@ -1493,7 +1493,7 @@ enum SetResource {
     CephDashboardCredentials {
         /// Logical CephCluster name these credentials belong to
         name: String,
-        /// Dashboard base URL (e.g. https://192.168.40.103:8444/)
+        /// Dashboard base URL (e.g. https://192.0.2.10:8444/)
         #[arg(long)]
         url: String,
         /// Dashboard username
@@ -1985,7 +1985,7 @@ enum NodeAction {
         /// NIC that carries the management plane after install (e.g. eth1). Requires --listen-address.
         #[arg(long = "listen-interface")]
         listen_interface: Option<String>,
-        /// Static IPv4 CIDR on --listen-interface (e.g. 10.10.5.2/24). The node-agent, controller,
+        /// Static IPv4 CIDR on --listen-interface (e.g. 198.51.100.2/24). The node-agent, controller,
         /// dashboard and sshd bind to this address after install.
         #[arg(long = "listen-address")]
         listen_address: Option<String>,

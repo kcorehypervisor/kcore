@@ -28,7 +28,7 @@ pub fn merge_routeros(catalog: &mut Catalog, document: &str, target: &str) -> Re
         .network(target)
         .map(|n| n.dns_servers.clone())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| vec!["192.168.40.10".into()]);
+        .unwrap_or_else(|| catalog.upstream.clone());
     let domain = catalog
         .network(target)
         .map(|n| n.domain.clone())
@@ -786,5 +786,17 @@ add address=192.168.40.105 comment=node-105 mac-address=00:00:5E:00:53:11 server
         assert_eq!(report.reservations, 1);
         assert_eq!(catalog.reservations[0].hostname, "node-105");
         assert_eq!(catalog.network("lan").unwrap().valid_lifetime, 1800);
+    }
+
+    #[test]
+    fn import_without_catalog_dns_uses_upstream() {
+        let mut catalog = base();
+        catalog.networks[0].dns_servers.clear();
+        catalog.upstream = vec!["192.0.2.53".into()];
+        merge_routeros(&mut catalog, DUMP, "lan").unwrap();
+        assert_eq!(
+            catalog.network("lan").unwrap().dns_servers,
+            vec!["192.0.2.53".to_string()]
+        );
     }
 }

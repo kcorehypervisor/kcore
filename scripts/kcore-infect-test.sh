@@ -92,7 +92,11 @@ fi
 bash "$INFECT" "${base[@]}" \
   --ip 10.240.1.5 \
   --out "$tmp/lan" >"$tmp/lan.out"
-grep -q 'gatewayIp: 10.241.0.1' "$tmp/lan/controller.yaml"
+grep -q 'gatewayIp: 10.240.0.1' "$tmp/lan/controller.yaml"
+if grep -q '10.241.0.1' "$tmp/lan/controller.yaml"; then
+  echo "guest gateway changed because the host address was in 10.240.0.0/16" >&2
+  exit 1
+fi
 if grep -q 'kvm-node-10-240-1-5' "$tmp/lan.out"; then
   echo "explicit hostname was replaced" >&2
   exit 1

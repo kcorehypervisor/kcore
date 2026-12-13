@@ -688,25 +688,27 @@
 
                   networking.hostName = "kvm-node";
                   networking.useDHCP = true;
-                  networking.firewall.enable = true;
-                  networking.firewall.allowedTCPPorts = [
-                    22
-                    9090
-                    9091
-                    9443
-                  ];
+                  # Live ISO must be reachable for install the same way the QEMU lab
+                  # is: ssh :22 and node-agent :9091 on every address DHCP gives the
+                  # public NIC. Host firewall stays off here; the installed system
+                  # turns it back on via kcore-node / kcore-host. Edge ACLs (OVH
+                  # Network Firewall) still apply in front of bare metal.
+                  networking.firewall.enable = false;
 
                   users.users.root.initialPassword = "kcore";
                   users.mutableUsers = true;
 
                   services.openssh = {
                     enable = true;
+                    # Bind every interface. Do not pin a single management IP on the
+                    # live ISO: OVH /32 DHCP and QEMU bridges both need root@any.
                     listenAddresses = [
                       {
                         addr = "0.0.0.0";
                         port = 22;
                       }
                     ];
+                    openFirewall = false;
                     settings = {
                       PermitRootLogin = "yes";
                       PasswordAuthentication = true;
@@ -914,7 +916,7 @@
                                                                       ;;
                                                                     *)
                                                                       echo "Unknown argument: $1"
-                                                                      echo "Usage: install-to-disk [--disk /dev/sda] [--data-disk /dev/nvme0n1] [--raid-disk /dev/nvme0n1]... [--os-partition-size 100G] [--management-address IPV4] [--ssh-listen-address IPV4]... [--ssh-authorized-key KEY]... [--ssh-password-auth true|false] [--interface-address NIC=CIDR]... [--listen-interface eth1 --listen-address 10.10.5.2/24] [--hostname HOSTNAME] [--node-id ID] [--data-disk-mode filesystem|lvm|zfs] [--lvm-vg-name VG] [--lvm-lv-prefix PREFIX] [--zfs-pool-name POOL] [--zfs-dataset-prefix PREFIX] [--recovery-key-output /path/file.txt] [--controller 192.168.40.135[:9090]]... [--dc-id DC1] [--run-controller] [--disable-vxlan] [--luks-method tpm2|key-file] [--yes --wipe --non-interactive --reboot]"
+                                                                      echo "Usage: install-to-disk [--disk /dev/sda] [--data-disk /dev/nvme0n1] [--raid-disk /dev/nvme0n1]... [--os-partition-size 100G] [--management-address IPV4] [--ssh-listen-address IPV4]... [--ssh-authorized-key KEY]... [--ssh-password-auth true|false] [--interface-address NIC=CIDR]... [--listen-interface eth1 --listen-address 198.51.100.2/24] [--hostname HOSTNAME] [--node-id ID] [--data-disk-mode filesystem|lvm|zfs] [--lvm-vg-name VG] [--lvm-lv-prefix PREFIX] [--zfs-pool-name POOL] [--zfs-dataset-prefix PREFIX] [--recovery-key-output /path/file.txt] [--controller 192.0.2.10[:9090]]... [--dc-id DC1] [--run-controller] [--disable-vxlan] [--luks-method tpm2|key-file] [--yes --wipe --non-interactive --reboot]"
                                                                       exit 1
                                                                       ;;
                                                                   esac
@@ -1150,7 +1152,7 @@
                                                                     exit 1
                                                                   fi
                                                                   if [[ ! "$_cidr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]]; then
-                                                                    echo "Error: --interface-address CIDR must be IPv4/prefix, e.g. 10.10.5.2/24 (got $_cidr)"
+                                                                    echo "Error: --interface-address CIDR must be IPv4/prefix, e.g. 198.51.100.2/24 (got $_cidr)"
                                                                     exit 1
                                                                   fi
                                                                   _ip="''${_cidr%/*}"
@@ -1686,6 +1688,8 @@
                                                                 fi
 
                                                                 GATEWAY_INTERFACE=$(ip -4 route show default 2>/dev/null | awk 'NR==1 {print $5}')
+                                                                # One guest-network gateway for every install. Change
+                                                                # defaultNetwork.gatewayIp later if that range overlaps the LAN.
                                                                 INTERNAL_GATEWAY_IP="10.240.0.1"
                                                                 EXTERNAL_IP=""
                                                                 if [ -n "$GATEWAY_INTERFACE" ]; then
@@ -1695,11 +1699,10 @@
                                                                   EXTERNAL_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
                                                                 fi
                                                                 if [ -z "$GATEWAY_INTERFACE" ]; then
-                                                                  echo "WARNING: no default route detected; defaulting gateway interface to eno1"
-                                                                  GATEWAY_INTERFACE="eno1"
-                                                                fi
-                                                                if [[ "$EXTERNAL_IP" == 10.240.* ]]; then
-                                                                  INTERNAL_GATEWAY_IP="10.241.0.1"
+                                                                  echo "ERROR: no default route, so the uplink NIC is unknown."
+                                                                  echo "  The installer does not guess a NIC name."
+                                                                  echo "  Bring up the uplink, then run install-to-disk again."
+                                                                  exit 1
                                                                 fi
                                                                 if [ -z "$EXTERNAL_IP" ]; then
                                                                   echo "ERROR: could not detect external IP address."

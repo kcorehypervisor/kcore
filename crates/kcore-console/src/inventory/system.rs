@@ -53,7 +53,9 @@ impl Default for Meta {
             node_role: "—".to_string(),
             health: Health::Unknown,
             local_login: "disabled",
-            remote_hint: "kcorectl login https://<node-ip>:8443".to_string(),
+            remote_hint:
+                "ssh root@<node-ip> · node-agent <node-ip>:9091 · kcorectl login https://<node-ip>:8443"
+                    .to_string(),
         }
     }
 }
@@ -206,7 +208,10 @@ pub fn load_meta(api: &ApiStatus) -> Meta {
 
     let product = super::product_label();
     let remote = if management_url == "—" {
-        "kcorectl login https://<node-ip>:8443".to_string()
+        "ssh root@<node-ip> · node-agent <node-ip>:9091 · kcorectl login https://<node-ip>:8443"
+            .to_string()
+    } else if let Some(ip) = primary_ipv4_for_mgmt() {
+        format!("ssh root@{ip} · node-agent {ip}:9091 · kcorectl login {management_url}")
     } else {
         let with_scheme =
             if management_url.starts_with("https://") || management_url.starts_with("http://") {

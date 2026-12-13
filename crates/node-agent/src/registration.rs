@@ -238,7 +238,7 @@ fn get_primary_ip() -> Result<String, std::io::Error> {
 }
 
 fn parse_default_route_dev(route_stdout: &str) -> Option<&str> {
-    // Example: "default via 192.168.40.1 dev eno1 proto dhcp src 192.168.40.105"
+    // Example: "default via 192.0.2.1 dev eth0 proto dhcp src 192.0.2.10"
     let mut prev = "";
     for tok in route_stdout.split_whitespace() {
         if prev == "dev" {
@@ -264,7 +264,7 @@ fn parse_default_route_src(route_stdout: &str) -> Option<&str> {
 }
 
 fn parse_first_ipv4_addr(addr_stdout: &str) -> Option<String> {
-    // Example: "4: eno1    inet 192.168.40.105/24 brd ... scope global ..."
+    // Example: "4: eth0    inet 192.0.2.10/24 brd ... scope global ..."
     for line in addr_stdout.lines() {
         let mut prev = "";
         for tok in line.split_whitespace() {

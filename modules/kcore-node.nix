@@ -34,10 +34,10 @@ let
     if matches != [ ] then builtins.head matches else "br0";
 
   mgmtPorts = [
+    8443 # management HTTPS / dashboard (appliance console Manage URL)
     9090
     9091
     9092
-    9443
     8428
   ];
 
@@ -62,7 +62,7 @@ in
       default = "0.0.0.0";
       description = ''
         IPv4 address for the kcore management plane (node-agent 9091,
-        controller 9090, CRL 9092, dashboard 9443, metrics 8428).
+        controller 9090, CRL 9092, dashboard 8443, metrics 8428).
         Empty string or "0.0.0.0" binds all interfaces.
       '';
     };
@@ -129,7 +129,7 @@ in
     };
 
     services.kcore.dashboard = {
-      listenAddress = "${mgmtAddr}:9443";
+      listenAddress = "${mgmtAddr}:8443";
       openFirewall = lib.mkDefault false;
     };
 
