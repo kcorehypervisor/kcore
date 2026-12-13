@@ -72031,7 +72031,7 @@ var KINDS = [
     yamlKind: "SecurityGroup",
     title: "Security group",
     summary: "Firewall rules and attachments. Re-applying reconciles the attachment set.",
-    mutable: ["description", "rules", "attachments"],
+    mutable: ["description", "rules", "chains", "attachments"],
     immutable: ["name"]
   },
   {
@@ -72046,9 +72046,27 @@ var KINDS = [
     id: "ceph-cluster",
     yamlKind: "CephCluster",
     title: "Ceph cluster",
-    summary: "Ceph cluster spec. publicNetwork and clusterNetwork are required. Optional: pools, recovery, msMode, imageFeatures, cachePolicy, lostMembers, external, and per-node role/weight/deviceClass. Status carries typed health (quorum, OSDs, PG states, flags). See docs/ceph-lifecycle.md for which fields the reconciler acts on.",
-    mutable: ["size", "minSize", "nodes", "pools", "recovery", "msMode", "imageFeatures", "cachePolicy", "lostMembers"],
-    immutable: ["publicNetwork", "clusterNetwork", "fsid", "encryptOsds", "external"]
+    summary: "Ceph cluster spec. publicNetwork and clusterNetwork are required for managed clusters. Optional: pools, recovery, msMode, imageFeatures, cachePolicy, lostMembers, and per-node role/weight/deviceClass. external supports generic Ceph or provider=croit with uiUrl, clients, and croit apiUrl/tokenFile/access. Status carries typed health (quorum, OSDs, PG states, flags). See docs/ceph-lifecycle.md for which fields the reconciler acts on.",
+    mutable: [
+      "size",
+      "minSize",
+      "nodes",
+      "pools",
+      "recovery",
+      "msMode",
+      "imageFeatures",
+      "cachePolicy",
+      "lostMembers",
+      "external.uiUrl",
+      "external.clients",
+      "external.monHosts",
+      "external.pool",
+      "external.clientName",
+      "external.croit.apiUrl",
+      "external.croit.tokenFile",
+      "external.croit.access"
+    ],
+    immutable: ["publicNetwork", "clusterNetwork", "fsid", "encryptOsds", "external.mode", "external.provider"]
   },
   {
     id: "shared-filesystem",
@@ -72089,6 +72107,14 @@ var KINDS = [
     summary: "OWASP Core Rule Set through Coraza: paranoia level, thresholds, IP lists, custom rules. New policies should start with engine detect.",
     mutable: ["engine", "crs", "requestBodyLimitBytes", "responseBodyInspection", "ipAllowList", "ipDenyList", "customRules", "audit"],
     immutable: ["name"]
+  },
+  {
+    id: "mail-server",
+    yamlKind: "MailServer",
+    title: "Mail server",
+    summary: "Stalwart mail server on one kcoreOS node. Spec covers hostname, ACME, ManageSieve and the loopback HTTP port. Domains and accounts live in Stalwart. Pass adminSecret once; it is written outside the Nix store and never stored in the controller database.",
+    mutable: ["hostname", "extraHostnames", "acme", "httpPort", "manageSieve", "adminSecret"],
+    immutable: ["name", "node"]
   },
   {
     id: "image",
@@ -72137,6 +72163,14 @@ var KINDS = [
     summary: "Physical node inventory and day-2 management configuration (kind: Node). Plan and apply update mutable fields (dcId, management.address on agent-only nodes, ssh, network.interfaces) via PlanNodeSpec/ApplyNodeSpec. Use install-node to install a controller or agent from the live ISO, or approve-node, reject-node, cordon-node, drain-node, reboot-node, and rotate-node-certs operations. Delete removes an empty node and revokes its certificates.",
     mutable: ["dcId", "management.address", "ssh", "network.interfaces"],
     immutable: ["nodeId", "hostname", "disks", "storage", "controller"]
+  },
+  {
+    id: "nix-config",
+    yamlKind: "NixConfig",
+    title: "Nix configuration",
+    summary: "Operator-owned NixOS fragment applied to selected nodes. The fragment, selector, parameters, dependencies, readiness checks, rollout, and secret file names are mutable. Secret file content must be applied with kctl and is never returned.",
+    mutable: ["selector", "nix", "params", "dependsOn", "ready", "rollout", "secretFiles"],
+    immutable: ["name"]
   },
   {
     id: "gpus",
@@ -72279,7 +72313,9 @@ var INTENT = [
   [/\bwaf polic(?:y|ies)\b/i, "waf-policy"],
   [/\bingress routes?\b/i, "ingress-route"],
   [/\bingress gateways?\b|\bhttps load balancer\b/i, "ingress-gateway"],
+  [/\bmail servers?\b|\bstalwart\b|\bsmtp\b|\bimap\b/i, "mail-server"],
   [/\bcluster updates?\b|\brolling update\b/i, "cluster-update"],
+  [/\bnix configs?\b|\bnixos fragments?\b|\boperator nix\b/i, "nix-config"],
   [/\bvgpu hosts?\b|\bnode vgpu\b/i, "node-vgpu"],
   [/\bclusters?\b|\bcontext\b|\bbootstrap\b/i, "cluster"]
 ];
@@ -72789,6 +72825,37 @@ function questionsFor(kind, spec) {
           { choices: ["1", "2", "3", "4"] }
         )
       ].filter((item) => item.required || item.id !== "name" && missing(spec, item.id));
+    case "mail-server":
+      return [
+        question("name", "What should the mail server be called?", "kctl and Terraform refer to it by this name.", missing(spec, "name")),
+        question(
+          "node",
+          "Which kcoreOS node should run Stalwart?",
+          "Prefer a node with its own public IP and PTR record, not a busy hypervisor.",
+          missing(spec, "node"),
+          { example: "node-a" }
+        ),
+        question(
+          "hostname",
+          "What is the public mail hostname?",
+          "It becomes the SMTP banner, the TLS certificate name, and the web admin URL. PTR must match.",
+          missing(spec, "hostname"),
+          { example: "mail.example.com" }
+        ),
+        question(
+          "acme",
+          "What email should Let's Encrypt use, and should the first deploy use staging?",
+          "Staging avoids production rate limits until the certificate path works.",
+          missing(spec, "acme"),
+          { example: "postmaster@example.com, staging true" }
+        ),
+        question(
+          "adminSecret",
+          "What password (or hash) should the fallback admin account use?",
+          "Written to /etc/kcore/mail/admin-secret on the node. Never stored in the controller database.",
+          missing(spec, "adminSecret")
+        )
+      ].filter((item) => item.required);
     case "object-store":
       return [
         question("name", "What should the object store be called?", "The RGW service is reconciled under this name.", missing(spec, "name")),
@@ -72861,6 +72928,26 @@ function questionsFor(kind, spec) {
           { choices: ["canary", "one-at-a-time"], example: "canary" }
         )
       ].filter((item) => item.required || missing(spec, item.id));
+    case "nix-config": {
+      const selector = spec.selector && typeof spec.selector === "object" && !Array.isArray(spec.selector) ? spec.selector : {};
+      const hasSelector = selector.allNodes === true || selector.controllersOnly === true || Array.isArray(selector.nodeIds) && selector.nodeIds.length > 0 || Array.isArray(selector.labels) && selector.labels.length > 0 || Array.isArray(selector.datacenters) && selector.datacenters.length > 0;
+      return [
+        question("name", "What should this Nix configuration be called?", "The immutable name becomes its fragment filename.", missing(spec, "name")),
+        question(
+          "selector",
+          "Which nodes should receive this Nix configuration?",
+          "Set nodeIds, labels, datacenters, allNodes, or controllersOnly.",
+          !hasSelector,
+          { example: "{ nodeIds: [node-103] }" }
+        ),
+        question(
+          "nix",
+          "What NixOS module fragment should be applied?",
+          "The fragment runs as root on every selected node and must not contain secrets.",
+          missing(spec, "nix")
+        )
+      ].filter((item) => item.required);
+    }
     default:
       return [];
   }
@@ -73039,6 +73126,11 @@ function warningsFor(kind, spec) {
       "To move every node to a release tag, prefer kcore_operation set-version (kctl update version set): it soaks a canary by default. A canary held in awaiting_promotion continues with kcore_operation promote-update."
     );
   }
+  if (kind.id === "nix-config") {
+    warnings.push(
+      "A NixConfig fragment runs as root on every selected node. Do not put secrets in Nix source; use kctl for secret file content."
+    );
+  }
   if (kind.immutable.length > 0) {
     warnings.push(
       `Immutable after create: ${kind.immutable.join(", ")}. Changing those later means delete and create, which the operator must agree to.`
@@ -73054,6 +73146,14 @@ function normalizeDesired(input) {
       return { kindError: "manifest must be a YAML mapping" };
     }
     doc = parsed;
+  }
+  if (doc && "apiVersion" in doc) {
+    const apiVersion = typeof doc.apiVersion === "string" ? doc.apiVersion.trim() : "";
+    if (apiVersion !== "kcore.io/v1" && apiVersion !== "kcore.io/v1beta1") {
+      return {
+        kindError: `unsupported apiVersion '${apiVersion || "(empty)"}'. Use kcore.io/v1.`
+      };
+    }
   }
   const yamlKind = typeof doc?.kind === "string" ? doc.kind : void 0;
   const kind = findKind(input.kind) ?? findKind(yamlKind) ?? findKind(inferKind(input.intent));
@@ -73340,6 +73440,8 @@ function services() {
   const dir = protoDir();
   const definition = protoLoader.loadSync(
     [
+      // api.proto is imported by controller/node for GetApiInfo.
+      join2(dir, "api.proto"),
       join2(dir, "controller.proto"),
       join2(dir, "node.proto"),
       join2(dir, "provisioning.proto"),
@@ -73391,6 +73493,22 @@ function channelOptions(conn) {
 async function callController(options, method, request) {
   return callApi("controller", void 0, options, method, request);
 }
+async function requireAdvertisedFeatures(options, required4) {
+  let info;
+  try {
+    info = await callController(options, "getApiInfo", {});
+  } catch (error2) {
+    const detail = error2 instanceof Error ? error2.message : String(error2);
+    if (/unimplemented|no getApiInfo method|12 UNIMPLEMENTED/i.test(detail)) return;
+    throw error2;
+  }
+  const advertised = new Set((info.features ?? []).map((feature) => feature.id).filter((id) => Boolean(id)));
+  for (const id of required4) {
+    if (!advertised.has(id)) {
+      throw new InputError(`controller does not advertise feature ${id}`);
+    }
+  }
+}
 async function callNode(address, options, method, request) {
   return callApi("node-admin", address, options, method, request);
 }
@@ -73419,6 +73537,9 @@ function callService(Ctor, address, conn, method, request) {
   const deadline = new Date(Date.now() + conn.timeoutMs);
   const metadata = new grpc.Metadata();
   if (conn.authorization) metadata.set("authorization", conn.authorization);
+  metadata.set("kcore-client-name", "mcp");
+  metadata.set("kcore-client-version", "0.9.1");
+  metadata.set("kcore-api-generation", "1");
   return new Promise((resolve, reject) => {
     fn.call(client, request, metadata, { deadline }, (error2, response) => {
       client.close();
@@ -73749,6 +73870,8 @@ function buildApply(kind, spec) {
       ];
     case "node":
       return [{ target: "controller", method: "applyNodeSpec", request: nodeSpecRequest(spec) }];
+    case "nix-config":
+      return [{ target: "controller", method: "applyNixConfigSpec", request: { ...nixConfigRequest(spec), secrets: [] } }];
     case "volume":
       return [{ target: "controller", method: "createVolume", request: volumeRequest(spec) }];
     case "volume-snapshot":
@@ -73769,6 +73892,8 @@ function buildApply(kind, spec) {
       return [{ target: "controller", method: "createIngressRoute", request: ingressRequest(spec) }];
     case "waf-policy":
       return [{ target: "controller", method: "createWafPolicy", request: ingressRequest(spec) }];
+    case "mail-server":
+      return [{ target: "controller", method: "createMailServer", request: mailServerRequest(spec) }];
     case "object-store":
       return [{ target: "controller", method: "createObjectStore", request: { objectStore: objectStoreMessage(spec) } }];
     case "cluster-update":
@@ -73808,6 +73933,8 @@ function buildRead(kind, name) {
       return named ? { target: "controller", method: "getOperator", request: { name: named } } : { target: "controller", method: "listOperators", request: {} };
     case "node":
       return named ? { target: "controller", method: "getNode", request: { nodeId: named } } : { target: "controller", method: "listNodes", request: {} };
+    case "nix-config":
+      return named ? { target: "controller", method: "getNixConfigSpec", request: { name: named } } : { target: "controller", method: "listNixConfigSpecs", request: {} };
     case "object-user":
       throw new InputError("object users are not stored for readback; the secret is shown once at creation");
     case "volume":
@@ -73830,6 +73957,8 @@ function buildRead(kind, name) {
       return named ? { target: "controller", method: "getIngressRoute", request: { name: named } } : { target: "controller", method: "listIngressRoutes", request: { gateway: "" } };
     case "waf-policy":
       return named ? { target: "controller", method: "getWafPolicy", request: { name: named } } : { target: "controller", method: "listWafPolicies", request: {} };
+    case "mail-server":
+      return named ? { target: "controller", method: "getMailServer", request: { name: named } } : { target: "controller", method: "listMailServers", request: {} };
     case "object-store":
       return named ? { target: "controller", method: "getObjectStore", request: { name: named } } : { target: "controller", method: "listObjectStores", request: {} };
     case "cluster-update":
@@ -73874,6 +74003,8 @@ function buildDelete(kind, name) {
       return { target: "controller", method: "deleteOperator", request: { name: id } };
     case "node":
       return { target: "controller", method: "deleteNode", request: { nodeId: id } };
+    case "nix-config":
+      return { target: "controller", method: "deleteNixConfigSpec", request: { name: id } };
     case "object-user":
       throw new InputError("deleting an object user needs its store; use the delete-object-user operation");
     case "volume":
@@ -73896,6 +74027,8 @@ function buildDelete(kind, name) {
       return { target: "controller", method: "deleteIngressRoute", request: { name: id } };
     case "waf-policy":
       return { target: "controller", method: "deleteWafPolicy", request: { name: id } };
+    case "mail-server":
+      return { target: "controller", method: "deleteMailServer", request: { name: id } };
     case "object-store":
       return { target: "controller", method: "deleteObjectStore", request: { name: id } };
     case "slurm-cluster":
@@ -73924,6 +74057,14 @@ function buildPlanCall(kind, spec, name) {
       }
     };
   }
+  if (kind.id === "mail-server") {
+    const request = mailServerRequest(spec);
+    return {
+      target: "controller",
+      method: "planMail",
+      request: { name: request.name, specJson: request.specJson }
+    };
+  }
   if (kind.id === "disk-layout") {
     return { target: "controller", method: "classifyDiskLayout", request: { diskLayout: diskLayoutMessage(spec) } };
   }
@@ -73947,6 +74088,9 @@ function buildPlanCall(kind, spec, name) {
   }
   if (kind.id === "node") {
     return { target: "controller", method: "planNodeSpec", request: nodeSpecRequest(spec, name) };
+  }
+  if (kind.id === "nix-config") {
+    return { target: "controller", method: "planNixConfigSpec", request: nixConfigRequest(spec, name) };
   }
   return buildRead(kind, name ?? (typeof spec.name === "string" ? spec.name : void 0));
 }
@@ -74318,6 +74462,29 @@ function nodeSpecRequest(spec, name) {
     specJson: JSON.stringify(sortKeysDeep(body))
   };
 }
+function nixConfigRequest(spec, name) {
+  const rawName = name ?? opt(spec, "name");
+  if (!rawName) throw new InputError("name is required for kind: NixConfig");
+  if (spec.secrets !== void 0) refuseNixConfigSecretContent();
+  if (spec.secretFiles !== void 0) {
+    if (!Array.isArray(spec.secretFiles) || spec.secretFiles.some((file) => typeof file !== "string")) {
+      refuseNixConfigSecretContent();
+    }
+  }
+  const { name: _name, kind: _kind, secrets: _secrets, ...body } = spec;
+  void _name;
+  void _kind;
+  void _secrets;
+  return {
+    name: assertName(rawName, "name"),
+    specJson: JSON.stringify(sortKeysDeep(body))
+  };
+}
+function refuseNixConfigSecretContent() {
+  throw new InputError(
+    "NixConfig secret file content cannot pass through MCP. Use kctl to apply NixConfig secret files."
+  );
+}
 function vmRequest(spec) {
   const name = assertName(required3(spec, "name", "VM name"), "VM name");
   const network = assertName(required3(spec, "network", "network"), "network");
@@ -74555,7 +74722,8 @@ function securityGroupCalls(spec) {
         securityGroup: {
           name,
           description: opt(spec, "description") ?? "",
-          rules: rules(spec.rules)
+          rules: rules(spec.rules),
+          chains: chains(spec.chains)
         }
       }
     }
@@ -74564,20 +74732,36 @@ function securityGroupCalls(spec) {
     for (const attachment of spec.attachments) {
       if (!attachment || typeof attachment !== "object") continue;
       const row = attachment;
-      const kind = String(row.kind ?? row.targetKind ?? "");
+      const kind = String(row.kind ?? row.targetKind ?? "").toLowerCase();
+      const targetKind = kind === "network" ? "SECURITY_GROUP_TARGET_KIND_NETWORK" : kind === "node" ? "SECURITY_GROUP_TARGET_KIND_NODE" : "SECURITY_GROUP_TARGET_KIND_VM";
       calls.push({
         target: "controller",
         method: "attachSecurityGroup",
         request: {
           securityGroup: name,
-          targetKind: kind === "network" ? "SECURITY_GROUP_TARGET_KIND_NETWORK" : "SECURITY_GROUP_TARGET_KIND_VM",
+          targetKind,
           targetId: assertArg(String(row.target ?? row.targetId ?? ""), "attachment target"),
-          targetNode: typeof row.node === "string" ? row.node : ""
+          targetNode: typeof row.node === "string" ? row.node : "",
+          interface: typeof row.interface === "string" ? row.interface : "",
+          allowLockout: boolish(row.allowLockout)
         }
       });
     }
   }
   return calls;
+}
+function chains(value) {
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => {
+    if (!item || typeof item !== "object") throw new InputError("a security group chain must be an object");
+    const row = item;
+    return {
+      name: String(row.name ?? ""),
+      hook: String(row.hook ?? ""),
+      policy: String(row.policy ?? ""),
+      priority: Number(row.priority ?? 0)
+    };
+  });
 }
 function rules(value) {
   const items = Array.isArray(value) ? value : typeof value === "string" ? [value] : [];
@@ -74596,7 +74780,12 @@ function rules(value) {
       targetPort: Number(row.targetPort ?? 0),
       sourceCidr: String(row.sourceCidr ?? ""),
       targetVm: String(row.targetVm ?? ""),
-      enableDnat: boolish(row.enableDnat)
+      enableDnat: boolish(row.enableDnat),
+      chain: String(row.chain ?? ""),
+      action: String(row.action ?? ""),
+      jump: String(row.jump ?? ""),
+      iif: String(row.iif ?? ""),
+      hostPortEnd: Number(row.hostPortEnd ?? 0)
     };
   });
 }
@@ -74726,6 +74915,24 @@ function ingressRequest(spec) {
   void _name;
   void _kind;
   return { name, specJson: JSON.stringify(rest) };
+}
+function mailServerRequest(spec) {
+  const name = assertName(required3(spec, "name", "name"), "name");
+  const {
+    name: _name,
+    kind: _kind,
+    adminSecret: adminSecretRaw,
+    adminSecretFile: _file2,
+    ...rest
+  } = spec;
+  void _name;
+  void _kind;
+  void _file2;
+  let adminSecret = new Uint8Array();
+  if (typeof adminSecretRaw === "string" && adminSecretRaw.length > 0) {
+    adminSecret = new TextEncoder().encode(adminSecretRaw);
+  }
+  return { name, specJson: JSON.stringify(rest), adminSecret };
 }
 function filesystemMessage(spec) {
   return {
@@ -75579,6 +75786,7 @@ function createServer() {
           return text({ applied: true, plan: local, ...created });
         }
         const options = dial(input.connection, prepared.desired.spec);
+        await requireAdvertisedFeatures(options, ["core"]);
         const responses = [];
         for (const planned of buildApply(prepared.desired.kind, prepared.desired.spec)) {
           const call2 = await resolveUpsert(planned, options);

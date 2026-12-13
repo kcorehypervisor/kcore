@@ -27,6 +27,8 @@ struct SecurityGroupSpec {
     #[serde(default)]
     rules: Vec<SecurityGroupRuleManifest>,
     #[serde(default)]
+    chains: Vec<SecurityGroupChainManifest>,
+    #[serde(default)]
     attachments: Vec<SecurityGroupAttachmentManifest>,
 }
 
@@ -35,7 +37,9 @@ struct SecurityGroupSpec {
 struct SecurityGroupRuleManifest {
     #[serde(default)]
     id: String,
+    #[serde(default = "default_protocol")]
     protocol: String,
+    #[serde(default)]
     host_port: i32,
     #[serde(default)]
     target_port: i32,
@@ -45,6 +49,32 @@ struct SecurityGroupRuleManifest {
     target_vm: String,
     #[serde(default)]
     enable_dnat: bool,
+    #[serde(default)]
+    chain: String,
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    jump: String,
+    #[serde(default)]
+    iif: String,
+    #[serde(default)]
+    host_port_end: i32,
+}
+
+fn default_protocol() -> String {
+    "tcp".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SecurityGroupChainManifest {
+    name: String,
+    #[serde(default)]
+    hook: String,
+    #[serde(default)]
+    policy: String,
+    #[serde(default)]
+    priority: i32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,6 +84,10 @@ struct SecurityGroupAttachmentManifest {
     target: String,
     #[serde(default)]
     node: String,
+    #[serde(default)]
+    interface: String,
+    #[serde(default)]
+    allow_lockout: bool,
 }
 
 pub async fn create_from_file(info: &ConnectionInfo, file: &str) -> Result<()> {
@@ -150,21 +184,51 @@ pub async fn get(info: &ConnectionInfo, name: &str) -> Result<()> {
     let sg = resp.security_group.context("security group not found")?;
     println!("Name:        {}", sg.name);
     println!("Description: {}", sg.description);
+    println!("Chains:");
+    if sg.chains.is_empty() {
+        println!("  (none)");
+    } else {
+        for c in &sg.chains {
+            println!(
+                "  - {} hook={} policy={} priority={}",
+                c.name, c.hook, c.policy, c.priority
+            );
+        }
+    }
     println!("Rules:");
     if sg.rules.is_empty() {
         println!("  (none)");
     } else {
         for r in sg.rules {
+            let ports = if r.host_port_end > 0 && r.host_port_end != r.host_port {
+                format!("{}-{}", r.host_port, r.host_port_end)
+            } else {
+                r.host_port.to_string()
+            };
             println!(
-                "  - {} {}:{} -> {}{}{}",
+                "  - {} {}:{} action={}{}{}{}{}",
                 r.protocol,
                 if r.source_cidr.is_empty() {
                     "0.0.0.0/0"
                 } else {
                     &r.source_cidr
                 },
-                r.host_port,
-                r.target_port,
+                ports,
+                if r.action.is_empty() {
+                    "accept"
+                } else {
+                    &r.action
+                },
+                if r.chain.is_empty() {
+                    String::new()
+                } else {
+                    format!(" chain={}", r.chain)
+                },
+                if r.jump.is_empty() {
+                    String::new()
+                } else {
+                    format!(" jump={}", r.jump)
+                },
                 if r.enable_dnat { " dnat" } else { "" },
                 if r.target_vm.is_empty() {
                     String::new()
@@ -187,6 +251,18 @@ pub async fn get(info: &ConnectionInfo, name: &str) -> Result<()> {
                 }
                 controller_proto::SecurityGroupTargetKind::Network => {
                     println!("  - network: {} (node: {})", a.target_id, a.target_node);
+                }
+                controller_proto::SecurityGroupTargetKind::Node => {
+                    println!(
+                        "  - node: {} (interface: {}, allow_lockout: {})",
+                        a.target_id,
+                        if a.interface.is_empty() {
+                            "br0"
+                        } else {
+                            &a.interface
+                        },
+                        a.allow_lockout
+                    );
                 }
                 controller_proto::SecurityGroupTargetKind::Unspecified => {
                     println!("  - unknown: {}", a.target_id);
@@ -214,6 +290,8 @@ pub async fn attach(
     kind: &str,
     target: &str,
     target_node: Option<&str>,
+    interface: Option<&str>,
+    allow_lockout: bool,
 ) -> Result<()> {
     let mut client = client::controller_client(info).await?;
     client
@@ -222,6 +300,8 @@ pub async fn attach(
             target_kind: target_kind(kind)? as i32,
             target_id: target.to_string(),
             target_node: target_node.unwrap_or_default().to_string(),
+            interface: interface.unwrap_or_default().to_string(),
+            allow_lockout,
         })
         .await?;
     println!("Attached security group '{name}' to {kind} '{target}'");
@@ -282,6 +362,22 @@ async fn create_from_manifest(
             source_cidr: r.source_cidr.clone(),
             target_vm: r.target_vm.clone(),
             enable_dnat: r.enable_dnat,
+            chain: r.chain.clone(),
+            action: r.action.clone(),
+            jump: r.jump.clone(),
+            iif: r.iif.clone(),
+            host_port_end: r.host_port_end,
+        })
+        .collect();
+    let chains = manifest
+        .spec
+        .chains
+        .iter()
+        .map(|c| controller_proto::SecurityGroupChain {
+            name: c.name.clone(),
+            hook: c.hook.clone(),
+            policy: c.policy.clone(),
+            priority: c.priority,
         })
         .collect();
     let resp = client
@@ -291,6 +387,7 @@ async fn create_from_manifest(
                 description: manifest.spec.description.clone(),
                 rules,
                 created_at: None,
+                chains,
             }),
         })
         .await?
@@ -312,7 +409,13 @@ async fn apply_manifest_attachments(
         .into_inner()
         .attachments;
 
-    let desired: Vec<(controller_proto::SecurityGroupTargetKind, String, String)> = manifest
+    let desired: Vec<(
+        controller_proto::SecurityGroupTargetKind,
+        String,
+        String,
+        String,
+        bool,
+    )> = manifest
         .spec
         .attachments
         .iter()
@@ -321,19 +424,23 @@ async fn apply_manifest_attachments(
                 target_kind(&a.kind)?,
                 a.target.trim().to_string(),
                 a.node.trim().to_string(),
+                a.interface.trim().to_string(),
+                a.allow_lockout,
             ))
         })
         .collect::<Result<Vec<_>>>()?;
 
     let mut changes = AttachmentChanges::default();
 
-    for (kind, target, node) in &desired {
+    for (kind, target, node, interface, allow_lockout) in &desired {
         let already_attached = current.iter().any(|att| {
             controller_proto::SecurityGroupTargetKind::try_from(att.target_kind)
                 .map(|k| k == *kind)
                 .unwrap_or(false)
                 && att.target_id == *target
                 && att.target_node == *node
+                && att.interface == *interface
+                && att.allow_lockout == *allow_lockout
         });
         client
             .attach_security_group(controller_proto::AttachSecurityGroupRequest {
@@ -341,6 +448,8 @@ async fn apply_manifest_attachments(
                 target_kind: *kind as i32,
                 target_id: target.clone(),
                 target_node: node.clone(),
+                interface: interface.clone(),
+                allow_lockout: *allow_lockout,
             })
             .await?;
         if !already_attached {
@@ -352,9 +461,13 @@ async fn apply_manifest_attachments(
         for att in current {
             let kind = controller_proto::SecurityGroupTargetKind::try_from(att.target_kind)
                 .unwrap_or(controller_proto::SecurityGroupTargetKind::Unspecified);
-            let exists = desired
-                .iter()
-                .any(|(k, t, n)| *k == kind && *t == att.target_id && *n == att.target_node);
+            let exists = desired.iter().any(|(k, t, n, iface, lock)| {
+                *k == kind
+                    && *t == att.target_id
+                    && *n == att.target_node
+                    && *iface == att.interface
+                    && *lock == att.allow_lockout
+            });
             if !exists {
                 client
                     .detach_security_group(controller_proto::DetachSecurityGroupRequest {
@@ -376,6 +489,7 @@ fn target_kind(kind: &str) -> Result<controller_proto::SecurityGroupTargetKind> 
     match kind.trim().to_ascii_lowercase().as_str() {
         "vm" => Ok(controller_proto::SecurityGroupTargetKind::Vm),
         "network" => Ok(controller_proto::SecurityGroupTargetKind::Network),
-        _ => bail!("attachment kind must be vm or network"),
+        "node" => Ok(controller_proto::SecurityGroupTargetKind::Node),
+        _ => bail!("attachment kind must be vm, network, or node"),
     }
 }

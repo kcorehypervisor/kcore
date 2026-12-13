@@ -127,7 +127,7 @@ export const KINDS: ResourceKind[] = [
     yamlKind: "SecurityGroup",
     title: "Security group",
     summary: "Firewall rules and attachments. Re-applying reconciles the attachment set.",
-    mutable: ["description", "rules", "attachments"],
+    mutable: ["description", "rules", "chains", "attachments"],
     immutable: ["name"],
   },
   {

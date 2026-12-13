@@ -2,7 +2,7 @@
 
 use kcore_api::{
     parse_deprecations_toml, ApiInfoBuilder, ProductVersion, API_GENERATION, API_VERSION_V1,
-    FEATURE_CORE, FEATURE_MAIL, FEATURE_NIX_CONFIG,
+    FEATURE_CORE, FEATURE_HOST_FIREWALL, FEATURE_MAIL, FEATURE_NIX_CONFIG,
 };
 
 use crate::api_proto;
@@ -72,6 +72,11 @@ pub fn build_api_info() -> api_proto::ApiInfo {
                 since: "0.9.2".to_string(),
                 stability: "stable".to_string(),
             },
+            api_proto::ApiFeature {
+                id: FEATURE_HOST_FIREWALL.to_string(),
+                since: "0.9.2".to_string(),
+                stability: "stable".to_string(),
+            },
         ],
         deprecations: builder
             .deprecations
@@ -102,6 +107,7 @@ mod tests {
         assert_eq!(info.features[0].id, FEATURE_CORE);
         assert!(info.features.iter().any(|f| f.id == FEATURE_MAIL));
         assert!(info.features.iter().any(|f| f.id == FEATURE_NIX_CONFIG));
+        assert!(info.features.iter().any(|f| f.id == FEATURE_HOST_FIREWALL));
         assert!(info.kinds.iter().any(|k| k.kind == "VM"));
         assert!(info.kinds.iter().any(|k| k.kind == "MailServer"));
         assert!(info.kinds.iter().any(|k| k.kind == "NixConfig"));
