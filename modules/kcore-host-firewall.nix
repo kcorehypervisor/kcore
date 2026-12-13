@@ -71,9 +71,8 @@ let
     if actionOk && protoOk && rule.hostPort > 0 then
       lib.genList (i: {
         inherit iface;
-        protocol = rule.protocol;
+        inherit (rule) protocol chain;
         port = rule.hostPort + i;
-        chain = rule.chain;
       }) (end - rule.hostPort + 1)
     else
       [ ];
