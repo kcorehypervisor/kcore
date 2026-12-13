@@ -1,5 +1,7 @@
 # Plan: Ceph cluster detail dashboard
 
+`stripe_unit` and Ceph pool flags are not shown here because they are not fields the controller sets. See [ceph.md](./ceph.md#pool-tuning-that-is-not-in-the-manifest) and [#145](https://github.com/kcorehypervisor/kcore/issues/145).
+
 Goal: clicking a Ceph cluster on the dashboard **Ceph** page opens a detail view
 that surfaces as much operator-useful data as the controller already has (parity
 with `kctl describe ceph-cluster`), plus capacity statistics and device-class

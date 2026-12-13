@@ -31,6 +31,8 @@ spec:
     nearfullRatioBp: 8500
   # kcore-vms (RBD for VM disks) is always ensured. List it to tune it, and add
   # more pools here.
+  # stripe_unit and pool flags such as allow_ec_optimizations are not fields.
+  # docs/ceph.md#pool-tuning-that-is-not-in-the-manifest and issue #145.
   pools:
     - name: kcore-vms
       application: rbd

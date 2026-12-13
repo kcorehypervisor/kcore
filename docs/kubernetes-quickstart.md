@@ -1,14 +1,15 @@
 # Kubernetes on kcore - Quick Start
 
-**Status:** Implementation in progress  
-**Full plan:** See [kubernetes-ha-calico-implementation.md](./kubernetes-ha-calico-implementation.md)
+**CNI:** Cilium only. `modules/kcore-kubernetes.nix` fails the build when `cni` is anything else. Use [`examples/kubernetes/prod.yaml`](../examples/kubernetes/prod.yaml). The Calico YAML and `calico-system` commands later in this file are the old design. Do not apply them.
+
+**What the commands below do:** `kctl kubernetes plan` / `apply`, scale, dual-CA rotation (`rotate-ca`), and in-place upgrade by changing `spec.version`. Feature state is summarized in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What This Provides
 
-- **Production-ready Kubernetes** running directly on kcoreOS bare metal
-- **High Availability:** 3 control plane nodes with stacked etcd
-- **Calico CNI** with VXLAN encapsulation and NetworkPolicy support
-- **Fully automated:** Zero manual steps after YAML declaration
+- Kubernetes on kcoreOS nodes, declared as `kind: KubernetesCluster`
+- High availability: control plane nodes with stacked etcd and a keepalived VIP, as in the example
+- Cilium (`cni: cilium`), native routing or tunnel, installed by the node module
+- Apply, scale, CA rotation, and version upgrade through `kctl kubernetes`
 
 ## Architecture
 
@@ -46,7 +47,7 @@
     └────────┘          └────────┘          └────────┘
 
 ┌─────────────────────────────────────────────────────────────────┐
-│           Pod Network (10.244.0.0/16 - Calico VXLAN)            │
+│           Pod Network (10.244.0.0/16 - Cilium)                  │
 │                   Service CIDR (10.96.0.0/12)                   │
 └─────────────────────────────────────────────────────────────────┘
 ```
@@ -57,70 +58,40 @@
 |---------|------|---------|
 | Management | 192.168.40.0/24 | kcore control, Kubernetes API |
 | Ceph | 192.168.47.0/24 | Existing, untouched |
-| Pods | 10.244.0.0/16 | Calico overlay (VXLAN) |
+| Pods | 10.244.0.0/16 | Pod CIDR. Routing is Cilium, not Calico. |
 | Services | 10.96.0.0/12 | ClusterIP range |
 | API VIP | 192.168.40.200 | Highly available API endpoint |
 
 ## Example Cluster Declaration
 
-Create `lab-cluster.yaml`:
+Start from [`examples/kubernetes/prod.yaml`](../examples/kubernetes/prod.yaml). The block that used to sit here set `cni: calico` and `calicoConfig`. The module rejects that. A minimal spec:
 
 ```yaml
 kind: KubernetesCluster
 metadata:
   name: lab-ha
-  generation: 1
 spec:
   clusterCidr: 10.244.0.0/16
   serviceCidr: 10.96.0.0/12
   clusterDns: 10.96.0.10
   apiServerEndpoint: 192.168.40.200:6443
-  cni: calico
-  
-  calicoConfig:
-    mode: vxlan
-    mtu: 1450
-    ipipMode: Never
-    vxlanMode: Always
-    natOutgoing: true
-  
-  controlPlane:
-    nodes:
-      - nodeId: node-105
-        advertiseAddress: 192.168.40.105
-        iface: enp6s0
-        initialCluster: true
-      
-      - nodeId: node-107
-        advertiseAddress: 192.168.40.107
-        iface: enp6s0
-        joinExisting: true
-      
-      - nodeId: node-119
-        advertiseAddress: 192.168.40.119
-        iface: enp6s0
-        joinExisting: true
-  
-  workers:
-    nodes:
-      - nodeId: node-103
-        advertiseAddress: 192.168.40.103
-        iface: enp6s0
-      
-      - nodeId: worker-2
-        advertiseAddress: 192.168.40.104
-        iface: enp6s0
-      
-      - nodeId: worker-3
-        advertiseAddress: 192.168.40.106
-        iface: enp6s0
-  
+  cni: cilium
+  cilium:
+    mode: native-routing
+    mtu: 1500
+    tunnel: disabled
+  controlPlaneNodes:
+    - nodeId: node-105
+      advertiseAddress: 192.168.40.105
+      iface: enp6s0
+      initialCluster: true
   highAvailability:
     enabled: true
     vipAddress: 192.168.40.200
     vipInterface: enp6s0
-    method: keepalived
 ```
+
+Where this page still says Calico, or `controlPlane.nodes`, the example file and `modules/kcore-kubernetes.nix` win.
 
 ## Operator Workflow
 
@@ -176,7 +147,7 @@ kctl kubernetes apply -f lab-cluster.yaml
 3. Join node-107 and node-119 to control plane (add to etcd cluster)
 4. Wait for etcd quorum (3/3 members)
 5. Join all 3 workers
-6. Install Calico via systemd service
+6. Install Cilium (the node module runs `cilium install`)
 7. Wait for all nodes Ready
 
 **Duration:** ~10-15 minutes (includes image pulls)
@@ -272,10 +243,11 @@ kctl update cluster apply -f cluster-update.yaml
 
 ### Update Cluster (e.g., Change MTU)
 
-Edit `lab-cluster.yaml`:
+Edit the manifest. The field the module reads is Cilium's MTU:
+
 ```yaml
-  calicoConfig:
-    mtu: 1400  # Changed from 1450
+  cilium:
+    mtu: 1400
 ```
 
 Then:
@@ -348,8 +320,8 @@ ssh node-105 'journalctl -u etcd -f'
 # kubelet logs
 ssh node-103 'journalctl -u kubelet -f'
 
-# Calico logs
-ssh node-105 'kubectl logs -n calico-system -l k8s-app=calico-node'
+# Cilium
+ssh node-105 'kubectl -n kube-system logs ds/cilium'
 ```
 
 ### Check etcd Health
@@ -366,13 +338,12 @@ etcdctl --endpoints=https://192.168.40.105:2379 \
 # Should show 3 members
 ```
 
-### Check Calico Status
+### Check Cilium
 
 ```bash
 ssh node-105
-kubectl get pods -n calico-system
-kubectl get installation default -o yaml
-kubectl get ippools -o yaml
+kubectl -n kube-system get ds/cilium
+kubectl -n kube-system get pods -l k8s-app=cilium
 ```
 
 ### Port Not Free
@@ -399,8 +370,8 @@ ssh node-105 'sudo ss -tulpn | grep 6443'
 # Kubelet status
 ssh <node> 'systemctl status kubelet'
 
-# Calico node running?
-kubectl get pods -n calico-system -o wide | grep <node>
+# Cilium running on this node?
+kubectl -n kube-system get pods -l k8s-app=cilium -o wide | grep <node>
 
 # CNI config present?
 ssh <node> 'ls -la /etc/cni/net.d/'
@@ -452,7 +423,7 @@ Before running `kctl kubernetes apply`:
 
 - **PKI:** NixOS easyCerts generates CA and certificates on bootstrap node
 - **Service Accounts:** Kubernetes RBAC enabled by default
-- **NetworkPolicy:** Calico enforces policies (start with deny-all for sensitive namespaces)
+- **NetworkPolicy:** Cilium is the CNI that enforces policies
 - **API Access:** Only accessible on management network (192.168.40.0/24)
 - **Pod Security:** Consider Pod Security Standards (restricted/baseline/privileged)
 

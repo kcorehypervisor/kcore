@@ -1,6 +1,10 @@
 # Kubernetes on kcore - Documentation
 
-This directory contains the complete implementation plan for running Kubernetes directly on kcoreOS bare-metal nodes.
+The CNI that the module installs is **Cilium**. `modules/kcore-kubernetes.nix` rejects any other value. The manifest that matches the code is [`examples/kubernetes/prod.yaml`](../examples/kubernetes/prod.yaml) (`cni: cilium`). Dual-CA rotation and in-place upgrades are in [kubernetes-quickstart.md](./kubernetes-quickstart.md) and [CHANGELOG.md](../CHANGELOG.md).
+
+The phase checklist and the Calico sections further down are the earlier design plan. Unchecked boxes are not the feature list. Copying `cni: calico` fails the module assertion.
+
+This directory also indexes the other design notes.
 
 ## 📋 Quick Navigation
 
@@ -32,7 +36,7 @@ This directory contains the complete implementation plan for running Kubernetes 
 **Production-ready Kubernetes on kcoreOS with:**
 - ✅ 3 control plane nodes (stacked etcd)
 - ✅ 3+ worker nodes
-- ✅ Calico CNI (VXLAN mode, NetworkPolicy support)
+- ✅ Cilium CNI (the only value `modules/kcore-kubernetes.nix` accepts)
 - ✅ High Availability (VIP with keepalived)
 - ✅ Full gRPC automation (zero manual steps)
 - ✅ Scaling support (add/remove nodes)
@@ -222,9 +226,7 @@ Stops all Kubernetes services and removes cluster record.
 - [ ] Phase 10: Validation & testing (failover, scaling, load tests)
 - [ ] Phase 11: Documentation & operator training
 
-**Current:** Design ✅ | **Next:** Phase 1 (Foundation)
-
-**Execution:** Agent-driven phases, no calendar time estimates. See [IMPLEMENTATION_ROADMAP.md](./IMPLEMENTATION_ROADMAP.md).
+The boxes above are the old phase plan. They are not a status page. Cilium, `kctl kubernetes apply`, dual-CA rotation, and `spec.version` upgrades are what the tree contains now. See [CHANGELOG.md](../CHANGELOG.md).
 
 ## 📚 Document Descriptions
 
@@ -398,7 +400,7 @@ See [kubernetes-quickstart.md](./kubernetes-quickstart.md) for more.
 - [ ] Logging (Loki)
 - [ ] Cert-manager
 - [ ] Calico BGP mode
-- [ ] Cilium alternative CNI
+- [x] Cilium is the CNI the module installs. Calico is not a supported alternative.
 - [ ] GPU scheduling via device plugin
 - [ ] Multi-cluster federation
 
@@ -423,6 +425,4 @@ See [kubernetes-ha-calico-implementation.md](./kubernetes-ha-calico-implementati
 
 ---
 
-**Last Updated:** 2026-10-11  
-**Status:** Design phase complete, implementation pending  
-**Next Step:** Begin Week 1 (Proto & Module)
+**Status:** Cilium is the CNI the module installs. The phase list above is historical. Operator entry point: [kubernetes-quickstart.md](./kubernetes-quickstart.md) and [`examples/kubernetes/prod.yaml`](../examples/kubernetes/prod.yaml).

@@ -1,5 +1,7 @@
 # CephFS and RGW on kcore
 
+`stripe_unit` and pool flags such as `allow_ec_optimizations` are not fields on these resources. See [ceph.md](./ceph.md#pool-tuning-that-is-not-in-the-manifest).
+
 kcore puts shared file and object storage on the same Ceph cluster as the RBD
 VM disks, through two controller resources:
 
