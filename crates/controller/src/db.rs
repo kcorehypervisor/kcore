@@ -360,12 +360,34 @@ pub struct SecurityGroupRuleRow {
     pub source_cidr: String,
     pub target_vm: String,
     pub enable_dnat: bool,
+    pub chain: String,
+    pub action: String,
+    pub jump: String,
+    pub iif: String,
+    pub host_port_end: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct SecurityGroupChainRow {
+    pub security_group: String,
+    pub name: String,
+    pub hook: String,
+    pub policy: String,
+    pub priority: i32,
 }
 
 #[derive(Debug, Clone)]
 pub struct SecurityGroupVmAttachmentRow {
     pub security_group: String,
     pub vm_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SecurityGroupNodeAttachmentRow {
+    pub security_group: String,
+    pub node_id: String,
+    pub interface: String,
+    pub allow_lockout: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1066,7 +1088,7 @@ fn insert_outbox_on(
 }
 
 /// Schema version written by [`Database::migrate`].
-pub const SCHEMA_VERSION: i32 = 87;
+pub const SCHEMA_VERSION: i32 = 88;
 
 /// Oldest schema a previous controller binary can still open after this release.
 /// Versions 57 and 59 only add `node_host_status`. Version 58 is unused so a
@@ -2986,6 +3008,56 @@ impl Database {
                 "volumes",
                 "rbd_namespace",
                 "TEXT NOT NULL DEFAULT ''",
+            )?;
+        }
+
+        if version < 88 {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS security_group_chains (
+                    security_group TEXT NOT NULL REFERENCES security_groups(name) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    hook TEXT NOT NULL DEFAULT '',
+                    policy TEXT NOT NULL DEFAULT 'return',
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (security_group, name)
+                );
+                CREATE TABLE IF NOT EXISTS security_group_node_attachments (
+                    security_group TEXT NOT NULL REFERENCES security_groups(name) ON DELETE CASCADE,
+                    node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                    interface TEXT NOT NULL DEFAULT '',
+                    allow_lockout INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (security_group, node_id)
+                );",
+            )?;
+            add_column_if_missing(
+                &conn,
+                "security_group_rules",
+                "chain",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            add_column_if_missing(
+                &conn,
+                "security_group_rules",
+                "action",
+                "TEXT NOT NULL DEFAULT 'accept'",
+            )?;
+            add_column_if_missing(
+                &conn,
+                "security_group_rules",
+                "jump",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            add_column_if_missing(
+                &conn,
+                "security_group_rules",
+                "iif",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            add_column_if_missing(
+                &conn,
+                "security_group_rules",
+                "host_port_end",
+                "INTEGER NOT NULL DEFAULT 0",
             )?;
         }
 
@@ -7690,9 +7762,16 @@ impl Database {
             params![security_group],
         )?;
         for rule in rules {
+            let action = if rule.action.trim().is_empty() {
+                "accept"
+            } else {
+                rule.action.trim()
+            };
             tx.execute(
-                "INSERT INTO security_group_rules (id, security_group, protocol, host_port, target_port, source_cidr, target_vm, enable_dnat)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO security_group_rules (
+                    id, security_group, protocol, host_port, target_port, source_cidr, target_vm,
+                    enable_dnat, chain, action, jump, iif, host_port_end
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     rule.id,
                     security_group,
@@ -7701,7 +7780,12 @@ impl Database {
                     rule.target_port,
                     rule.source_cidr,
                     rule.target_vm,
-                    rule.enable_dnat as i32
+                    rule.enable_dnat as i32,
+                    rule.chain,
+                    action,
+                    rule.jump,
+                    rule.iif,
+                    rule.host_port_end
                 ],
             )?;
         }
@@ -7715,7 +7799,8 @@ impl Database {
     ) -> Result<Vec<SecurityGroupRuleRow>, rusqlite::Error> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id, security_group, protocol, host_port, target_port, source_cidr, target_vm, enable_dnat
+            "SELECT id, security_group, protocol, host_port, target_port, source_cidr, target_vm,
+                    enable_dnat, chain, action, jump, iif, host_port_end
              FROM security_group_rules
              WHERE security_group = ?1
              ORDER BY id ASC",
@@ -7730,6 +7815,143 @@ impl Database {
                 source_cidr: row.get(5)?,
                 target_vm: row.get(6)?,
                 enable_dnat: row.get::<_, i32>(7)? != 0,
+                chain: row.get(8)?,
+                action: row.get(9)?,
+                jump: row.get(10)?,
+                iif: row.get(11)?,
+                host_port_end: row.get(12)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn replace_security_group_chains(
+        &self,
+        security_group: &str,
+        chains: &[SecurityGroupChainRow],
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM security_group_chains WHERE security_group = ?1",
+            params![security_group],
+        )?;
+        for chain in chains {
+            let policy = if chain.policy.trim().is_empty() {
+                "return"
+            } else {
+                chain.policy.trim()
+            };
+            tx.execute(
+                "INSERT INTO security_group_chains (security_group, name, hook, policy, priority)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    security_group,
+                    chain.name,
+                    chain.hook,
+                    policy,
+                    chain.priority
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_security_group_chains(
+        &self,
+        security_group: &str,
+    ) -> Result<Vec<SecurityGroupChainRow>, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT security_group, name, hook, policy, priority
+             FROM security_group_chains
+             WHERE security_group = ?1
+             ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map(params![security_group], |row| {
+            Ok(SecurityGroupChainRow {
+                security_group: row.get(0)?,
+                name: row.get(1)?,
+                hook: row.get(2)?,
+                policy: row.get(3)?,
+                priority: row.get(4)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn attach_security_group_to_node(
+        &self,
+        security_group: &str,
+        node_id: &str,
+        interface: &str,
+        allow_lockout: bool,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO security_group_node_attachments (security_group, node_id, interface, allow_lockout)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(security_group, node_id) DO UPDATE SET
+                interface = excluded.interface,
+                allow_lockout = excluded.allow_lockout",
+            params![security_group, node_id, interface, allow_lockout as i32],
+        )?;
+        Ok(())
+    }
+
+    pub fn detach_security_group_from_node(
+        &self,
+        security_group: &str,
+        node_id: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let rows = conn.execute(
+            "DELETE FROM security_group_node_attachments WHERE security_group = ?1 AND node_id = ?2",
+            params![security_group, node_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    pub fn list_security_group_node_attachments(
+        &self,
+        security_group: &str,
+    ) -> Result<Vec<SecurityGroupNodeAttachmentRow>, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT security_group, node_id, interface, allow_lockout
+             FROM security_group_node_attachments
+             WHERE security_group = ?1
+             ORDER BY node_id ASC",
+        )?;
+        let rows = stmt.query_map(params![security_group], |row| {
+            Ok(SecurityGroupNodeAttachmentRow {
+                security_group: row.get(0)?,
+                node_id: row.get(1)?,
+                interface: row.get(2)?,
+                allow_lockout: row.get::<_, i32>(3)? != 0,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn list_security_groups_for_node(
+        &self,
+        node_id: &str,
+    ) -> Result<Vec<SecurityGroupNodeAttachmentRow>, rusqlite::Error> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT security_group, node_id, interface, allow_lockout
+             FROM security_group_node_attachments
+             WHERE node_id = ?1
+             ORDER BY security_group ASC",
+        )?;
+        let rows = stmt.query_map(params![node_id], |row| {
+            Ok(SecurityGroupNodeAttachmentRow {
+                security_group: row.get(0)?,
+                node_id: row.get(1)?,
+                interface: row.get(2)?,
+                allow_lockout: row.get::<_, i32>(3)? != 0,
             })
         })?;
         rows.collect()
@@ -11960,6 +12182,11 @@ mod tests {
                 source_cidr: "0.0.0.0/0".to_string(),
                 target_vm: "vm-1".to_string(),
                 enable_dnat: true,
+                chain: String::new(),
+                action: "accept".to_string(),
+                jump: String::new(),
+                iif: String::new(),
+                host_port_end: 0,
             }],
         )
         .expect("insert rule");
@@ -11972,6 +12199,72 @@ mod tests {
         assert_eq!(rules[0].protocol, "tcp");
         assert_eq!(rules[0].host_port, 443);
         assert!(rules[0].enable_dnat);
+        assert_eq!(rules[0].action, "accept");
+    }
+
+    #[test]
+    fn security_group_chains_and_node_attachments_roundtrip() {
+        let db = Database::open(":memory:").expect("db");
+        let node = test_node();
+        db.upsert_node(&node).expect("node");
+        db.upsert_security_group(&SecurityGroupRow {
+            name: "mgmt".to_string(),
+            description: "host mgmt".to_string(),
+            created_at: String::new(),
+        })
+        .expect("insert sg");
+        db.replace_security_group_chains(
+            "mgmt",
+            &[SecurityGroupChainRow {
+                security_group: "mgmt".to_string(),
+                name: "mgmt".to_string(),
+                hook: String::new(),
+                policy: "return".to_string(),
+                priority: 0,
+            }],
+        )
+        .expect("chains");
+        db.replace_security_group_rules(
+            "mgmt",
+            &[SecurityGroupRuleRow {
+                id: "ssh".to_string(),
+                security_group: "mgmt".to_string(),
+                protocol: "tcp".to_string(),
+                host_port: 22,
+                target_port: 22,
+                source_cidr: "192.168.40.0/24".to_string(),
+                target_vm: String::new(),
+                enable_dnat: false,
+                chain: "mgmt".to_string(),
+                action: "accept".to_string(),
+                jump: String::new(),
+                iif: "br0".to_string(),
+                host_port_end: 0,
+            }],
+        )
+        .expect("rules");
+        db.attach_security_group_to_node("mgmt", &node.id, "br0", false)
+            .expect("attach");
+
+        let chains = db.list_security_group_chains("mgmt").expect("chains");
+        assert_eq!(chains.len(), 1);
+        assert_eq!(chains[0].policy, "return");
+        let rules = db.list_security_group_rules("mgmt").expect("rules");
+        assert_eq!(rules[0].chain, "mgmt");
+        assert_eq!(rules[0].iif, "br0");
+        let atts = db
+            .list_security_groups_for_node(&node.id)
+            .expect("node atts");
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0].interface, "br0");
+        assert!(!atts[0].allow_lockout);
+        assert!(db
+            .detach_security_group_from_node("mgmt", &node.id)
+            .expect("detach"));
+        assert!(db
+            .list_security_groups_for_node(&node.id)
+            .expect("empty")
+            .is_empty());
     }
 
     /// Regression: node reassignment used to delete and re-insert the `vms`

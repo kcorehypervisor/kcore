@@ -2789,30 +2789,36 @@ enum SecurityGroupAction {
         /// Security group name
         name: String,
     },
-    /// Attach security group to VM or network
+    /// Attach security group to VM, network, or node
     Attach {
         /// Security group name
         #[arg(long)]
         name: String,
-        /// Target kind: vm|network
+        /// Target kind: vm|network|node
         #[arg(long)]
         kind: String,
-        /// Target id (vm id/name or network name)
+        /// Target id (vm id/name, network name, or node id)
         #[arg(long)]
         target: String,
         /// Target node (required for network attach)
         #[arg(long = "target-node")]
         target_node: Option<String>,
+        /// Interface for node attach (default br0 / gateway)
+        #[arg(long)]
+        interface: Option<String>,
+        /// Permit claiming SSH without an accept on node attach
+        #[arg(long)]
+        allow_lockout: bool,
     },
-    /// Detach security group from VM or network
+    /// Detach security group from VM, network, or node
     Detach {
         /// Security group name
         #[arg(long)]
         name: String,
-        /// Target kind: vm|network
+        /// Target kind: vm|network|node
         #[arg(long)]
         kind: String,
-        /// Target id (vm id/name or network name)
+        /// Target id (vm id/name, network name, or node id)
         #[arg(long)]
         target: String,
         /// Target node (required for network detach)
@@ -5512,6 +5518,8 @@ async fn main() {
                     kind,
                     target,
                     target_node,
+                    interface,
+                    allow_lockout,
                 } => {
                     commands::security_group::attach(
                         &info,
@@ -5519,6 +5527,8 @@ async fn main() {
                         kind,
                         target,
                         target_node.as_deref(),
+                        interface.as_deref(),
+                        *allow_lockout,
                     )
                     .await
                 }

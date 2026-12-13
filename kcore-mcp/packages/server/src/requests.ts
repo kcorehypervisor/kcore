@@ -1030,6 +1030,7 @@ function securityGroupCalls(spec: Record<string, unknown>): RpcCall[] {
           name,
           description: opt(spec, "description") ?? "",
           rules: rules(spec.rules),
+          chains: chains(spec.chains),
         },
       },
     },
@@ -1038,20 +1039,42 @@ function securityGroupCalls(spec: Record<string, unknown>): RpcCall[] {
     for (const attachment of spec.attachments) {
       if (!attachment || typeof attachment !== "object") continue;
       const row = attachment as Record<string, unknown>;
-      const kind = String(row.kind ?? row.targetKind ?? "");
+      const kind = String(row.kind ?? row.targetKind ?? "").toLowerCase();
+      const targetKind =
+        kind === "network"
+          ? "SECURITY_GROUP_TARGET_KIND_NETWORK"
+          : kind === "node"
+            ? "SECURITY_GROUP_TARGET_KIND_NODE"
+            : "SECURITY_GROUP_TARGET_KIND_VM";
       calls.push({
         target: "controller",
         method: "attachSecurityGroup",
         request: {
           securityGroup: name,
-          targetKind: kind === "network" ? "SECURITY_GROUP_TARGET_KIND_NETWORK" : "SECURITY_GROUP_TARGET_KIND_VM",
+          targetKind,
           targetId: assertArg(String(row.target ?? row.targetId ?? ""), "attachment target"),
           targetNode: typeof row.node === "string" ? row.node : "",
+          interface: typeof row.interface === "string" ? row.interface : "",
+          allowLockout: boolish(row.allowLockout),
         },
       });
     }
   }
   return calls;
+}
+
+function chains(value: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => {
+    if (!item || typeof item !== "object") throw new InputError("a security group chain must be an object");
+    const row = item as Record<string, unknown>;
+    return {
+      name: String(row.name ?? ""),
+      hook: String(row.hook ?? ""),
+      policy: String(row.policy ?? ""),
+      priority: Number(row.priority ?? 0),
+    };
+  });
 }
 
 function rules(value: unknown): Record<string, unknown>[] {
@@ -1072,6 +1095,11 @@ function rules(value: unknown): Record<string, unknown>[] {
       sourceCidr: String(row.sourceCidr ?? ""),
       targetVm: String(row.targetVm ?? ""),
       enableDnat: boolish(row.enableDnat),
+      chain: String(row.chain ?? ""),
+      action: String(row.action ?? ""),
+      jump: String(row.jump ?? ""),
+      iif: String(row.iif ?? ""),
+      hostPortEnd: Number(row.hostPortEnd ?? 0),
     };
   });
 }

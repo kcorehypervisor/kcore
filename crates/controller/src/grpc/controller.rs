@@ -510,10 +510,278 @@ const EVT_OPERATOR_PERMISSION_REVOKE: &str = "operator_permission.revoke";
 fn normalize_sg_protocol(protocol: &str) -> Result<String, Status> {
     let p = protocol.trim().to_ascii_lowercase();
     match p.as_str() {
-        "tcp" | "udp" => Ok(p),
+        "tcp" | "udp" | "icmp" | "all" => Ok(p),
         _ => Err(Status::invalid_argument(
-            "security group rule protocol must be tcp or udp",
+            "security group rule protocol must be tcp, udp, icmp, or all",
         )),
+    }
+}
+
+fn normalize_sg_action(action: &str) -> Result<String, Status> {
+    let a = action.trim().to_ascii_lowercase();
+    match a.as_str() {
+        "" | "accept" => Ok("accept".to_string()),
+        "drop" | "reject" | "jump" => Ok(a),
+        _ => Err(Status::invalid_argument(
+            "security group rule action must be accept, drop, reject, or jump",
+        )),
+    }
+}
+
+fn normalize_sg_chain_hook(hook: &str) -> Result<String, Status> {
+    let h = hook.trim().to_ascii_lowercase();
+    match h.as_str() {
+        "" | "input" | "forward" | "output" => Ok(h),
+        _ => Err(Status::invalid_argument(
+            "security group chain hook must be empty, input, forward, or output",
+        )),
+    }
+}
+
+fn normalize_sg_chain_policy(policy: &str) -> Result<String, Status> {
+    let p = policy.trim().to_ascii_lowercase();
+    match p.as_str() {
+        "" | "return" => Ok("return".to_string()),
+        "continue" | "accept" | "drop" => Ok(p),
+        _ => Err(Status::invalid_argument(
+            "security group chain policy must be continue, accept, drop, or return",
+        )),
+    }
+}
+
+fn sg_rule_to_proto(r: &SecurityGroupRuleRow) -> controller_proto::SecurityGroupRule {
+    controller_proto::SecurityGroupRule {
+        id: r.id.clone(),
+        protocol: r.protocol.clone(),
+        host_port: r.host_port,
+        target_port: r.target_port,
+        source_cidr: r.source_cidr.clone(),
+        target_vm: r.target_vm.clone(),
+        enable_dnat: r.enable_dnat,
+        chain: r.chain.clone(),
+        action: r.action.clone(),
+        jump: r.jump.clone(),
+        iif: r.iif.clone(),
+        host_port_end: r.host_port_end,
+    }
+}
+
+fn sg_chain_to_proto(c: &crate::db::SecurityGroupChainRow) -> controller_proto::SecurityGroupChain {
+    controller_proto::SecurityGroupChain {
+        name: c.name.clone(),
+        hook: c.hook.clone(),
+        policy: c.policy.clone(),
+        priority: c.priority,
+    }
+}
+
+fn sg_to_proto(
+    sg: &SecurityGroupRow,
+    rules: &[SecurityGroupRuleRow],
+    chains: &[crate::db::SecurityGroupChainRow],
+) -> controller_proto::SecurityGroup {
+    controller_proto::SecurityGroup {
+        name: sg.name.clone(),
+        description: sg.description.clone(),
+        rules: rules.iter().map(sg_rule_to_proto).collect(),
+        created_at: parse_datetime_to_timestamp(&sg.created_at),
+        chains: chains.iter().map(sg_chain_to_proto).collect(),
+    }
+}
+
+fn validate_sg_rule_for_store(
+    security_group: &str,
+    r: &controller_proto::SecurityGroupRule,
+) -> Result<SecurityGroupRuleRow, Status> {
+    let id = if r.id.trim().is_empty() {
+        Uuid::new_v4().to_string()
+    } else {
+        r.id.trim().to_string()
+    };
+    let protocol = normalize_sg_protocol(&r.protocol)?;
+    let action = normalize_sg_action(&r.action)?;
+    if action == "jump" && r.jump.trim().is_empty() {
+        return Err(Status::invalid_argument(
+            "security group jump rule requires jump",
+        ));
+    }
+    let host_port_end = if r.host_port_end <= 0 {
+        0
+    } else {
+        validate_port(r.host_port_end, "host_port_end")?
+    };
+    let needs_port = matches!(protocol.as_str(), "tcp" | "udp") && action != "jump";
+    let host_port = if needs_port || r.host_port > 0 {
+        validate_port(r.host_port, "host_port")?
+    } else {
+        0
+    };
+    if host_port_end > 0 && host_port_end < host_port {
+        return Err(Status::invalid_argument(
+            "host_port_end must be >= host_port",
+        ));
+    }
+    let target_port = if r.target_port <= 0 {
+        host_port
+    } else {
+        validate_port(r.target_port, "target_port")?
+    };
+    if r.enable_dnat {
+        if protocol != "tcp" && protocol != "udp" {
+            return Err(Status::invalid_argument(
+                "enable_dnat requires protocol tcp or udp",
+            ));
+        }
+        if host_port_end > 0 && host_port_end != host_port {
+            return Err(Status::invalid_argument(
+                "enable_dnat does not support host_port ranges",
+            ));
+        }
+        if host_port == 0 {
+            return Err(Status::invalid_argument("enable_dnat requires host_port"));
+        }
+    }
+    Ok(SecurityGroupRuleRow {
+        id,
+        security_group: security_group.to_string(),
+        protocol,
+        host_port,
+        target_port,
+        source_cidr: r.source_cidr.trim().to_string(),
+        target_vm: r.target_vm.trim().to_string(),
+        enable_dnat: r.enable_dnat,
+        chain: r.chain.trim().to_string(),
+        action,
+        jump: r.jump.trim().to_string(),
+        iif: r.iif.trim().to_string(),
+        host_port_end,
+    })
+}
+
+fn validate_sg_chain_for_store(
+    security_group: &str,
+    c: &controller_proto::SecurityGroupChain,
+) -> Result<crate::db::SecurityGroupChainRow, Status> {
+    let name = c.name.trim();
+    if name.is_empty() {
+        return Err(Status::invalid_argument(
+            "security group chain name is required",
+        ));
+    }
+    if !name
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return Err(Status::invalid_argument(
+            "security group chain name must be alphanumeric, '-', or '_'",
+        ));
+    }
+    Ok(crate::db::SecurityGroupChainRow {
+        security_group: security_group.to_string(),
+        name: name.to_string(),
+        hook: normalize_sg_chain_hook(&c.hook)?,
+        policy: normalize_sg_chain_policy(&c.policy)?,
+        priority: c.priority,
+    })
+}
+
+/// Refuse a node ruleset that claims TCP/22 without an accept, or uses a
+/// hook input chain with policy accept/drop, unless allow_lockout is set.
+fn validate_node_sg_lockout(
+    rules: &[SecurityGroupRuleRow],
+    chains: &[crate::db::SecurityGroupChainRow],
+    interface: &str,
+    allow_lockout: bool,
+) -> Result<(), Status> {
+    if allow_lockout {
+        return Ok(());
+    }
+    for chain in chains {
+        if chain.hook == "input" && (chain.policy == "drop" || chain.policy == "accept") {
+            return Err(Status::failed_precondition(
+                "hook input chain policy accept/drop can lock out the host; set allowLockout",
+            ));
+        }
+    }
+    let iface = if interface.trim().is_empty() {
+        "br0"
+    } else {
+        interface.trim()
+    };
+    let mut claims_ssh = false;
+    let mut accepts_ssh = false;
+    for rule in rules {
+        if rule.enable_dnat {
+            continue;
+        }
+        if rule.protocol != "tcp" && rule.protocol != "all" {
+            continue;
+        }
+        let rule_iface = if rule.iif.trim().is_empty() {
+            iface
+        } else {
+            rule.iif.trim()
+        };
+        if rule_iface != iface {
+            continue;
+        }
+        let end = if rule.host_port_end > 0 {
+            rule.host_port_end
+        } else {
+            rule.host_port
+        };
+        if rule.host_port == 0 || !(rule.host_port..=end).contains(&22) {
+            continue;
+        }
+        claims_ssh = true;
+        if rule.action == "accept" {
+            accepts_ssh = true;
+        }
+    }
+    if claims_ssh && !accepts_ssh {
+        return Err(Status::failed_precondition(
+            "node security group claims TCP/22 without an accept; set allowLockout to override",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod host_sg_lockout_tests {
+    use super::*;
+
+    fn rule(port: i32, action: &str) -> SecurityGroupRuleRow {
+        SecurityGroupRuleRow {
+            id: format!("r{port}-{action}"),
+            security_group: "mgmt".into(),
+            protocol: "tcp".into(),
+            host_port: port,
+            target_port: port,
+            source_cidr: "192.168.40.0/24".into(),
+            target_vm: String::new(),
+            enable_dnat: false,
+            chain: "mgmt".into(),
+            action: action.into(),
+            jump: String::new(),
+            iif: "br0".into(),
+            host_port_end: 0,
+        }
+    }
+
+    #[test]
+    fn claims_ssh_without_accept_is_refused() {
+        let err = validate_node_sg_lockout(&[rule(22, "drop")], &[], "br0", false).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    }
+
+    #[test]
+    fn claims_ssh_with_accept_is_ok() {
+        validate_node_sg_lockout(&[rule(22, "accept")], &[], "br0", false).unwrap();
+    }
+
+    #[test]
+    fn allow_lockout_skips_checks() {
+        validate_node_sg_lockout(&[rule(22, "drop")], &[], "br0", true).unwrap();
     }
 }
 
@@ -543,9 +811,10 @@ fn parse_sg_target_kind(kind: i32) -> Result<controller_proto::SecurityGroupTarg
         .unwrap_or(controller_proto::SecurityGroupTargetKind::Unspecified);
     match parsed {
         controller_proto::SecurityGroupTargetKind::Vm
-        | controller_proto::SecurityGroupTargetKind::Network => Ok(parsed),
+        | controller_proto::SecurityGroupTargetKind::Network
+        | controller_proto::SecurityGroupTargetKind::Node => Ok(parsed),
         controller_proto::SecurityGroupTargetKind::Unspecified => Err(Status::invalid_argument(
-            "target_kind must be vm or network",
+            "target_kind must be vm, network, or node",
         )),
     }
 }
@@ -1367,6 +1636,71 @@ impl ControllerService {
         inner
     }
 
+    fn host_firewall_nix_for_node(
+        &self,
+        node_id: &str,
+    ) -> Result<Vec<nixgen::HostFirewallGroupNix>, Status> {
+        let attachments = self
+            .db
+            .list_security_groups_for_node(node_id)
+            .map_err(|e| Status::internal(format!("listing node security groups: {e}")))?;
+        let mut groups = Vec::new();
+        for att in attachments {
+            let rules = self
+                .db
+                .list_security_group_rules(&att.security_group)
+                .map_err(|e| Status::internal(e.to_string()))?;
+            let chains = self
+                .db
+                .list_security_group_chains(&att.security_group)
+                .map_err(|e| Status::internal(e.to_string()))?;
+            let host_rules: Vec<nixgen::HostFirewallRuleNix> = rules
+                .into_iter()
+                .filter(|r| !r.enable_dnat)
+                .map(|r| nixgen::HostFirewallRuleNix {
+                    chain: r.chain,
+                    action: if r.action.trim().is_empty() {
+                        "accept".to_string()
+                    } else {
+                        r.action
+                    },
+                    jump: r.jump,
+                    protocol: r.protocol,
+                    host_port: r.host_port,
+                    host_port_end: r.host_port_end,
+                    source_cidr: if r.source_cidr.trim().is_empty() {
+                        "0.0.0.0/0".to_string()
+                    } else {
+                        r.source_cidr
+                    },
+                    iif: r.iif,
+                })
+                .collect();
+            if host_rules.is_empty() && chains.is_empty() {
+                continue;
+            }
+            groups.push(nixgen::HostFirewallGroupNix {
+                name: att.security_group,
+                interface: if att.interface.trim().is_empty() {
+                    "br0".to_string()
+                } else {
+                    att.interface
+                },
+                chains: chains
+                    .into_iter()
+                    .map(|c| nixgen::HostFirewallChainNix {
+                        name: c.name,
+                        hook: c.hook,
+                        policy: c.policy,
+                        priority: c.priority,
+                    })
+                    .collect(),
+                rules: host_rules,
+            });
+        }
+        Ok(groups)
+    }
+
     /// Generate and push this node's Nix configuration, returning as soon as
     /// the node has accepted it. The `nixos-rebuild` it triggers is still
     /// running; use [`Self::push_config_and_await_apply`] when the next step
@@ -1510,6 +1844,20 @@ impl ControllerService {
                     .list_security_group_rules(&sg_name)
                     .map_err(|e| Status::internal(format!("listing security group rules: {e}")))?;
                 for rule in sg_rules {
+                    // Host-only fields (icmp/all, port ranges, jumps) stay off the NAT path.
+                    if rule.protocol != "tcp" && rule.protocol != "udp" {
+                        continue;
+                    }
+                    if rule.host_port <= 0 {
+                        continue;
+                    }
+                    if rule.host_port_end > 0 && rule.host_port_end != rule.host_port {
+                        continue;
+                    }
+                    let action = rule.action.trim().to_ascii_lowercase();
+                    if !rule.enable_dnat && !action.is_empty() && action != "accept" {
+                        continue;
+                    }
                     let target_ip = if !rule.target_vm.trim().is_empty() {
                         if let Some(target_vm) = self
                             .db
@@ -1649,6 +1997,8 @@ impl ControllerService {
         let nix_config = nixgen::with_ingress(nix_config, ingress_nix.as_ref());
         let mail_nix = self.mail_nix_for_node(&node.id, &node.hostname);
         let nix_config = nixgen::with_mail(nix_config, mail_nix.as_ref());
+        let host_fw = self.host_firewall_nix_for_node(&node.id)?;
+        let nix_config = nixgen::with_host_firewall(nix_config, &host_fw);
 
         for vm in &vms {
             if vm.image_url.is_empty() {
@@ -13227,50 +13577,19 @@ impl controller_proto::controller_server::Controller for ControllerService {
             .ok_or_else(|| Status::invalid_argument("security_group is required"))?;
         let name = validate_network_name(&sg.name)?;
 
-        // Build the normalized incoming rule set (with ids + validations). We
-        // need these whether this is a create or an upsert so diffing can
-        // compare apples to apples.
         let mut rules = Vec::new();
         for r in &sg.rules {
-            let id = if r.id.trim().is_empty() {
-                Uuid::new_v4().to_string()
-            } else {
-                r.id.trim().to_string()
-            };
-            let protocol = normalize_sg_protocol(&r.protocol)?;
-            let host_port = validate_port(r.host_port, "host_port")?;
-            let target_port = if r.target_port <= 0 {
-                host_port
-            } else {
-                validate_port(r.target_port, "target_port")?
-            };
-            rules.push(SecurityGroupRuleRow {
-                id,
-                security_group: name.clone(),
-                protocol,
-                host_port,
-                target_port,
-                source_cidr: r.source_cidr.trim().to_string(),
-                target_vm: r.target_vm.trim().to_string(),
-                enable_dnat: r.enable_dnat,
-            });
+            rules.push(validate_sg_rule_for_store(&name, r)?);
         }
-        let normalized_proto_rules: Vec<controller_proto::SecurityGroupRule> = rules
-            .iter()
-            .map(|r| controller_proto::SecurityGroupRule {
-                id: r.id.clone(),
-                protocol: r.protocol.clone(),
-                host_port: r.host_port,
-                target_port: r.target_port,
-                source_cidr: r.source_cidr.clone(),
-                target_vm: r.target_vm.clone(),
-                enable_dnat: r.enable_dnat,
-            })
-            .collect();
+        let mut chains = Vec::new();
+        for c in &sg.chains {
+            chains.push(validate_sg_chain_for_store(&name, c)?);
+        }
+        let normalized_proto_rules: Vec<controller_proto::SecurityGroupRule> =
+            rules.iter().map(sg_rule_to_proto).collect();
+        let normalized_proto_chains: Vec<controller_proto::SecurityGroupChain> =
+            chains.iter().map(sg_chain_to_proto).collect();
 
-        // Upsert: if a security group with this name already exists, run a
-        // diff and either no-op (UNCHANGED) or replace mutable fields
-        // (description/rules) and return UPDATED.
         let existing_sg = self
             .db
             .get_security_group(&name)
@@ -13282,11 +13601,21 @@ impl controller_proto::controller_server::Controller for ControllerService {
                 .db
                 .list_security_group_rules(&name)
                 .map_err(|e| Status::internal(e.to_string()))?;
+            let stored_chains = self
+                .db
+                .list_security_group_chains(&name)
+                .map_err(|e| Status::internal(e.to_string()))?;
             let apply = crate::grpc::diff::SecurityGroupApply {
                 description: &incoming_description,
                 rules: &normalized_proto_rules,
+                chains: &normalized_proto_chains,
             };
-            let d = crate::grpc::diff::diff_security_group(&existing, &stored_rules, &apply);
+            let d = crate::grpc::diff::diff_security_group(
+                &existing,
+                &stored_rules,
+                &stored_chains,
+                &apply,
+            );
             if !d.immutable.is_empty() {
                 return Err(Status::invalid_argument(format!(
                     "cannot change immutable field(s) on security group '{name}': {} \
@@ -13295,27 +13624,10 @@ impl controller_proto::controller_server::Controller for ControllerService {
                 )));
             }
             if d.mutable.is_empty() {
-                let rules_resp: Vec<controller_proto::SecurityGroupRule> = stored_rules
-                    .into_iter()
-                    .map(|r| controller_proto::SecurityGroupRule {
-                        id: r.id,
-                        protocol: r.protocol,
-                        host_port: r.host_port,
-                        target_port: r.target_port,
-                        source_cidr: r.source_cidr,
-                        target_vm: r.target_vm,
-                        enable_dnat: r.enable_dnat,
-                    })
-                    .collect();
                 return Ok(Response::new(
                     controller_proto::CreateSecurityGroupResponse {
                         success: true,
-                        security_group: Some(controller_proto::SecurityGroup {
-                            name: existing.name,
-                            description: existing.description,
-                            rules: rules_resp,
-                            created_at: parse_datetime_to_timestamp(&existing.created_at),
-                        }),
+                        security_group: Some(sg_to_proto(&existing, &stored_rules, &stored_chains)),
                         action: controller_proto::ApplyAction::Unchanged as i32,
                         changed_fields: Vec::new(),
                     },
@@ -13329,6 +13641,16 @@ impl controller_proto::controller_server::Controller for ControllerService {
             (controller_proto::ApplyAction::Created as i32, Vec::new())
         };
 
+        // Re-check lockout against every existing node attachment before store.
+        let node_atts = self
+            .db
+            .list_security_group_node_attachments(&name)
+            .map_err(|e| Status::internal(e.to_string()))
+            .unwrap_or_default();
+        for att in &node_atts {
+            validate_node_sg_lockout(&rules, &chains, &att.interface, att.allow_lockout)?;
+        }
+
         let row = SecurityGroupRow {
             name: name.clone(),
             description: incoming_description.clone(),
@@ -13341,6 +13663,9 @@ impl controller_proto::controller_server::Controller for ControllerService {
         self.db
             .replace_security_group_rules(&name, &rules)
             .map_err(|e| Status::internal(format!("storing security group rules: {e}")))?;
+        self.db
+            .replace_security_group_chains(&name, &chains)
+            .map_err(|e| Status::internal(format!("storing security group chains: {e}")))?;
 
         self.log_replication_event(
             &actor,
@@ -13358,6 +13683,17 @@ impl controller_proto::controller_server::Controller for ControllerService {
                     "sourceCidr": r.source_cidr,
                     "targetVm": r.target_vm,
                     "enableDnat": r.enable_dnat,
+                    "chain": r.chain,
+                    "action": r.action,
+                    "jump": r.jump,
+                    "iif": r.iif,
+                    "hostPortEnd": r.host_port_end,
+                })).collect::<Vec<_>>(),
+                "chains": chains.iter().map(|c| serde_json::json!({
+                    "name": c.name,
+                    "hook": c.hook,
+                    "policy": c.policy,
+                    "priority": c.priority,
                 })).collect::<Vec<_>>(),
                 "action": match action {
                     x if x == controller_proto::ApplyAction::Created as i32 => "created",
@@ -13377,27 +13713,25 @@ impl controller_proto::controller_server::Controller for ControllerService {
             .db
             .list_security_group_rules(&name)
             .map_err(|e| Status::internal(e.to_string()))?;
+        let stored_chains = self
+            .db
+            .list_security_group_chains(&name)
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        for att in &node_atts {
+            if let Some(node) = self
+                .db
+                .get_node(&att.node_id)
+                .map_err(|e| Status::internal(e.to_string()))?
+            {
+                self.push_config_to_node(&node).await?;
+            }
+        }
 
         Ok(Response::new(
             controller_proto::CreateSecurityGroupResponse {
                 success: true,
-                security_group: Some(controller_proto::SecurityGroup {
-                    name: created.name,
-                    description: created.description,
-                    rules: stored_rules
-                        .into_iter()
-                        .map(|r| controller_proto::SecurityGroupRule {
-                            id: r.id,
-                            protocol: r.protocol,
-                            host_port: r.host_port,
-                            target_port: r.target_port,
-                            source_cidr: r.source_cidr,
-                            target_vm: r.target_vm,
-                            enable_dnat: r.enable_dnat,
-                        })
-                        .collect(),
-                    created_at: parse_datetime_to_timestamp(&created.created_at),
-                }),
+                security_group: Some(sg_to_proto(&created, &stored_rules, &stored_chains)),
                 action,
                 changed_fields,
             },
@@ -13423,6 +13757,10 @@ impl controller_proto::controller_server::Controller for ControllerService {
             .db
             .list_security_group_rules(name)
             .map_err(|e| Status::internal(e.to_string()))?;
+        let chains = self
+            .db
+            .list_security_group_chains(name)
+            .map_err(|e| Status::internal(e.to_string()))?;
         let vm_atts = self
             .db
             .list_security_group_vm_attachments(name)
@@ -13431,6 +13769,10 @@ impl controller_proto::controller_server::Controller for ControllerService {
             .db
             .list_security_group_network_attachments(name)
             .map_err(|e| Status::internal(e.to_string()))?;
+        let node_atts = self
+            .db
+            .list_security_group_node_attachments(name)
+            .map_err(|e| Status::internal(e.to_string()))?;
         let mut attachments = Vec::new();
         attachments.extend(vm_atts.into_iter().map(|a| {
             controller_proto::SecurityGroupAttachment {
@@ -13438,6 +13780,8 @@ impl controller_proto::controller_server::Controller for ControllerService {
                 target_kind: controller_proto::SecurityGroupTargetKind::Vm as i32,
                 target_id: a.vm_id,
                 target_node: String::new(),
+                interface: String::new(),
+                allow_lockout: false,
             }
         }));
         attachments.extend(net_atts.into_iter().map(|a| {
@@ -13446,27 +13790,23 @@ impl controller_proto::controller_server::Controller for ControllerService {
                 target_kind: controller_proto::SecurityGroupTargetKind::Network as i32,
                 target_id: a.network_name,
                 target_node: a.node_id,
+                interface: String::new(),
+                allow_lockout: false,
+            }
+        }));
+        attachments.extend(node_atts.into_iter().map(|a| {
+            controller_proto::SecurityGroupAttachment {
+                security_group: a.security_group,
+                target_kind: controller_proto::SecurityGroupTargetKind::Node as i32,
+                target_id: a.node_id,
+                target_node: String::new(),
+                interface: a.interface,
+                allow_lockout: a.allow_lockout,
             }
         }));
 
         Ok(Response::new(controller_proto::GetSecurityGroupResponse {
-            security_group: Some(controller_proto::SecurityGroup {
-                name: sg.name,
-                description: sg.description,
-                rules: rules
-                    .into_iter()
-                    .map(|r| controller_proto::SecurityGroupRule {
-                        id: r.id,
-                        protocol: r.protocol,
-                        host_port: r.host_port,
-                        target_port: r.target_port,
-                        source_cidr: r.source_cidr,
-                        target_vm: r.target_vm,
-                        enable_dnat: r.enable_dnat,
-                    })
-                    .collect(),
-                created_at: parse_datetime_to_timestamp(&sg.created_at),
-            }),
+            security_group: Some(sg_to_proto(&sg, &rules, &chains)),
             attachments,
         }))
     }
@@ -13486,23 +13826,11 @@ impl controller_proto::controller_server::Controller for ControllerService {
                 .db
                 .list_security_group_rules(&sg.name)
                 .map_err(|e| Status::internal(e.to_string()))?;
-            out.push(controller_proto::SecurityGroup {
-                name: sg.name,
-                description: sg.description,
-                rules: rules
-                    .into_iter()
-                    .map(|r| controller_proto::SecurityGroupRule {
-                        id: r.id,
-                        protocol: r.protocol,
-                        host_port: r.host_port,
-                        target_port: r.target_port,
-                        source_cidr: r.source_cidr,
-                        target_vm: r.target_vm,
-                        enable_dnat: r.enable_dnat,
-                    })
-                    .collect(),
-                created_at: parse_datetime_to_timestamp(&sg.created_at),
-            });
+            let chains = self
+                .db
+                .list_security_group_chains(&sg.name)
+                .map_err(|e| Status::internal(e.to_string()))?;
+            out.push(sg_to_proto(&sg, &rules, &chains));
         }
         Ok(Response::new(
             controller_proto::ListSecurityGroupsResponse {
@@ -13522,6 +13850,11 @@ impl controller_proto::controller_server::Controller for ControllerService {
         if name.is_empty() {
             return Err(Status::invalid_argument("name is required"));
         }
+        let node_atts = self
+            .db
+            .list_security_group_node_attachments(name)
+            .map_err(|e| Status::internal(e.to_string()))
+            .unwrap_or_default();
         let deleted = self
             .db
             .delete_security_group(name)
@@ -13530,6 +13863,15 @@ impl controller_proto::controller_server::Controller for ControllerService {
             return Err(Status::not_found(format!(
                 "security group '{name}' not found"
             )));
+        }
+        for att in node_atts {
+            if let Some(node) = self
+                .db
+                .get_node(&att.node_id)
+                .map_err(|e| Status::internal(e.to_string()))?
+            {
+                let _ = self.push_config_to_node(&node).await;
+            }
         }
         self.log_replication_event(
             &actor,
@@ -13622,6 +13964,43 @@ impl controller_proto::controller_server::Controller for ControllerService {
                     .map_err(|e| Status::internal(e.to_string()))?;
                 self.push_config_to_node(&node).await?;
             }
+            controller_proto::SecurityGroupTargetKind::Node => {
+                let node = self
+                    .db
+                    .get_node(req.target_id.trim())
+                    .map_err(|e| Status::internal(e.to_string()))?
+                    .or_else(|| {
+                        self.db
+                            .get_node_by_address(req.target_id.trim())
+                            .ok()
+                            .flatten()
+                    })
+                    .ok_or_else(|| {
+                        Status::not_found(format!("node '{}' not found", req.target_id))
+                    })?;
+                let interface = if req.interface.trim().is_empty() {
+                    if node.gateway_interface.trim().is_empty() {
+                        "br0".to_string()
+                    } else {
+                        node.gateway_interface.clone()
+                    }
+                } else {
+                    req.interface.trim().to_string()
+                };
+                let rules = self
+                    .db
+                    .list_security_group_rules(sg)
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                let chains = self
+                    .db
+                    .list_security_group_chains(sg)
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                validate_node_sg_lockout(&rules, &chains, &interface, req.allow_lockout)?;
+                self.db
+                    .attach_security_group_to_node(sg, &node.id, &interface, req.allow_lockout)
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                self.push_config_to_node(&node).await?;
+            }
             controller_proto::SecurityGroupTargetKind::Unspecified => unreachable!(),
         }
         self.log_replication_event(
@@ -13633,7 +14012,9 @@ impl controller_proto::controller_server::Controller for ControllerService {
                 "securityGroup": sg,
                 "targetKind": req.target_kind,
                 "targetId": req.target_id,
-                "targetNode": req.target_node
+                "targetNode": req.target_node,
+                "interface": req.interface,
+                "allowLockout": req.allow_lockout,
             }),
         );
         Ok(Response::new(
@@ -13695,6 +14076,25 @@ impl controller_proto::controller_server::Controller for ControllerService {
                 };
                 self.db
                     .detach_security_group_from_network(sg, req.target_id.trim(), &node.id)
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                self.push_config_to_node(&node).await?;
+            }
+            controller_proto::SecurityGroupTargetKind::Node => {
+                let node = self
+                    .db
+                    .get_node(req.target_id.trim())
+                    .map_err(|e| Status::internal(e.to_string()))?
+                    .or_else(|| {
+                        self.db
+                            .get_node_by_address(req.target_id.trim())
+                            .ok()
+                            .flatten()
+                    })
+                    .ok_or_else(|| {
+                        Status::not_found(format!("node '{}' not found", req.target_id))
+                    })?;
+                self.db
+                    .detach_security_group_from_node(sg, &node.id)
                     .map_err(|e| Status::internal(e.to_string()))?;
                 self.push_config_to_node(&node).await?;
             }

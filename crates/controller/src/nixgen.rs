@@ -18,6 +18,34 @@ pub struct SecurityGroupResolvedRule {
     pub enable_dnat: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct HostFirewallChainNix {
+    pub name: String,
+    pub hook: String,
+    pub policy: String,
+    pub priority: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostFirewallRuleNix {
+    pub chain: String,
+    pub action: String,
+    pub jump: String,
+    pub protocol: String,
+    pub host_port: i32,
+    pub host_port_end: i32,
+    pub source_cidr: String,
+    pub iif: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostFirewallGroupNix {
+    pub name: String,
+    pub interface: String,
+    pub chains: Vec<HostFirewallChainNix>,
+    pub rules: Vec<HostFirewallRuleNix>,
+}
+
 fn netmask_to_cidr(mask: &str) -> u8 {
     mask.split('.')
         .filter_map(|o| o.parse::<u8>().ok())
@@ -839,6 +867,115 @@ pub fn with_mail(config: String, mail: Option<&MailNix>) -> String {
     splice_module_block(config, &block)
 }
 
+/// Append `kcore.hostFirewall` for node-attached security groups.
+pub fn with_host_firewall(config: String, groups: &[HostFirewallGroupNix]) -> String {
+    if groups.is_empty() {
+        return config;
+    }
+    let Some(block) = render_host_firewall(groups) else {
+        return config;
+    };
+    splice_module_block(config, &block)
+}
+
+fn safe_fw_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn safe_iface(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 15
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+fn render_host_firewall(groups: &[HostFirewallGroupNix]) -> Option<String> {
+    for g in groups {
+        if !safe_fw_ident(&g.name) || !safe_iface(&g.interface) {
+            return None;
+        }
+        for c in &g.chains {
+            if !safe_fw_ident(&c.name) {
+                return None;
+            }
+        }
+        for r in &g.rules {
+            if !r.chain.is_empty() && !safe_fw_ident(&r.chain) {
+                return None;
+            }
+            if !r.jump.is_empty() && !safe_fw_ident(&r.jump) {
+                return None;
+            }
+            if !r.iif.is_empty() && !safe_iface(&r.iif) {
+                return None;
+            }
+        }
+    }
+    let mut out = String::from("  kcore.hostFirewall = {\n    enable = true;\n    groups = [\n");
+    for g in groups {
+        out.push_str("      {\n");
+        out.push_str(&format!("        name = \"{}\";\n", nix_escape(&g.name)));
+        out.push_str(&format!(
+            "        interface = \"{}\";\n",
+            nix_escape(&g.interface)
+        ));
+        out.push_str("        chains = [\n");
+        for c in &g.chains {
+            out.push_str("          {\n");
+            out.push_str(&format!(
+                "            name = \"{}\";\n",
+                nix_escape(&c.name)
+            ));
+            out.push_str(&format!(
+                "            hook = \"{}\";\n",
+                nix_escape(&c.hook)
+            ));
+            out.push_str(&format!(
+                "            policy = \"{}\";\n",
+                nix_escape(&c.policy)
+            ));
+            out.push_str(&format!("            priority = {};\n", c.priority));
+            out.push_str("          }\n");
+        }
+        out.push_str("        ];\n");
+        out.push_str("        rules = [\n");
+        for r in &g.rules {
+            out.push_str("          {\n");
+            out.push_str(&format!(
+                "            chain = \"{}\";\n",
+                nix_escape(&r.chain)
+            ));
+            out.push_str(&format!(
+                "            action = \"{}\";\n",
+                nix_escape(&r.action)
+            ));
+            out.push_str(&format!(
+                "            jump = \"{}\";\n",
+                nix_escape(&r.jump)
+            ));
+            out.push_str(&format!(
+                "            protocol = \"{}\";\n",
+                nix_escape(&r.protocol)
+            ));
+            out.push_str(&format!("            hostPort = {};\n", r.host_port));
+            out.push_str(&format!("            hostPortEnd = {};\n", r.host_port_end));
+            out.push_str(&format!(
+                "            sourceCidr = \"{}\";\n",
+                nix_escape(&r.source_cidr)
+            ));
+            out.push_str(&format!("            iif = \"{}\";\n", nix_escape(&r.iif)));
+            out.push_str("          }\n");
+        }
+        out.push_str("        ];\n");
+        out.push_str("      }\n");
+    }
+    out.push_str("    ];\n  };\n");
+    Some(out)
+}
+
 /// Render only the `kcore.mail` block (for plan output).
 pub fn render_mail_fragment(mail: &MailNix) -> Option<String> {
     render_mail(mail)
@@ -1021,6 +1158,49 @@ mod tests {
                 peers: vec!["10.0.0.2".into()],
             }),
         }
+    }
+
+    #[test]
+    fn with_host_firewall_appends_claimed_ports() {
+        let base = "{ config, pkgs, ... }:\n{\n  networking.hostName = \"n\";\n}\n".to_string();
+        let groups = vec![HostFirewallGroupNix {
+            name: "limburg-mgmt".into(),
+            interface: "br0".into(),
+            chains: vec![HostFirewallChainNix {
+                name: "mgmt".into(),
+                hook: String::new(),
+                policy: "return".into(),
+                priority: 0,
+            }],
+            rules: vec![
+                HostFirewallRuleNix {
+                    chain: String::new(),
+                    action: "jump".into(),
+                    jump: "mgmt".into(),
+                    protocol: "all".into(),
+                    host_port: 0,
+                    host_port_end: 0,
+                    source_cidr: "0.0.0.0/0".into(),
+                    iif: String::new(),
+                },
+                HostFirewallRuleNix {
+                    chain: "mgmt".into(),
+                    action: "accept".into(),
+                    jump: String::new(),
+                    protocol: "tcp".into(),
+                    host_port: 22,
+                    host_port_end: 0,
+                    source_cidr: "192.168.40.0/24".into(),
+                    iif: "br0".into(),
+                },
+            ],
+        }];
+        let out = with_host_firewall(base.clone(), &groups);
+        assert!(out.contains("kcore.hostFirewall = {"), "{out}");
+        assert!(out.contains("policy = \"return\""), "{out}");
+        assert!(out.contains("hostPort = 22"), "{out}");
+        assert!(out.contains("sourceCidr = \"192.168.40.0/24\""), "{out}");
+        assert!(!with_host_firewall(base, &[]).contains("kcore.hostFirewall"));
     }
 
     #[test]

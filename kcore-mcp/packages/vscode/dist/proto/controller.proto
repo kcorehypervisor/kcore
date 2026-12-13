@@ -5,9 +5,14 @@ package kcore.controller;
 option go_package = "github.com/kcore/kcore/api/controller";
 
 import "google/protobuf/timestamp.proto";
+import "api.proto";
 
 // Controller service - orchestrates VMs across nodes
 service Controller {
+  // API compatibility identity. Exempt from the version interceptor.
+  // See docs/api-compatibility.md.
+  rpc GetApiInfo(kcore.api.GetApiInfoRequest) returns (kcore.api.ApiInfo);
+
   // Node registration and heartbeat
   rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
@@ -113,7 +118,9 @@ service Controller {
   // DEPRECATED: ships a controller-generated private key over the wire. Use
   // SignNodeCsr, which keeps the node private key on the node. Kept so older
   // node-agents keep renewing until they are upgraded.
-  rpc RenewNodeCert(RenewNodeCertRequest) returns (RenewNodeCertResponse);
+  rpc RenewNodeCert(RenewNodeCertRequest) returns (RenewNodeCertResponse) {
+    option deprecated = true;
+  }
   // Bootstrap a node cert/key pair signed by controller sub-CA for fresh installs.
   rpc IssueNodeBootstrapCert(IssueNodeBootstrapCertRequest) returns (IssueNodeBootstrapCertResponse);
   rpc RotateSubCa(RotateSubCaRequest) returns (RotateSubCaResponse);
@@ -152,6 +159,9 @@ service Controller {
   rpc CreateVolume(CreateVolumeRequest) returns (CreateVolumeResponse);
   rpc GetVolume(GetVolumeRequest) returns (GetVolumeResponse);
   rpc AttachVolume(AttachVolumeRequest) returns (AttachVolumeResponse);
+  // virtio-fs: share a SharedFilesystem into a stopped VM. Cold migrate only.
+  // feature: shared-filesystem since: 0.9.2
+  rpc AttachSharedFilesystem(AttachSharedFilesystemRequest) returns (AttachSharedFilesystemResponse);
   rpc DetachVolume(DetachVolumeRequest) returns (DetachVolumeResponse);
   rpc DeleteVolume(DeleteVolumeRequest) returns (DeleteVolumeResponse);
 
@@ -221,6 +231,19 @@ service Controller {
   rpc ApplyNodeSpec(ApplyNodeSpecRequest) returns (ApplyNodeSpecResponse);
   rpc GetNodeSpec(GetNodeSpecRequest) returns (NodeSpecRecord);
   rpc ListNodeSpecs(ListNodeSpecsRequest) returns (ListNodeSpecsResponse);
+
+  // Operator Nix (kind: NixConfig). Fragments land in /etc/nixos/operator.d
+  // on selected nodes. See docs/nix-config.md. ApplyNixConfig stays for VMs.
+  // feature: nix-config since: 0.9.2
+  rpc PlanNixConfigSpec(PlanNixConfigSpecRequest) returns (PlanNixConfigSpecResponse);
+  // feature: nix-config since: 0.9.2
+  rpc ApplyNixConfigSpec(ApplyNixConfigSpecRequest) returns (ApplyNixConfigSpecResponse);
+  // feature: nix-config since: 0.9.2
+  rpc GetNixConfigSpec(GetNixConfigSpecRequest) returns (NixConfigSpecRecord);
+  // feature: nix-config since: 0.9.2
+  rpc ListNixConfigSpecs(ListNixConfigSpecsRequest) returns (ListNixConfigSpecsResponse);
+  // feature: nix-config since: 0.9.2
+  rpc DeleteNixConfigSpec(DeleteNixConfigSpecRequest) returns (DeleteNixConfigSpecResponse);
 
   // ClusterUpdate — flake-pinned kcore / host OS rollouts across nodes.
   rpc CreateClusterUpdate(CreateClusterUpdateRequest) returns (CreateClusterUpdateResponse);
@@ -298,6 +321,21 @@ service Controller {
   // Node agent -> controller: batches of Coraza audit events.
   rpc ReportWafEvents(ReportWafEventsRequest) returns (ReportWafEventsResponse);
 
+  // Mail server (Stalwart on a kcoreOS node). Specs travel as camelCase JSON.
+  // feature: mail since: 0.9.1
+  rpc PlanMail(PlanMailRequest) returns (PlanMailResponse);
+  // feature: mail since: 0.9.1
+  rpc CreateMailServer(CreateMailServerRequest) returns (CreateMailServerResponse);
+  // feature: mail since: 0.9.1
+  rpc GetMailServer(GetMailServerRequest) returns (GetMailServerResponse);
+  // feature: mail since: 0.9.1
+  rpc ListMailServers(ListMailServersRequest) returns (ListMailServersResponse);
+  // feature: mail since: 0.9.1
+  rpc DeleteMailServer(DeleteMailServerRequest) returns (DeleteMailServerResponse);
+  // Writes /etc/kcore/mail/admin-secret on the mail server's node.
+  // feature: mail since: 0.9.1
+  rpc SetMailAdminSecret(SetMailAdminSecretRequest) returns (SetMailAdminSecretResponse);
+
   // ObjectStore (RGW) — S3-compatible object storage on Ceph.
   rpc CreateObjectStore(CreateObjectStoreRequest) returns (CreateObjectStoreResponse);
   rpc GetObjectStore(GetObjectStoreRequest) returns (GetObjectStoreResponse);
@@ -313,6 +351,9 @@ service Controller {
   rpc GetOperator(GetOperatorRequest) returns (GetOperatorResponse);
   rpc GrantOperatorRole(GrantOperatorRoleRequest) returns (GrantOperatorRoleResponse);
   rpc RevokeOperatorRole(RevokeOperatorRoleRequest) returns (RevokeOperatorRoleResponse);
+  rpc GrantOperatorPermission(GrantOperatorPermissionRequest) returns (GrantOperatorPermissionResponse);
+  rpc RevokeOperatorPermission(RevokeOperatorPermissionRequest) returns (RevokeOperatorPermissionResponse);
+  rpc ListOperatorGrants(ListOperatorGrantsRequest) returns (ListOperatorGrantsResponse);
   rpc IssueOperatorCert(IssueOperatorCertRequest) returns (IssueOperatorCertResponse);
   
   // Kubernetes cluster lifecycle
@@ -1024,6 +1065,8 @@ enum SecurityGroupTargetKind {
   SECURITY_GROUP_TARGET_KIND_UNSPECIFIED = 0;
   SECURITY_GROUP_TARGET_KIND_VM = 1;
   SECURITY_GROUP_TARGET_KIND_NETWORK = 2;
+  // feature: host-firewall since: 0.9.2
+  SECURITY_GROUP_TARGET_KIND_NODE = 3;
 }
 
 message SecurityGroupRule {
@@ -1034,6 +1077,27 @@ message SecurityGroupRule {
   string source_cidr = 5; // optional, defaults to 0.0.0.0/0
   string target_vm = 6; // optional VM id/name for DNAT target
   bool enable_dnat = 7; // when true, map host_port to target_vm:target_port
+  // feature: host-firewall since: 0.9.2
+  string chain = 8; // empty means the shared host base chain kcore-input
+  // feature: host-firewall since: 0.9.2
+  string action = 9; // accept|drop|reject|jump; default accept
+  // feature: host-firewall since: 0.9.2
+  string jump = 10; // target chain when action is jump
+  // feature: host-firewall since: 0.9.2
+  string iif = 11; // empty means the node attachment interface
+  // feature: host-firewall since: 0.9.2
+  int32 host_port_end = 12; // inclusive range end; 0 means single host_port
+}
+
+message SecurityGroupChain {
+  // feature: host-firewall since: 0.9.2
+  string name = 1;
+  // feature: host-firewall since: 0.9.2
+  string hook = 2; // input|forward|output|"" (empty = regular chain)
+  // feature: host-firewall since: 0.9.2
+  string policy = 3; // continue|accept|drop|return
+  // feature: host-firewall since: 0.9.2
+  int32 priority = 4; // hook chains only
 }
 
 message SecurityGroup {
@@ -1041,6 +1105,8 @@ message SecurityGroup {
   string description = 2;
   repeated SecurityGroupRule rules = 3;
   google.protobuf.Timestamp created_at = 4;
+  // feature: host-firewall since: 0.9.2
+  repeated SecurityGroupChain chains = 5;
 }
 
 message SecurityGroupAttachment {
@@ -1048,6 +1114,10 @@ message SecurityGroupAttachment {
   SecurityGroupTargetKind target_kind = 2;
   string target_id = 3;   // vm id/name or network name
   string target_node = 4; // optional node scope for network attachments
+  // feature: host-firewall since: 0.9.2
+  string interface = 5;   // node attachments: default br0 / management iface
+  // feature: host-firewall since: 0.9.2
+  bool allow_lockout = 6; // node attachments: permit claiming SSH without accept
 }
 
 message CreateSecurityGroupRequest {
@@ -1089,6 +1159,10 @@ message AttachSecurityGroupRequest {
   SecurityGroupTargetKind target_kind = 2;
   string target_id = 3;
   string target_node = 4;
+  // feature: host-firewall since: 0.9.2
+  string interface = 5;
+  // feature: host-firewall since: 0.9.2
+  bool allow_lockout = 6;
 }
 
 message AttachSecurityGroupResponse {
@@ -1178,6 +1252,123 @@ message ListNodeSpecsRequest {}
 
 message ListNodeSpecsResponse {
   repeated NodeSpecRecord nodes = 1;
+}
+
+// Operator NixConfig (kind: NixConfig). spec_json is the canonical camelCase
+// spec; secret file bytes travel only on Apply and are never returned.
+message PlanNixConfigSpecRequest {
+  // feature: nix-config since: 0.9.2
+  string name = 1;
+  // feature: nix-config since: 0.9.2
+  string spec_json = 2;
+}
+
+message PlanNixConfigSpecResponse {
+  // feature: nix-config since: 0.9.2
+  ApplyAction action = 1;
+  // feature: nix-config since: 0.9.2
+  uint64 generation = 2;
+  // feature: nix-config since: 0.9.2
+  repeated string changed_fields = 3;
+  // feature: nix-config since: 0.9.2
+  repeated string refused_fields = 4;
+  // feature: nix-config since: 0.9.2
+  bool ok = 5;
+  // feature: nix-config since: 0.9.2
+  string message = 6;
+  // Nodes the selector resolves to for this plan.
+  // feature: nix-config since: 0.9.2
+  repeated string node_ids = 7;
+}
+
+message NixConfigSecretFile {
+  // feature: nix-config since: 0.9.2
+  // Basename under /etc/kcore/secrets/<config>/.
+  string name = 1;
+  // feature: nix-config since: 0.9.2
+  // Write-only. Omitted on get and list.
+  bytes content = 2;
+}
+
+message ApplyNixConfigSpecRequest {
+  // feature: nix-config since: 0.9.2
+  string name = 1;
+  // feature: nix-config since: 0.9.2
+  string spec_json = 2;
+  // feature: nix-config since: 0.9.2
+  repeated NixConfigSecretFile secrets = 3;
+}
+
+message ApplyNixConfigSpecResponse {
+  // feature: nix-config since: 0.9.2
+  ApplyAction action = 1;
+  // feature: nix-config since: 0.9.2
+  uint64 generation = 2;
+  // feature: nix-config since: 0.9.2
+  repeated string changed_fields = 3;
+  // feature: nix-config since: 0.9.2
+  string message = 4;
+}
+
+message GetNixConfigSpecRequest {
+  // feature: nix-config since: 0.9.2
+  string name = 1;
+}
+
+message NixConfigNodeStatus {
+  // feature: nix-config since: 0.9.2
+  string node_id = 1;
+  // feature: nix-config since: 0.9.2
+  uint64 observed_generation = 2;
+  // pending | waiting | building | applied | failed | reverted | conflict
+  // feature: nix-config since: 0.9.2
+  string phase = 3;
+  // feature: nix-config since: 0.9.2
+  string message = 4;
+  // feature: nix-config since: 0.9.2
+  string sha256 = 5;
+  // feature: nix-config since: 0.9.2
+  string toplevel = 6;
+  // JSON object of kcore.operator.outputs on the node.
+  // feature: nix-config since: 0.9.2
+  string outputs_json = 7;
+}
+
+message NixConfigSpecRecord {
+  // feature: nix-config since: 0.9.2
+  string name = 1;
+  // feature: nix-config since: 0.9.2
+  uint64 generation = 2;
+  // feature: nix-config since: 0.9.2
+  string spec_json = 3;
+  // feature: nix-config since: 0.9.2
+  string operator = 4;
+  // feature: nix-config since: 0.9.2
+  string nix_sha256 = 5;
+  // feature: nix-config since: 0.9.2
+  repeated NixConfigNodeStatus nodes = 6;
+  // Secret file basenames only; content is never returned.
+  // feature: nix-config since: 0.9.2
+  repeated string secret_names = 7;
+}
+
+message ListNixConfigSpecsRequest {}
+
+message ListNixConfigSpecsResponse {
+  // feature: nix-config since: 0.9.2
+  repeated NixConfigSpecRecord configs = 1;
+}
+
+message DeleteNixConfigSpecRequest {
+  // feature: nix-config since: 0.9.2
+  string name = 1;
+}
+
+message DeleteNixConfigSpecResponse {
+  // feature: nix-config since: 0.9.2
+  bool success = 1;
+  // feature: nix-config since: 0.9.2
+  string message = 2;
 }
 
 message ListNodesResponse {
@@ -1422,6 +1613,8 @@ message WhoAmIResponse {
   bool password_set = 6;
   string token_id = 7;
   google.protobuf.Timestamp expires_at = 8;
+  // Effective permission names after expanding role bundles and direct grants.
+  repeated string permissions = 9;
 }
 
 message ChangePasswordRequest {
@@ -2006,8 +2199,8 @@ message AccessControlEntry {
   string required_operator_role = 3;
 }
 
-// Operator RBAC roles (flat cluster-wide).
-// Lattice: read-only < vm-admin < cluster-admin.
+// Operator RBAC roles (flat cluster-wide built-in permission bundles).
+// Lattice: read-only < backup-operator < vm-admin < cluster-admin.
 enum OperatorRoleKind {
   OPERATOR_ROLE_KIND_UNSPECIFIED = 0;
   OPERATOR_ROLE_KIND_READ_ONLY = 1;
@@ -2070,6 +2263,41 @@ message RevokeOperatorRoleRequest {
 
 message RevokeOperatorRoleResponse {
   Operator operator = 1;
+}
+
+message OperatorGrant {
+  string operator_name = 1;
+  string permission = 2;
+  // Empty is cluster-wide; otherwise ceph:<name> or ceph:<name>/pool:<pool>.
+  string scope = 3;
+}
+
+message GrantOperatorPermissionRequest {
+  string operator_name = 1;
+  string permission = 2;
+  string scope = 3;
+}
+
+message GrantOperatorPermissionResponse {
+  OperatorGrant grant = 1;
+}
+
+message RevokeOperatorPermissionRequest {
+  string operator_name = 1;
+  string permission = 2;
+  string scope = 3;
+}
+
+message RevokeOperatorPermissionResponse {
+  bool revoked = 1;
+}
+
+message ListOperatorGrantsRequest {
+  string operator_name = 1;
+}
+
+message ListOperatorGrantsResponse {
+  repeated OperatorGrant grants = 1;
 }
 
 message IssueOperatorCertRequest {
@@ -2263,6 +2491,8 @@ message VolumeInfo {
   // Soft IOPS / bytes-per-second caps (0 = unset).
   int64 qos_iops = 23;
   int64 qos_bps = 24;
+  // CephCluster that owns this volume's pool. Empty for legacy rows.
+  string ceph_cluster = 25;
 }
 
 message CreateVolumeRequest {
@@ -2283,6 +2513,8 @@ message CreateVolumeRequest {
   string rbd_namespace = 10;
   int64 qos_iops = 11;
   int64 qos_bps = 12;
+  // Optional CephCluster name. Empty picks any healthy cluster (managed or external).
+  string ceph_cluster = 13;
 }
 
 message CreateVolumeResponse {
@@ -2308,6 +2540,31 @@ message AttachVolumeRequest {
 message AttachVolumeResponse {
   bool success = 1;
   string message = 2;
+  VolumeInfo volume = 3;
+}
+
+message AttachSharedFilesystemRequest {
+  // feature: shared-filesystem since: 0.9.2
+  string name = 1;
+  // feature: shared-filesystem since: 0.9.2
+  string vm = 2;
+  // SharedFilesystem resource name.
+  // feature: shared-filesystem since: 0.9.2
+  string filesystem = 3;
+  // Mount tag presented to the guest. Empty uses the filesystem name.
+  // feature: shared-filesystem since: 0.9.2
+  string tag = 4;
+  // Host directory virtiofsd shares. Empty uses /var/lib/kcore/virtiofs/<vm>/<tag>.
+  // feature: shared-filesystem since: 0.9.2
+  string source_path = 5;
+}
+
+message AttachSharedFilesystemResponse {
+  // feature: shared-filesystem since: 0.9.2
+  bool success = 1;
+  // feature: shared-filesystem since: 0.9.2
+  string message = 2;
+  // feature: shared-filesystem since: 0.9.2
   VolumeInfo volume = 3;
 }
 
@@ -3164,6 +3421,15 @@ message CephRecoverySpec {
   int32 nearfull_ratio_bp = 5;
 }
 
+message CephExternalCroitSpec {
+  // croit REST API base, normally https://croit-mgmt/api.
+  string api_url = 1;
+  // File on the controller host containing only the bearer API token.
+  string token_file = 2;
+  // read or write. Write may create the pool and client key.
+  string access = 3;
+}
+
 message CephExternalSpec {
   // Comma-separated mon_host list.
   string mon_hosts = 1;
@@ -3171,6 +3437,15 @@ message CephExternalSpec {
   // client.xxx keyring body (cephx). Never returned on get after create.
   string client_keyring = 3;
   string client_name = 4;
+  // Optional external mode label retained for manifest compatibility.
+  string mode = 5;
+  // generic (default) or croit.
+  string provider = 6;
+  // Operator-facing storage UI.
+  string ui_url = 7;
+  // Optional node ids that receive the client config; empty means all clients.
+  repeated string clients = 8;
+  CephExternalCroitSpec croit = 9;
 }
 
 message CephClusterSpec {
@@ -4246,6 +4521,108 @@ message SetIngressSecretRequest {
 message SetIngressSecretResponse {
   bool success = 1;
   repeated string nodes = 2; // nodes the file was written to
+}
+
+// ============================================================================
+// Mail Server (Stalwart)
+// ============================================================================
+
+message MailServerStatus {
+  // feature: mail since: 0.9.1
+  int64 observed_generation = 1;
+  // feature: mail since: 0.9.1
+  string phase = 2; // pending | applying | ready | degraded | failed
+  // feature: mail since: 0.9.1
+  string message = 3;
+  // feature: mail since: 0.9.1
+  bool admin_secret_set = 4;
+  // feature: mail since: 0.9.1
+  bool stalwart_active = 5;
+  // feature: mail since: 0.9.1
+  bool nginx_active = 6;
+  // feature: mail since: 0.9.1
+  string last_push_error = 7;
+}
+
+message MailServer {
+  // feature: mail since: 0.9.1
+  string name = 1;
+  // feature: mail since: 0.9.1
+  int64 generation = 2;
+  // feature: mail since: 0.9.1
+  string spec_json = 3;
+  // feature: mail since: 0.9.1
+  MailServerStatus status = 4;
+  // feature: mail since: 0.9.1
+  google.protobuf.Timestamp created_at = 5;
+  // feature: mail since: 0.9.1
+  google.protobuf.Timestamp updated_at = 6;
+}
+
+message PlanMailRequest {
+  // feature: mail since: 0.9.1
+  string name = 1;
+  // feature: mail since: 0.9.1
+  string spec_json = 2;
+}
+message PlanMailResponse {
+  // feature: mail since: 0.9.1
+  ApplyAction action = 1;
+  // feature: mail since: 0.9.1
+  repeated string changed_fields = 2;
+  // feature: mail since: 0.9.1
+  repeated string errors = 3;
+  // feature: mail since: 0.9.1
+  repeated string warnings = 4;
+  // feature: mail since: 0.9.1
+  string nix_fragment = 5;
+  // feature: mail since: 0.9.1
+  bool admin_secret_set = 6;
+}
+
+message CreateMailServerRequest {
+  // feature: mail since: 0.9.1
+  string name = 1;
+  // feature: mail since: 0.9.1
+  string spec_json = 2;
+  // Optional: write the admin secret in the same call. Empty leaves an
+  // existing secret alone; create fails when none has been set yet.
+  // feature: mail since: 0.9.1
+  bytes admin_secret = 3;
+}
+message CreateMailServerResponse {
+  // feature: mail since: 0.9.1
+  bool success = 1;
+  // feature: mail since: 0.9.1
+  MailServer server = 2;
+  // feature: mail since: 0.9.1
+  ApplyAction action = 3;
+  // feature: mail since: 0.9.1
+  repeated string changed_fields = 4;
+}
+// feature: mail since: 0.9.1
+message GetMailServerRequest { string name = 1; }
+// feature: mail since: 0.9.1
+message GetMailServerResponse { MailServer server = 1; }
+message ListMailServersRequest {}
+// feature: mail since: 0.9.1
+message ListMailServersResponse { repeated MailServer servers = 1; }
+// feature: mail since: 0.9.1
+message DeleteMailServerRequest { string name = 1; }
+// feature: mail since: 0.9.1
+message DeleteMailServerResponse { bool success = 1; }
+
+message SetMailAdminSecretRequest {
+  // feature: mail since: 0.9.1
+  string name = 1; // MailServer name
+  // feature: mail since: 0.9.1
+  bytes content = 2;
+}
+message SetMailAdminSecretResponse {
+  // feature: mail since: 0.9.1
+  bool success = 1;
+  // feature: mail since: 0.9.1
+  string node = 2;
 }
 
 // ============================================================================

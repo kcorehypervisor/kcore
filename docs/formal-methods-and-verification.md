@@ -39,9 +39,7 @@ This is a form of lightweight formal verification. Every `cargo build` is a proo
 
 **Where it applies in kcore-rust:**
 
-- `nix_escape` and `sanitize_nix_attr_key` in `crates/controller/src/nixgen.rs`
-- `select_node` in `crates/controller/src/scheduler.rs`
-- Disk path validation logic in `crates/node-agent/src/grpc/admin.rs`
+Path validation is the part CI model-checks. `nix_escape` and `sanitize_nix_attr_key` are proptest, not the Kani job. `select_node` is not a Kani harness. See Phase 2 below for the three proofs the workflow runs.
 
 ### proptest (property-based testing)
 
@@ -146,17 +144,28 @@ proptest! {
 
 **Why this layer:** Kani gives exhaustive guarantees within bounds, upgrading from "probably correct for 2 000 random inputs" (proptest) to "provably correct for **all** ASCII inputs up to `MAX_INPUT_LEN` bytes" (currently 4). This matters for security-sensitive escaping where a single missed byte enables arbitrary Nix evaluation or directory traversal.
 
-**Harnesses currently proven:**
+**What CI actually proves.** `.github/workflows/formal-checks.yml` runs three harnesses, and only these:
 
-1. **`nix_escape` never panics** — for all ASCII strings up to `MAX_INPUT_LEN` bytes.
-2. **`nix_escape` output is always safely escaped** — soundness of the security boundary.
-3. **`sanitize_nix_attr_key` preserves char count** — 1-to-1 mapping property.
-4. **`sanitize_nix_attr_key` charset** — output is in `[A-Za-z0-9_-]`.
-5. **`path_segments_include_dot_dot` never panics** — total function on bounded input.
-6. **`assert_safe_path` never panics** — total function on bounded input.
-7. **`assert_safe_path` acceptance is sound** — accepted inputs are non-empty, NUL-free, and contain no `..` segment under either separator.
-8. **`validate_safe_segment` never panics** — total function on bounded input.
-9. **`validate_safe_segment` acceptance is sound** — accepted segments are non-empty, NUL-free, separator-free, not `.`/`..`, no leading `-`.
+1. `dot_dot_check_never_panics` — `path_segments_include_dot_dot` returns on ASCII inputs up to 4 bytes.
+2. `assert_safe_path_never_panics` — `assert_safe_path` returns on the same bound.
+3. `assert_safe_path_acceptance_implies_safe` — an accepted path is non-empty, has no NUL, and has no `..` segment.
+
+The crate still contains other `#[kani::proof]` functions (`nix_escape_output_is_always_safe`, `sanitize_nix_attr_key_properties`, `segment_validation_never_panics`, `segment_acceptance_implies_safe`). The workflow does not run them. The Nix-escaping and attribute-key harnesses `kani::assume` the input length is at most 1 byte, so they are not a proof of those functions. Proptest covers that code. Do not describe CI as nine Kani proofs, and do not describe Kani as checking `nix_escape`.
+
+**TLC.** `make test-tla` (`scripts/check-tla.sh`) model-checks these specs. The invariants are whatever each `.cfg` lists. They are bounded models, not a proof of the Rust controllers.
+
+| Spec | Invariants the config checks |
+| --- | --- |
+| `specs/tla/ControllerNodeReconcile` | `TypeOK`, `Safety_ActiveReachableOrNoReachable`, `Safety_HeartbeatCountersNatural` |
+| `specs/tla/ControllerReplication` | `TypeOK`, `NoDoubleApply`, `DeterministicWinner`, `NoManualRequired`, `CompensatedConflictsHaveLoser`, `HeadsAgreeWhenConverged`, plus liveness `Liveness_EventualConvergenceAfterWork` |
+| `specs/tla/CrossDcReplication` | `TypeOK`, `NoDoubleApply`, `IntraDcSubsetSafety`, `CrossDcEventualPropagationCandidate`, plus liveness `Liveness_CrossDcConvergesAfterWork` |
+| `specs/tla/DiskLayoutReconcile` | `TypeOK`, `Safety_AppliedImpliesSafe`, `Safety_ObservedNeverAheadOfGeneration`, `Safety_TerminalPhasesObservedCurrentGen` |
+| `specs/tla/model/CompensationExecutor` | `TypeInvariant`, `ExecutedTasksAreTerminal`, `PendingTasksNotCompleted`, `RetryBound`, `FailedTasksExhaustedRetries`, `NoDuplicatesInQueue` |
+| `specs/tla/model/ReplicationReservations` | `TypeInvariant`, `CapacityNotExceeded`, `UniqueReservationIds`, `DistinctSourceAndTarget`, `PositiveReservationSize`, `ValidPriorities`, `NoDuplicateVolumeReservations`, `NonNegativeAllocations` |
+| `specs/tla/model/ControllerNodeReconcile` | `TypeOK`, `AppliedNeverExceedsDesired`, `ReadyMeansConverged`, `InflightIffRebuilding`, `RebuildingIsBehind` |
+| `specs/tla/model/DiskLayoutReconcile` | `TypeOK`, `NoApplyWithoutApproval`, `AppliedMatchesGeneration`, `RefusedIsNotApproved` |
+
+The `model/` copies are a separate design model. Same module names, different directory. TLC does not treat them as the product specs.
 
 **How to run locally:**
 
@@ -167,20 +176,7 @@ make kani                 # cargo kani -p kcore-sanitize --jobs 2 --output-forma
 # locally, override parallelism with KANI_JOBS=4 make kani if you have memory headroom
 ```
 
-**CI:** the `kani-shard` matrix job in `.github/workflows/formal-checks.yml` pins `kani-verifier` to a known version (`KANI_VERSION` env var, currently `0.67.0`) and fans the 9 `#[kani::proof]` harnesses out across one runner per harness. The aggregator job `kani` (`needs: [kani-shard]`) keeps the stable `formal-checks / kani` status check green for branch-protection.
-
-Why per-harness sharding rather than a single job with `--jobs N`:
-
-1. Wall-clock parallelism is much higher (~9× vs sequential), so even the slowest harness no longer gates the rest.
-2. Each runner verifies exactly one harness, so the 4 vCPU / 16 GB `ubuntu-latest` budget is never threatened by multiple in-flight CBMC processes (peak RAM is the single harness's footprint, typically <4 GB).
-3. A regression in one harness fails just that shard rather than masking later harnesses behind it.
-
-Two non-obvious CI requirements that bit earlier single-job attempts:
-
-1. `--jobs` was stabilised in `kani-verifier` 0.63, so it no longer needs (and on newer Kani it actively rejects) `-Z unstable-options`. With per-harness sharding we no longer use `--jobs` in CI at all.
-2. `--jobs N` with `N > 1` previously needed `--output-format terse` (`Conflicting options: --jobs requires '--output-format=terse'`). We keep `--output-format terse` in the matrix step anyway because it produces parseable, line-oriented logs.
-
-**Cache strategy:** the toolchain cache (`~/.cargo/bin/cargo-kani`, `~/.cargo/bin/kani`, `~/.kani/`) is keyed only on `KANI_VERSION` (NOT on `matrix.harness`) so all 9 shards share the same cache slot. The cache is saved **immediately after install completes**, before the proof step runs, because GitHub Actions does not execute steps after a job-level cancellation (manual Cancel, OOM, or hard timeout) even when guarded with `if: always()`. On a cold cache, the 9 shards race to install and then race to save under the same key; GHA serialises the saves and the first one wins (the others log a no-op warning, masked with `continue-on-error`). Every subsequent run on the same `KANI_VERSION` skips install entirely (~30 s vs ~5–10 min).
+**CI:** the `kani` job in `.github/workflows/formal-checks.yml` pins `kani-verifier` (`KANI_VERSION`, currently `0.67.0`) and runs the three path-scanner harnesses listed above, one after another, with `--harness` and `--jobs 2`. It does not run the other proofs in the crate. `make kani` does: it is `cargo kani -p kcore-sanitize` with no harness filter.
 
 **Per-harness performance:** the slowest harness historically was `dot_dot_check_never_panics` (~9 min CBMC time) because `path_segments_include_dot_dot` used `path.split([…]).any(…)`, which forced Kani to symbolically execute Rust's `core::str::pattern` machinery. It was rewritten as a flat byte loop (functionally equivalent for the ASCII separators `/` and `\\`), bringing the harness back into the seconds range and making the matrix wall-clock budget realistic.
 

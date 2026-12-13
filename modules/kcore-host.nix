@@ -145,6 +145,7 @@ in
     ./kcore-branding.nix
     ./kcore-ceph.nix
     ./kcore-containers.nix
+    ./kcore-host-firewall.nix
     ./kcore-ingress.nix
     ./kcore-mail.nix
     ./kcore-metrics.nix

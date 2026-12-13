@@ -368,11 +368,13 @@ pub fn diff_ssh_key(stored_public_key: &str, incoming_public_key: &str) -> SpecD
 pub struct SecurityGroupApply<'a> {
     pub description: &'a str,
     pub rules: &'a [controller_proto::SecurityGroupRule],
+    pub chains: &'a [controller_proto::SecurityGroupChain],
 }
 
 pub fn diff_security_group(
     stored: &SecurityGroupRow,
     stored_rules: &[SecurityGroupRuleRow],
+    stored_chains: &[crate::db::SecurityGroupChainRow],
     incoming: &SecurityGroupApply<'_>,
 ) -> SpecDiff {
     let mut diff = SpecDiff::default();
@@ -385,7 +387,20 @@ pub fn diff_security_group(
         diff.mutable.push("rules".into());
     }
 
+    if !chains_match(stored_chains, incoming.chains) {
+        diff.mutable.push("chains".into());
+    }
+
     diff
+}
+
+fn normalize_action(action: &str) -> String {
+    let a = action.trim().to_ascii_lowercase();
+    if a.is_empty() {
+        "accept".to_string()
+    } else {
+        a
+    }
 }
 
 fn rules_match(
@@ -400,7 +415,20 @@ fn rules_match(
     // the diff side already lower-cased the incoming spec — so a stored
     // "TCP" vs incoming "tcp" used to look like a real change and trigger
     // a spurious reconcile on every re-apply.
-    let mut stored_keys: Vec<(String, i32, i32, String, String, bool)> = stored
+    type RuleKey = (
+        String,
+        i32,
+        i32,
+        String,
+        String,
+        bool,
+        String,
+        String,
+        String,
+        String,
+        i32,
+    );
+    let mut stored_keys: Vec<RuleKey> = stored
         .iter()
         .map(|r| {
             (
@@ -410,10 +438,15 @@ fn rules_match(
                 r.source_cidr.clone(),
                 r.target_vm.clone(),
                 r.enable_dnat,
+                r.chain.clone(),
+                normalize_action(&r.action),
+                r.jump.clone(),
+                r.iif.clone(),
+                r.host_port_end,
             )
         })
         .collect();
-    let mut incoming_keys: Vec<(String, i32, i32, String, String, bool)> = incoming
+    let mut incoming_keys: Vec<RuleKey> = incoming
         .iter()
         .map(|r| {
             (
@@ -427,6 +460,59 @@ fn rules_match(
                 r.source_cidr.clone(),
                 r.target_vm.clone(),
                 r.enable_dnat,
+                r.chain.clone(),
+                normalize_action(&r.action),
+                r.jump.clone(),
+                r.iif.clone(),
+                r.host_port_end,
+            )
+        })
+        .collect();
+    stored_keys.sort();
+    incoming_keys.sort();
+    stored_keys == incoming_keys
+}
+
+fn chains_match(
+    stored: &[crate::db::SecurityGroupChainRow],
+    incoming: &[controller_proto::SecurityGroupChain],
+) -> bool {
+    if stored.len() != incoming.len() {
+        return false;
+    }
+    let mut stored_keys: Vec<(String, String, String, i32)> = stored
+        .iter()
+        .map(|c| {
+            (
+                c.name.clone(),
+                c.hook.to_ascii_lowercase(),
+                {
+                    let p = c.policy.trim().to_ascii_lowercase();
+                    if p.is_empty() {
+                        "return".to_string()
+                    } else {
+                        p
+                    }
+                },
+                c.priority,
+            )
+        })
+        .collect();
+    let mut incoming_keys: Vec<(String, String, String, i32)> = incoming
+        .iter()
+        .map(|c| {
+            (
+                c.name.clone(),
+                c.hook.to_ascii_lowercase(),
+                {
+                    let p = c.policy.trim().to_ascii_lowercase();
+                    if p.is_empty() {
+                        "return".to_string()
+                    } else {
+                        p
+                    }
+                },
+                c.priority,
             )
         })
         .collect();
@@ -1030,6 +1116,11 @@ mod tests {
             source_cidr: String::new(),
             target_vm: String::new(),
             enable_dnat: false,
+            chain: String::new(),
+            action: "accept".into(),
+            jump: String::new(),
+            iif: String::new(),
+            host_port_end: 0,
         }
     }
 
@@ -1042,6 +1133,11 @@ mod tests {
             source_cidr: String::new(),
             target_vm: String::new(),
             enable_dnat: false,
+            chain: String::new(),
+            action: "accept".into(),
+            jump: String::new(),
+            iif: String::new(),
+            host_port_end: 0,
         }
     }
 
@@ -1053,8 +1149,9 @@ mod tests {
         let apply = SecurityGroupApply {
             description: "allow http",
             rules: &incoming_rules,
+            chains: &[],
         };
-        let diff = diff_security_group(&row, &rules, &apply);
+        let diff = diff_security_group(&row, &rules, &[], &apply);
         assert!(diff.is_unchanged(), "got {diff:?}");
     }
 
@@ -1066,8 +1163,9 @@ mod tests {
         let apply = SecurityGroupApply {
             description: "allow http v2",
             rules: &incoming_rules,
+            chains: &[],
         };
-        let diff = diff_security_group(&row, &rules, &apply);
+        let diff = diff_security_group(&row, &rules, &[], &apply);
         assert_eq!(diff.mutable, vec!["description".to_string()]);
     }
 
@@ -1081,8 +1179,9 @@ mod tests {
         let apply = SecurityGroupApply {
             description: "allow http",
             rules: &incoming_rules,
+            chains: &[],
         };
-        let diff = diff_security_group(&row, &rules, &apply);
+        let diff = diff_security_group(&row, &rules, &[], &apply);
         assert!(diff.mutable.contains(&"rules".to_string()));
     }
 
@@ -1103,8 +1202,9 @@ mod tests {
         let apply = SecurityGroupApply {
             description: "allow http",
             rules: &incoming_rules,
+            chains: &[],
         };
-        let diff = diff_security_group(&row, &rules, &apply);
+        let diff = diff_security_group(&row, &rules, &[], &apply);
         assert!(
             diff.is_unchanged(),
             "TCP vs tcp must compare equal, got {diff:?}"
@@ -1305,6 +1405,11 @@ mod proptests {
             source_cidr: cidr,
             target_vm: vm,
             enable_dnat: dnat,
+            chain: String::new(),
+            action: "accept".into(),
+            jump: String::new(),
+            iif: String::new(),
+            host_port_end: 0,
         }
     }
 
@@ -1321,6 +1426,11 @@ mod proptests {
             source_cidr: cidr,
             target_vm: vm,
             enable_dnat: dnat,
+            chain: String::new(),
+            action: "accept".into(),
+            jump: String::new(),
+            iif: String::new(),
+            host_port_end: 0,
         }
     }
 
@@ -1360,11 +1470,8 @@ mod proptests {
                 incoming.push(make_incoming_rule(seeds.len(), &extra_seed));
             }
 
-            let apply = SecurityGroupApply {
-                description: &incoming_desc,
-                rules: &incoming,
-            };
-            let diff = diff_security_group(&row, &stored, &apply);
+            let apply = SecurityGroupApply { description: &incoming_desc, rules: &incoming, chains: &[] };
+            let diff = diff_security_group(&row, &stored, &[], &apply);
 
             let mut all = diff.mutable.clone();
             all.extend(diff.immutable.iter().cloned());
@@ -1410,11 +1517,8 @@ mod proptests {
                 .enumerate()
                 .map(|(i, s)| make_incoming_rule(i, s))
                 .collect();
-            let apply = SecurityGroupApply {
-                description: &description,
-                rules: &incoming,
-            };
-            let diff = diff_security_group(&row, &stored, &apply);
+            let apply = SecurityGroupApply { description: &description, rules: &incoming, chains: &[] };
+            let diff = diff_security_group(&row, &stored, &[], &apply);
             prop_assert!(
                 diff.is_unchanged(),
                 "reflexive apply produced a diff: mutable={:?} immutable={:?}",
@@ -1457,10 +1561,10 @@ mod proptests {
                 shuffled.swap(i, j);
             }
 
-            let apply_a = SecurityGroupApply { description: "d", rules: &incoming };
-            let apply_b = SecurityGroupApply { description: "d", rules: &shuffled };
-            let diff_a = diff_security_group(&row, &stored, &apply_a);
-            let diff_b = diff_security_group(&row, &stored, &apply_b);
+            let apply_a = SecurityGroupApply { description: "d", rules: &incoming, chains: &[] };
+            let apply_b = SecurityGroupApply { description: "d", rules: &shuffled, chains: &[] };
+            let diff_a = diff_security_group(&row, &stored, &[], &apply_a);
+            let diff_b = diff_security_group(&row, &stored, &[], &apply_b);
             prop_assert_eq!(diff_a, diff_b);
         }
 
@@ -1486,8 +1590,8 @@ mod proptests {
 
             let stored = vec![stored_rule];
             let incoming = vec![incoming_rule];
-            let apply = SecurityGroupApply { description: "d", rules: &incoming };
-            let diff = diff_security_group(&row, &stored, &apply);
+            let apply = SecurityGroupApply { description: "d", rules: &incoming, chains: &[] };
+            let diff = diff_security_group(&row, &stored, &[], &apply);
             prop_assert!(
                 diff.is_unchanged(),
                 "case mismatch must not produce a diff, got {diff:?}"

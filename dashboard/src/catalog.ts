@@ -321,6 +321,20 @@ function rules(v: Values): Init<typeof SecurityGroupRuleSchema>[] {
     sourceCidr: text(item, "source_cidr"),
     targetVm: text(item, "target_vm"),
     enableDnat: flag(item, "enable_dnat"),
+    chain: text(item, "chain"),
+    action: text(item, "action"),
+    jump: text(item, "jump"),
+    iif: text(item, "iif"),
+    hostPortEnd: int(item, "host_port_end"),
+  }));
+}
+
+function chains(v: Values) {
+  return records(v, "chains").map((item) => ({
+    name: text(item, "name"),
+    hook: text(item, "hook"),
+    policy: text(item, "policy"),
+    priority: int(item, "priority"),
   }));
 }
 
@@ -328,7 +342,8 @@ function targetKind(v: Values): SecurityGroupTargetKind {
   const kind = required(v, "target_kind").toLowerCase();
   if (kind === "vm") return SecurityGroupTargetKind.VM;
   if (kind === "network") return SecurityGroupTargetKind.NETWORK;
-  throw new FormError(`target_kind must be vm or network, got ${kind}`);
+  if (kind === "node") return SecurityGroupTargetKind.NODE;
+  throw new FormError(`target_kind must be vm, network, or node, got ${kind}`);
 }
 
 const CEPH_ROLES = ["full", "mon", "osd"];
@@ -1073,21 +1088,21 @@ export const RESOURCES: Resource[] = [
     terraform: ["kcore_security_group", "kcore_security_group_attachment"],
     kctl: "security-group list",
     idField: "name",
-    fields: [f("name", "Name", true), f("description", "Description"), list("rules", "Rules")],
+    fields: [f("name", "Name", true), f("description", "Description"), list("rules", "Rules"), list("chains", "Chains")],
     list: async () => rowsOf(await controller.listSecurityGroups({}), "security_groups"),
     create: async (v) =>
-      ok(await controller.createSecurityGroup({ securityGroup: { name: required(v, "name"), description: text(v, "description"), rules: rules(v) } })),
+      ok(await controller.createSecurityGroup({ securityGroup: { name: required(v, "name"), description: text(v, "description"), rules: rules(v), chains: chains(v) } })),
     inspect: async (key) => {
       const resp = rowOf(await controller.getSecurityGroup({ name: key }));
       const group = (resp.security_group ?? {}) as Row;
-      return { detail: { ...group, attachments: resp.attachments }, spec: { name: group.name, description: group.description, rules: group.rules } };
+      return { detail: { ...group, attachments: resp.attachments }, spec: { name: group.name, description: group.description, rules: group.rules, chains: group.chains } };
     },
     actions: [
-      act("attach", "Attach", false, [pick("target_kind", "Target kind", ["vm", "network"], true), f("target_id", "Target id", true), f("target_node", "Target node")], async (v) => {
-        await controller.attachSecurityGroup({ securityGroup: ident(v), targetKind: targetKind(v), targetId: required(v, "target_id"), targetNode: text(v, "target_node") });
+      act("attach", "Attach", false, [pick("target_kind", "Target kind", ["vm", "network", "node"], true), f("target_id", "Target id", true), f("target_node", "Target node"), f("interface", "Interface"), f("allow_lockout", "Allow lockout")], async (v) => {
+        await controller.attachSecurityGroup({ securityGroup: ident(v), targetKind: targetKind(v), targetId: required(v, "target_id"), targetNode: text(v, "target_node"), interface: text(v, "interface"), allowLockout: flag(v, "allow_lockout") });
         return { ok: true };
       }),
-      act("detach", "Detach", true, [pick("target_kind", "Target kind", ["vm", "network"], true), f("target_id", "Target id", true), f("target_node", "Target node")], async (v) => {
+      act("detach", "Detach", true, [pick("target_kind", "Target kind", ["vm", "network", "node"], true), f("target_id", "Target id", true), f("target_node", "Target node")], async (v) => {
         await controller.detachSecurityGroup({ securityGroup: ident(v), targetKind: targetKind(v), targetId: required(v, "target_id"), targetNode: text(v, "target_node") });
         return { ok: true };
       }),
