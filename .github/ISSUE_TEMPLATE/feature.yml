@@ -1,0 +1,16 @@
+name: Feature
+description: A change to a manifest, command, or doc
+labels: []
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you need to do
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: What you do today instead
+    validations:
+      required: false
