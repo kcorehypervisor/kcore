@@ -1387,7 +1387,7 @@ message NodeManagementConfig {
 
 message InterfaceAddress {
   string name = 1;           // kernel interface name, e.g. "enp2s0f1np1"
-  repeated string cidrs = 2; // IPv4 CIDR, e.g. "198.51.100.2/24"
+  repeated string cidrs = 2; // IPv4 CIDR, e.g. "10.10.5.2/24"
 }
 
 message GetInstallStateRequest {}
