@@ -609,10 +609,24 @@ fn validate_disk_path(path: &str, field: &str) -> Result<(), Status> {
 }
 
 fn validate_apply_ceph_config_args(ceph_nix: &str, fsid: &str) -> Result<(), Status> {
-    if ceph_nix.trim().is_empty() || fsid.trim().is_empty() {
+    if ceph_nix.trim().is_empty() {
+        return Err(Status::invalid_argument("ceph_nix is required"));
+    }
+    // A client-only fragment installs the package and maps someone else's
+    // cluster. It has no mon to mkfs, so the fsid can arrive later with the
+    // keyring.
+    if !ceph_nix_is_client_only(ceph_nix) && fsid.trim().is_empty() {
         return Err(Status::invalid_argument("ceph_nix and fsid are required"));
     }
     Ok(())
+}
+
+/// True when the fragment is the external-client role: Ceph tools, no daemon.
+fn ceph_nix_is_client_only(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.split('#').next().unwrap_or(line);
+        line.contains("clientOnly") && line.contains("true")
+    })
 }
 
 async fn sync_bundled_ceph_module() -> Result<(), Status> {
@@ -3869,6 +3883,8 @@ impl proto::node_admin_server::NodeAdmin for AdminService {
         // RPC before the controller ever saw the keyring — the retry minted a
         // second key set over a mon that already had the first.
         let tools = ceph_authtool_present();
+        let client_only =
+            !req.mon && !req.mgr && !req.osd && ceph_nix_is_client_only(&req.ceph_nix);
         if req.rebuild && (nix_changed || !tools) {
             let apply_id = format!("ceph-{}", uuid_like_suffix());
             write_apply_state(&apply_id, NIX_APPLY_RUNNING, "queued");
@@ -3892,6 +3908,21 @@ impl proto::node_admin_server::NodeAdmin for AdminService {
                 keyring: stored_bootstrap_bytes(&req.fsid),
                 apply_id,
                 daemons_started: false,
+            }));
+        }
+
+        if client_only {
+            if !tools {
+                return Err(Status::failed_precondition(
+                    "ceph client tools are not installed; retry with rebuild",
+                ));
+            }
+            return Ok(Response::new(proto::ApplyCephConfigResponse {
+                success: true,
+                message: format!("Ceph client tools current at {CEPH_NIX_PATH}"),
+                keyring: Vec::new(),
+                apply_id: String::new(),
+                daemons_started: true,
             }));
         }
 
@@ -4692,7 +4723,9 @@ impl proto::node_admin_server::NodeAdmin for AdminService {
             ));
         }
         // Drop the empty teardown/installer stub so later checks stay clear.
-        if !ceph_nix.trim().is_empty() {
+        // A clientOnly fragment is the package install for this external
+        // cluster; removing it would take rbd off the agent's PATH.
+        if !ceph_nix.trim().is_empty() && !ceph_nix_is_client_only(&ceph_nix) {
             let _ = tokio::fs::remove_file(CEPH_NIX_PATH).await;
         }
         let changed = write_external_client_config(
@@ -7532,6 +7565,344 @@ impl proto::node_admin_server::NodeAdmin for AdminService {
         }
     }
 
+    async fn check_operator_nix(
+        &self,
+        request: Request<proto::CheckOperatorNixRequest>,
+    ) -> Result<Response<proto::CheckOperatorNixResponse>, Status> {
+        auth::require_peer(&request, &[CN_CONTROLLER_PREFIX])?;
+        let req = request.into_inner();
+        let _guard = self.apply_lock.lock().await;
+        let temp = tempfile::Builder::new()
+            .prefix("kcore-operator-nix-check-")
+            .tempdir()
+            .map_err(|e| Status::internal(format!("creating operator Nix staging: {e}")))?;
+        let staging = temp.path().join("host");
+        let staging_secrets = temp.path().join("secrets");
+        let paths = crate::operator_nix::OperatorNixPaths::default();
+        let fragments = req.fragments;
+        let classify_conflict = req.classify_conflict;
+        let result = tokio::task::spawn_blocking(move || {
+            let _temp = temp;
+            crate::operator_nix::check(
+                &paths,
+                &staging,
+                &staging_secrets,
+                &fragments,
+                classify_conflict,
+            )
+        })
+        .await
+        .map_err(|e| Status::internal(format!("operator Nix check join: {e}")))?
+        .map_err(|e| {
+            if e == crate::operator_nix::FLAKE_REQUIRED {
+                Status::failed_precondition(e)
+            } else {
+                Status::invalid_argument(e)
+            }
+        })?;
+
+        Ok(Response::new(proto::CheckOperatorNixResponse {
+            ok: result.ok,
+            message: result.message,
+            restart_units: result.restart_units,
+            reboot_required: result.reboot_required,
+            conflict: result.conflict,
+            conflict_fragment: result.conflict_fragment,
+        }))
+    }
+
+    async fn apply_operator_nix(
+        &self,
+        request: Request<proto::ApplyOperatorNixRequest>,
+    ) -> Result<Response<proto::ApplyOperatorNixResponse>, Status> {
+        auth::require_peer(&request, &[CN_CONTROLLER_PREFIX])?;
+        let req = request.into_inner();
+        let _guard = self.apply_lock.lock().await;
+        let paths = crate::operator_nix::OperatorNixPaths::default();
+        if !paths.host_dir.join("flake.nix").is_file() {
+            return Err(Status::failed_precondition(
+                crate::operator_nix::FLAKE_REQUIRED,
+            ));
+        }
+        let observed = crate::operator_nix::read_generation(&paths.generation_file);
+        if req.generation <= observed {
+            return Err(Status::failed_precondition(format!(
+                "generation {} must be greater than confirmed operator Nix generation {}",
+                req.generation, observed
+            )));
+        }
+        if let Some(armed) = crate::system_update::read_operator_nix_guard() {
+            if req.generation <= armed.generation {
+                return Err(Status::failed_precondition(format!(
+                    "generation {} must be greater than in-flight operator Nix generation {}",
+                    req.generation, armed.generation
+                )));
+            }
+        }
+
+        let generation = req.generation;
+        let fragments = req.fragments;
+        let apply_id = format!("operator-nix-{generation}-{}", uuid_like_suffix());
+        let apply_state = crate::operator_nix::OperatorNixApplyState {
+            generation,
+            phase: "building".into(),
+            message: "nixos-rebuild test+switch queued".into(),
+            apply_id: apply_id.clone(),
+            toplevel: String::new(),
+        };
+        let blocking_paths = paths.clone();
+        let blocking_state = apply_state.clone();
+        let backup_dir = paths.backup_root.join(generation.to_string());
+        let blocking_backup = backup_dir.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            crate::operator_nix::backup_set(
+                &blocking_paths.operator_dir,
+                &blocking_paths.secrets_root,
+                &blocking_backup,
+                &fragments,
+            )?;
+            if let Err(e) = crate::operator_nix::write_set(
+                &blocking_paths.operator_dir,
+                &blocking_paths.secrets_root,
+                generation,
+                &fragments,
+            ) {
+                let _ = crate::operator_nix::restore_backup(
+                    &blocking_paths.operator_dir,
+                    &blocking_paths.secrets_root,
+                    &blocking_backup,
+                );
+                return Err(e);
+            }
+            let (_, current_toplevel) = crate::system_update::current_generations();
+            if let Err(e) = crate::system_update::arm_operator_nix_guard(
+                generation,
+                &current_toplevel,
+                &blocking_backup,
+            ) {
+                let _ = crate::operator_nix::restore_backup(
+                    &blocking_paths.operator_dir,
+                    &blocking_paths.secrets_root,
+                    &blocking_backup,
+                );
+                let _ = std::fs::remove_dir_all(&blocking_backup);
+                return Err(e);
+            }
+            crate::operator_nix::write_apply_state(&blocking_paths.status_file, &blocking_state)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("operator Nix apply join: {e}")))?
+        .map_err(Status::invalid_argument)?;
+
+        let status_path = paths.status_file.display();
+        let script = format!(
+            r#"export PATH="/run/current-system/sw/bin:$PATH"
+if nixos-rebuild test --flake /etc/nixos#kcore && nixos-rebuild switch --flake /etc/nixos#kcore; then
+  top=$(readlink -f /run/current-system)
+  printf '{{"generation":%s,"phase":"pending","message":"switch completed; waiting for controller confirmation","applyId":"%s","toplevel":"%s"}}\n' '{generation}' '{apply_id}' "$top" > '{status_path}.tmp'
+  mv -f '{status_path}.tmp' '{status_path}'
+else
+  rc=$?
+  printf '{{"generation":%s,"phase":"failed","message":"nixos-rebuild test+switch failed","applyId":"%s","toplevel":""}}\n' '{generation}' '{apply_id}' > '{status_path}.tmp'
+  mv -f '{status_path}.tmp' '{status_path}'
+  systemctl start --no-block {guard_unit}.service
+  exit "$rc"
+fi"#,
+            guard_unit = crate::system_update::OPERATOR_NIX_GUARD_UNIT,
+        );
+        let _ = Command::new("systemctl")
+            .args(["stop", "kcore-operator-nix-rebuild.service"])
+            .output()
+            .await;
+        let _ = Command::new("systemctl")
+            .args(["reset-failed", "kcore-operator-nix-rebuild.service"])
+            .output()
+            .await;
+        let out = Command::new("systemd-run")
+            .args([
+                "--unit=kcore-operator-nix-rebuild",
+                "--collect",
+                "--property=Type=exec",
+                "--",
+                "bash",
+                "-c",
+                &script,
+            ])
+            .output()
+            .await;
+        let out = match out {
+            Ok(out) => out,
+            Err(error) => {
+                let restore_paths = paths.clone();
+                let restore_backup = backup_dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    let restore = crate::operator_nix::restore_backup(
+                        &restore_paths.operator_dir,
+                        &restore_paths.secrets_root,
+                        &restore_backup,
+                    );
+                    let _ = crate::system_update::disarm_operator_nix_guard(generation);
+                    restore
+                })
+                .await
+                .map_err(|e| Status::internal(format!("operator Nix restore join: {e}")))?
+                .map_err(Status::internal)?;
+                return Err(Status::internal(format!(
+                    "launching operator Nix rebuild: {error}"
+                )));
+            }
+        };
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let restore_paths = paths.clone();
+            let restore_backup = backup_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                let restore = crate::operator_nix::restore_backup(
+                    &restore_paths.operator_dir,
+                    &restore_paths.secrets_root,
+                    &restore_backup,
+                );
+                let _ = crate::system_update::disarm_operator_nix_guard(generation);
+                restore
+            })
+            .await
+            .map_err(|e| Status::internal(format!("operator Nix restore join: {e}")))?
+            .map_err(Status::internal)?;
+            return Err(Status::internal(format!(
+                "operator Nix rebuild launch failed: {stderr}"
+            )));
+        }
+
+        info!(
+            generation,
+            %apply_id,
+            "ApplyOperatorNix accepted with independent revert guard"
+        );
+        Ok(Response::new(proto::ApplyOperatorNixResponse {
+            accepted: true,
+            message: format!(
+                "operator Nix generation {generation} accepted; switch guard armed for {}s",
+                crate::system_update::OPERATOR_NIX_GUARD_SECONDS
+            ),
+            apply_id,
+        }))
+    }
+
+    async fn confirm_operator_nix(
+        &self,
+        request: Request<proto::ConfirmOperatorNixRequest>,
+    ) -> Result<Response<proto::ConfirmOperatorNixResponse>, Status> {
+        auth::require_peer(&request, &[CN_CONTROLLER_PREFIX])?;
+        let generation = request.into_inner().generation;
+        let _guard = self.apply_lock.lock().await;
+        let disarmed = tokio::task::spawn_blocking(move || {
+            crate::system_update::disarm_operator_nix_guard(generation)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("operator Nix confirm join: {e}")))?
+        .map_err(Status::internal)?;
+        let Some(_) = disarmed else {
+            return Ok(Response::new(proto::ConfirmOperatorNixResponse {
+                confirmed: false,
+                message: format!("no armed operator Nix guard matching generation {generation}"),
+            }));
+        };
+
+        let paths = crate::operator_nix::OperatorNixPaths::default();
+        crate::operator_nix::write_generation(&paths.generation_file, generation)
+            .map_err(Status::internal)?;
+        let (_, toplevel) = crate::system_update::current_generations();
+        let state = crate::operator_nix::OperatorNixApplyState {
+            generation,
+            phase: "applied".into(),
+            message: format!("confirmed operator Nix generation {generation}"),
+            apply_id: crate::operator_nix::read_apply_state(&paths.status_file)
+                .map(|s| s.apply_id)
+                .unwrap_or_default(),
+            toplevel,
+        };
+        crate::operator_nix::write_apply_state(&paths.status_file, &state)
+            .map_err(Status::internal)?;
+        Ok(Response::new(proto::ConfirmOperatorNixResponse {
+            confirmed: true,
+            message: state.message,
+        }))
+    }
+
+    async fn get_operator_nix_status(
+        &self,
+        request: Request<proto::GetOperatorNixStatusRequest>,
+    ) -> Result<Response<proto::GetOperatorNixStatusResponse>, Status> {
+        auth::require_peer(&request, &[CN_CONTROLLER_PREFIX])?;
+        let _guard = self.apply_lock.lock().await;
+        let paths = crate::operator_nix::OperatorNixPaths::default();
+        let inspection = crate::operator_nix::inspect_set(&paths.operator_dir);
+        let observed_generation = crate::operator_nix::read_generation(&paths.generation_file);
+        let armed = crate::system_update::read_operator_nix_guard();
+        let state = crate::operator_nix::read_apply_state(&paths.status_file);
+        let mut phase = if armed.is_some() {
+            state
+                .as_ref()
+                .map(|s| s.phase.clone())
+                .unwrap_or_else(|| "building".into())
+        } else if inspection.generation <= observed_generation {
+            "applied".into()
+        } else {
+            state
+                .as_ref()
+                .filter(|s| s.generation == inspection.generation)
+                .map(|s| s.phase.clone())
+                .unwrap_or_else(|| "pending".into())
+        };
+        if state.as_ref().is_some_and(|s| s.phase == "reverted") {
+            phase = "reverted".into();
+        }
+        let mut message = state
+            .as_ref()
+            .map(|s| s.message.clone())
+            .unwrap_or_default();
+        if inspection.drift {
+            if !message.is_empty() {
+                message.push_str("; ");
+            }
+            message.push_str("operator.d drift detected");
+        }
+        let toplevel = state
+            .as_ref()
+            .map(|s| s.toplevel.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| crate::system_update::current_generations().1);
+        let (gates_ready, gates_message) = if phase == "applied" && !inspection.drift {
+            crate::operator_nix::check_ready(&paths.operator_dir)
+        } else {
+            (false, String::new())
+        };
+        if !gates_message.is_empty() {
+            if !message.is_empty() {
+                message.push_str("; ");
+            }
+            message.push_str(&gates_message);
+        }
+        let ready = phase == "applied" && !inspection.drift && gates_ready;
+        Ok(Response::new(proto::GetOperatorNixStatusResponse {
+            observed_generation,
+            phase,
+            message,
+            toplevel,
+            fragments: inspection
+                .fragments
+                .into_iter()
+                .map(|fragment| proto::OperatorNixFragmentStatus {
+                    name: fragment.name,
+                    sha256: fragment.sha256,
+                    drift: fragment.drift,
+                    outputs_json: String::new(),
+                })
+                .collect(),
+            ready,
+        }))
+    }
+
     async fn prepare_system_update(
         &self,
         request: Request<proto::PrepareSystemUpdateRequest>,
@@ -9027,6 +9398,14 @@ mod tests {
   kcore.ceph.daemonId = "node-107";
 }"#;
         assert!(runs_kcore_own_ceph(member));
+        let client = r#"{ ... }: {
+  kcore.ceph.clientOnly = true;
+  kcore.ceph.enableMon = false;
+}"#;
+        assert!(!runs_kcore_own_ceph(client));
+        assert!(ceph_nix_is_client_only(client));
+        assert!(!ceph_nix_is_client_only(member));
+        assert!(!ceph_nix_is_client_only("{ ... }: {}"));
     }
 
     fn pool_req(pool: &str) -> proto::EnsureCephPoolRequest {
@@ -9345,6 +9724,7 @@ mod tests {
         assert!(validate_apply_ceph_config_args("{ }", "fsid").is_ok());
         assert!(validate_apply_ceph_config_args("", "fsid").is_err());
         assert!(validate_apply_ceph_config_args("{ }", "  ").is_err());
+        assert!(validate_apply_ceph_config_args("{ kcore.ceph.clientOnly = true; }", "").is_ok());
         assert!(validate_apply_ceph_config_args("  ", "").is_err());
     }
 

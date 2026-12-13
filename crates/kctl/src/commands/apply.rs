@@ -1,21 +1,20 @@
-use crate::client::{self, controller_proto};
 use crate::commands::{
-    ceph_cluster, cluster_update, container, disk_layout, kubernetes, network, node, object_store,
-    object_user, postgresql, resource_manifests, security_group, shared_filesystem, slurm, ssh_key,
-    vm,
+    ceph_cluster, cluster_update, container, disk_layout, kubernetes, network, nix_config, node,
+    object_store, object_user, postgresql, resource_manifests, security_group, shared_filesystem,
+    slurm, ssh_key, vm,
 };
 use crate::config::ConnectionInfo;
 use anyhow::{Context, Result};
 
-/// Manifest kinds that `kctl` handles entirely on the client side, without
-/// reaching the controller. Cluster/NodeInstall manifests are bootstrap
-/// resources — they configure how to *find* a controller and therefore can't
-/// require one to be reachable.
+/// Manifest kinds that need dedicated dispatch in `main.rs`. Cluster, Node,
+/// and NodeInstall are local bootstrap resources. NixConfig uses typed
+/// controller RPCs rather than the legacy raw-Nix RPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalManifestKind {
     Cluster,
     Node,
     NodeInstall,
+    NixConfig,
 }
 
 /// Outcome of reading and classifying a manifest file once. The whole point
@@ -28,12 +27,12 @@ pub struct ClassifiedManifest {
     /// `kind` field value as written in the manifest (case-preserved), or
     /// `None` when the manifest has no `kind:` key.
     pub kind: Option<String>,
-    /// `Some` iff `kind` matches a kind handled locally by `kctl`.
+    /// `Some` iff `kind` needs a dedicated handler in `main.rs`.
     pub local: Option<LocalManifestKind>,
 }
 
 /// Read `file`, parse the YAML, and figure out whether the manifest belongs
-/// to the controller or to one of the local bootstrap handlers.
+/// to the generic controller route or to a dedicated handler.
 ///
 /// Errors are propagated for both I/O failures (file missing / unreadable)
 /// and YAML parse failures, so users see a real diagnostic instead of a
@@ -41,8 +40,9 @@ pub struct ClassifiedManifest {
 /// less useful message.
 pub fn classify_manifest(file: &str) -> Result<ClassifiedManifest> {
     let content = std::fs::read_to_string(file).with_context(|| format!("reading {file}"))?;
-    let kind = detect_manifest_kind(&content)
-        .with_context(|| format!("parsing manifest YAML in {file}"))?;
+    let kind = detect_manifest_kind(&content).with_context(|| {
+        format!("parsing manifest YAML in {file}; operator Nix must use kind: NixConfig")
+    })?;
     let local = kind.as_deref().and_then(local_manifest_kind);
     Ok(ClassifiedManifest {
         content,
@@ -51,11 +51,8 @@ pub fn classify_manifest(file: &str) -> Result<ClassifiedManifest> {
     })
 }
 
-/// Returns `Ok(true)` if the manifest at `file` has a `kind` that is handled
-/// locally by `kctl` (i.e. without contacting the controller). I/O errors and
-/// YAML parse errors are propagated rather than collapsed to `false`, so
-/// callers can surface real manifest problems instead of silently falling
-/// back to the controller path.
+/// Returns `Ok(true)` if the manifest at `file` needs dedicated dispatch.
+/// I/O and YAML errors are propagated rather than collapsed to `false`.
 pub fn is_local_manifest_kind(file: &str) -> Result<bool> {
     Ok(classify_manifest(file)?.local.is_some())
 }
@@ -84,6 +81,7 @@ fn local_manifest_kind(kind: &str) -> Option<LocalManifestKind> {
         "cluster" => Some(LocalManifestKind::Cluster),
         "node" => Some(LocalManifestKind::Node),
         "nodeinstall" | "node-install" | "node_install" => Some(LocalManifestKind::NodeInstall),
+        "nixconfig" | "nix-config" | "nix_config" => Some(LocalManifestKind::NixConfig),
         _ => None,
     }
 }
@@ -118,6 +116,7 @@ pub const SUPPORTED_KINDS: &[&str] = &[
     "Cluster",
     "Node",
     "NodeInstall",
+    "NixConfig",
 ];
 
 fn apply_kind_is_routed(kind: &str) -> bool {
@@ -169,6 +168,9 @@ fn apply_kind_is_routed(kind: &str) -> bool {
             | "clusterupdate"
             | "cluster-update"
             | "cluster_update"
+            | "nixconfig"
+            | "nix-config"
+            | "nix_config"
     ) || crate::commands::ingress::canonical_kind(kind).is_some()
 }
 
@@ -176,15 +178,17 @@ pub async fn apply(info: &ConnectionInfo, file: &str, dry_run: bool) -> Result<(
     let classified = classify_manifest(file)?;
 
     if let Some(local) = classified.local {
-        anyhow::bail!(
-            "internal error: manifest kind {local:?} must be handled locally; do not route through apply()"
-        );
+        if local != LocalManifestKind::NixConfig {
+            anyhow::bail!(
+                "internal error: manifest kind {local:?} must be handled locally; do not route through apply()"
+            );
+        }
     }
 
-    // Kind-less Nix configs have no apiVersion; typed kinds do.
-    if classified.kind.is_some() {
-        check_document_api_version(&classified.content)?;
-    }
+    let Some(manifest_kind) = classified.kind.as_deref() else {
+        anyhow::bail!("manifest has no kind: field; operator Nix must use kind: NixConfig");
+    };
+    check_document_api_version(&classified.content)?;
 
     if dry_run {
         println!("--- dry run ---");
@@ -193,8 +197,8 @@ pub async fn apply(info: &ConnectionInfo, file: &str, dry_run: bool) -> Result<(
         return Ok(());
     }
 
-    if let Some(kind) = classified.kind.as_deref() {
-        let kind = kind.to_ascii_lowercase();
+    {
+        let kind = manifest_kind.to_ascii_lowercase();
         if !apply_kind_is_routed(&kind) {
             anyhow::bail!(
                 "unsupported manifest kind '{kind}' for kctl apply. Supported kinds: {}",
@@ -257,27 +261,14 @@ pub async fn apply(info: &ConnectionInfo, file: &str, dry_run: bool) -> Result<(
             "clusterupdate" | "cluster-update" | "cluster_update" => {
                 return cluster_update::apply(info, file).await
             }
+            "nixconfig" | "nix-config" | "nix_config" => {
+                return nix_config::apply_from_file(info, file).await
+            }
             other => anyhow::bail!(
                 "unsupported manifest kind '{other}' for kctl apply. Supported kinds: {}",
                 SUPPORTED_KINDS.join(", ")
             ),
         }
-    }
-
-    let mut client = client::controller_admin_client(info).await?;
-    let resp = client
-        .apply_nix_config(controller_proto::ApplyNixConfigRequest {
-            configuration_nix: classified.content,
-            rebuild: true,
-        })
-        .await?
-        .into_inner();
-
-    if resp.success {
-        println!("{}", resp.message);
-        Ok(())
-    } else {
-        anyhow::bail!("Apply failed: {}", resp.message);
     }
 }
 
@@ -305,8 +296,15 @@ fn describe_document(index: usize, document: &str) -> Result<(String, String)> {
     check_document_api_version(document).with_context(|| format!("document {number}"))?;
     let kind = detect_manifest_kind(document)
         .with_context(|| format!("document {number}"))?
-        .ok_or_else(|| anyhow::anyhow!("document {number} has no kind:"))?;
-    if local_manifest_kind(&kind).is_some() {
+        .ok_or_else(|| {
+            anyhow::anyhow!("document {number} has no kind:; operator Nix must use kind: NixConfig")
+        })?;
+    if matches!(
+        local_manifest_kind(&kind),
+        Some(LocalManifestKind::Cluster)
+            | Some(LocalManifestKind::Node)
+            | Some(LocalManifestKind::NodeInstall)
+    ) {
         anyhow::bail!(
             "document {number} is kind {kind}, which is applied on its own. Multi-document apply takes controller resources only"
         );
@@ -567,6 +565,55 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_kindless_file_names_nix_config_in_the_error() {
+        let path = std::env::temp_dir().join("kctl-test-kindless.yaml");
+        std::fs::write(&path, "metadata:\n  name: old-raw-nix\n").unwrap();
+        let info = ConnectionInfo {
+            address: "127.0.0.1:1".to_string(),
+            addresses: vec![],
+            insecure: true,
+            tls_server_name: None,
+            cert_pem: None,
+            key_pem: None,
+            ca_pem: None,
+            cert: None,
+            key: None,
+            ca: None,
+        };
+        let err = apply(&info, path.to_str().unwrap(), false)
+            .await
+            .expect_err("kind-less apply must be retired");
+        assert!(format!("{err:#}").contains("kind: NixConfig"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn a_raw_nix_file_names_nix_config_in_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fragment.nix");
+        std::fs::write(
+            &path,
+            "{ pkgs, ... }: {\n  services.chrony.enable = true;\n}\n",
+        )
+        .unwrap();
+        let info = ConnectionInfo {
+            address: "127.0.0.1:1".to_string(),
+            addresses: vec![],
+            insecure: true,
+            tls_server_name: None,
+            cert_pem: None,
+            key_pem: None,
+            ca_pem: None,
+            cert: None,
+            key: None,
+            ca: None,
+        };
+        let err = apply(&info, path.to_str().unwrap(), false)
+            .await
+            .expect_err("raw Nix must be rejected");
+        assert!(format!("{err:#}").contains("kind: NixConfig"), "{err:#}");
+    }
+
     #[test]
     fn supported_kinds_name_every_routed_family() {
         for kind in [
@@ -575,6 +622,7 @@ mod tests {
             "ClusterUpdate",
             "SlurmCluster",
             "NodeVgpu",
+            "NixConfig",
         ] {
             assert!(SUPPORTED_KINDS.contains(&kind), "{kind}");
         }
@@ -659,7 +707,12 @@ mod tests {
     #[test]
     fn every_supported_kind_passes_the_document_check() {
         for kind in SUPPORTED_KINDS {
-            if local_manifest_kind(kind).is_some() {
+            if matches!(
+                local_manifest_kind(kind),
+                Some(LocalManifestKind::Cluster)
+                    | Some(LocalManifestKind::Node)
+                    | Some(LocalManifestKind::NodeInstall)
+            ) {
                 continue;
             }
             let text = format!("kind: {kind}\nmetadata:\n  name: x\n");
@@ -859,11 +912,12 @@ mod proptests {
         })]
 
         /// `local_manifest_kind` is **case-insensitive** on its input
-        /// and recognises all three documented `nodeinstall` aliases.
+        /// and recognises the documented aliases.
         #[test]
         fn local_manifest_kind_aliases(
             base in prop::sample::select(vec![
                 "cluster", "node", "nodeinstall", "node-install", "node_install",
+                "nixconfig", "nix-config", "nix_config",
             ]),
             uppercase in any::<bool>(),
         ) {
@@ -871,7 +925,10 @@ mod proptests {
             let expected = match base {
                 "cluster" => Some(LocalManifestKind::Cluster),
                 "node" => Some(LocalManifestKind::Node),
-                _ => Some(LocalManifestKind::NodeInstall),
+                "nodeinstall" | "node-install" | "node_install" => {
+                    Some(LocalManifestKind::NodeInstall)
+                }
+                _ => Some(LocalManifestKind::NixConfig),
             };
             prop_assert_eq!(local_manifest_kind(&s), expected);
         }
@@ -880,7 +937,17 @@ mod proptests {
         #[test]
         fn local_manifest_kind_none_for_unknown(s in "[a-zA-Z0-9_-]{1,16}") {
             let lower = s.to_ascii_lowercase();
-            if !matches!(lower.as_str(), "cluster" | "node" | "nodeinstall" | "node-install" | "node_install") {
+            if !matches!(
+                lower.as_str(),
+                "cluster"
+                    | "node"
+                    | "nodeinstall"
+                    | "node-install"
+                    | "node_install"
+                    | "nixconfig"
+                    | "nix-config"
+                    | "nix_config"
+            ) {
                 prop_assert_eq!(local_manifest_kind(&s), None);
             }
         }

@@ -407,16 +407,10 @@ kctl update vm vgpu-02 --vgpu intel-2vf
 
 `kctl describe node` prints the stored vGPU host record. `kind: NodeVgpu` is applied with `kctl apply -f`. See `docs/nvidia-ai-enterprise-vgpu.md` and the Intel and AMD section of `docs/gpu-passthrough.md`.
 
-Apply Nix to a node:
+Apply an operator Nix module to selected nodes:
 
 ```bash
-kctl --node 10.0.0.21:9091 node apply-nix -f ./node-config.nix
-```
-
-Skip rebuild (write only):
-
-```bash
-kctl --node 10.0.0.21:9091 node apply-nix -f ./node-config.nix --no-rebuild
+kctl create nix-config node-config -f ./node-config.nix --node node-21
 ```
 
 Validate a day-2 disk layout on a node (no writes, structural + classifier check only):
@@ -591,26 +585,26 @@ The list output includes a `TYPE` column showing the network type.
 
 For detailed networking documentation, see `docs/networking.md`.
 
-## 9) Controller apply
+## 9) Declarative manifest apply
 
-Apply a NixOS configuration to the controller:
+Plan and apply an operator Nix configuration:
 
 ```bash
-kctl apply -f ./controller-config.nix
+kctl diff -f ./node-config.yaml
+kctl apply -f ./node-config.yaml
 ```
 
 Targeting behavior:
 
-- `kctl apply` always targets the **controller endpoint**, selected by:
+- `kctl apply` sends typed resources to the **controller endpoint**, selected by:
   - `--controller <host:port>`, or
   - current context in `~/.kcore/config`.
-- It does **not** select arbitrary nodes.
-- For node-specific apply, use `kctl --node <host:9091> node apply-nix -f ...`.
+- A `NixConfig` selects nodes with `spec.selector`, including `nodeIds`.
 
 Preview only:
 
 ```bash
-kctl apply -f ./controller-config.nix --dry-run
+kctl apply -f ./node-config.yaml --dry-run
 ```
 
 ## 10) Complete command reference
@@ -644,7 +638,8 @@ Top-level commands:
 - `kctl node disks`
 - `kctl node nics`
 - `kctl node install --os-disk ... --join-controller ... [--data-disk ...] [--storage-backend filesystem|lvm|zfs] [--disable-vxlan]`
-- `kctl node apply-nix -f ... [--no-rebuild]`
+- `kctl create nix-config <name> -f <module.nix> --node <node-id> [--node ...]`
+- `kctl diff -f <NixConfig>.yaml`, `kctl apply -f <NixConfig>.yaml`, `kctl get nix-configs [name]`, `kctl delete nix-config <name>`
 - `kctl node apply-disk -f ... [--apply] [--timeout-seconds N] [--no-rebuild]` (alias `apply-disko`)
 - `kctl apply -f <DiskLayout>.yaml`, `kctl diff -f <DiskLayout>.yaml`, `kctl get disk-layouts`, `kctl describe disk-layout <name>`, `kctl delete disk-layout <name>`
 - `kctl pull image <uri>` (legacy/manual path)
@@ -707,7 +702,7 @@ Day-2 operations:
 1. inspect with `kctl get ...` (the nodes table includes `CERT EXPIRY` and `LUKS` columns)
 2. review compliance posture with `kctl get compliance-report` (crypto, mTLS, access control, encryption at rest, per-node cert and LUKS status)
 3. adjust desired VM running state with `kctl set vm ... --state ...` (or `kctl start/stop vm ...`)
-4. update configs with `kctl node apply-nix ...` or `kctl apply ...`
+4. update operator Nix with `kctl create nix-config ...` or `kctl apply -f <NixConfig>.yaml`
 5. for day-2 disk layout changes, prefer declarative `kctl apply -f <DiskLayout>.yaml` (use `kctl diff -f` first); for one-off pushes, `kctl node apply-disk ...` (validate first, then `--apply`)
 6. rotate controller cert with `kctl rotate certs --controller <host:port>`
 7. rotate sub-CA with `kctl rotate sub-ca`

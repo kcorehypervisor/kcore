@@ -333,8 +333,8 @@ flowchart TD
    - `kctl --node <host:9091> node apply-disko -f ./day2-disko.nix`
 4. Apply with bounded timeout:
    - `kctl --node <host:9091> node apply-disko -f ./day2-disko.nix --apply --timeout-seconds 600`
-5. Reconcile Nix mounts/services:
-   - `kctl --node <host:9091> node apply-nix -f ./node-config.nix`
+5. Apply any additional operator Nix module through the controller:
+   - `kctl create nix-config node-config -f ./node-config.nix --node <node-id>`
 
 ## ISO-to-VM acceptance checklist (regression guard)
 

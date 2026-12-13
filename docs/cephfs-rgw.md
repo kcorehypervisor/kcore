@@ -64,8 +64,10 @@ filesystem. The status message also says where MDS is enabled
 
 Slurm: `storage.mode: shared-filesystem` on a `SlurmCluster` mounts the
 filesystem on every member (`modules/kcore-slurm.nix`). The mount uses the
-`client.admin` keyring, not one of the per-client keys. VMs have no virtio-fs
-path.
+`client.admin` keyring, not one of the per-client keys. A stopped VM
+attaches the filesystem with `kctl attach shared-filesystem` (or a Volume
+whose `spec.sharedFilesystem` is set). That is a virtio-fs mount. Live
+migrate refuses it; stop the guest and cold-migrate.
 
 Terraform: `kcore_shared_filesystem`. MCP: `shared-filesystem`.
 

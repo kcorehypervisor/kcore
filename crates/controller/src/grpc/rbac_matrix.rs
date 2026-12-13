@@ -108,6 +108,7 @@ pub(crate) static CONTROLLER_OPERATOR_RPC_AFTER_RENEW: &[(&str, &str)] = &[
     // docs/backup.md explicitly grants CreateVolume to backup-operator.
     ("CreateVolume", "backup-operator"),
     ("AttachVolume", "vm-admin"),
+    ("AttachSharedFilesystem", "vm-admin"),
     ("DetachVolume", "vm-admin"),
     ("ResizeVolume", "vm-admin"),
     ("FormatVolume", "vm-admin"),

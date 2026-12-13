@@ -318,6 +318,11 @@
               inherit (pkgs) lib;
               nixosSystem = inputs.nixpkgs.lib.nixosSystem;
             };
+            operator-nix-eval = import ./tests/operator-nix-eval.nix {
+              inherit pkgs;
+              inherit (pkgs) lib;
+              nixosSystem = inputs.nixpkgs.lib.nixosSystem;
+            };
             # The MCP server loads its own proto copies at run time; a stale
             # copy silently drops new fields such as KubernetesClusterSpec.version.
             mcp-protos-in-sync = pkgs.runCommand "mcp-protos-in-sync" { } ''
@@ -572,6 +577,19 @@
                       };
                       interfaces = ifaces;
                     };
+                  }
+                )
+                # Operator NixConfig fragments under operator.d/, with a guard
+                # that refuses reserved options. See docs/nix-config.md.
+                ++ (
+                  let
+                    operatorDir = root + "/operator.d";
+                  in
+                  [
+                    (import ./nix/operator-guard.nix { inherit operatorDir; })
+                  ]
+                  ++ import ./nix/operator-import.nix {
+                    inherit lib operatorDir;
                   }
                 )
                 ++ modules;

@@ -18,8 +18,13 @@ pub fn validate_spec(spec: &ObjectStoreSpec) -> Result<(), String> {
     if spec.ceph_cluster.trim().is_empty() {
         return Err("cephCluster is required".into());
     }
+    if spec.port != 0 && !(1..=65535).contains(&spec.port) {
+        return Err("port must be 0 (default) or between 1 and 65535".into());
+    }
     if spec.members.is_empty() {
-        return Err("members must contain at least one node id".into());
+        // An external cluster's gateways run outside kcore. Empty members
+        // records the store without asking a hypervisor to start RGW.
+        return Ok(());
     }
     let mut ids = HashSet::new();
     for member in &spec.members {
@@ -27,9 +32,6 @@ pub fn validate_spec(spec: &ObjectStoreSpec) -> Result<(), String> {
         if id.is_empty() || !ids.insert(id.to_string()) {
             return Err(format!("members must be non-empty and unique: {member}"));
         }
-    }
-    if spec.port != 0 && !(1..=65535).contains(&spec.port) {
-        return Err("port must be 0 (default) or between 1 and 65535".into());
     }
     Ok(())
 }

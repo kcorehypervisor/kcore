@@ -80,6 +80,8 @@ export function buildApply(kind: ResourceKind, spec: Record<string, unknown>): R
       ];
     case "node":
       return [{ target: "controller", method: "applyNodeSpec", request: nodeSpecRequest(spec) }];
+    case "nix-config":
+      return [{ target: "controller", method: "applyNixConfigSpec", request: { ...nixConfigRequest(spec), secrets: [] } }];
     case "volume":
       return [{ target: "controller", method: "createVolume", request: volumeRequest(spec) }];
     case "volume-snapshot":
@@ -160,6 +162,10 @@ export function buildRead(kind: ResourceKind, name?: string): RpcCall {
       return named
         ? { target: "controller", method: "getNode", request: { nodeId: named } }
         : { target: "controller", method: "listNodes", request: {} };
+    case "nix-config":
+      return named
+        ? { target: "controller", method: "getNixConfigSpec", request: { name: named } }
+        : { target: "controller", method: "listNixConfigSpecs", request: {} };
     case "object-user":
       throw new InputError("object users are not stored for readback; the secret is shown once at creation");
     case "volume":
@@ -253,6 +259,8 @@ export function buildDelete(kind: ResourceKind, name: string): RpcCall {
       return { target: "controller", method: "deleteOperator", request: { name: id } };
     case "node":
       return { target: "controller", method: "deleteNode", request: { nodeId: id } };
+    case "nix-config":
+      return { target: "controller", method: "deleteNixConfigSpec", request: { name: id } };
     case "object-user":
       throw new InputError("deleting an object user needs its store; use the delete-object-user operation");
     case "volume":
@@ -337,6 +345,9 @@ export function buildPlanCall(kind: ResourceKind, spec: Record<string, unknown>,
   }
   if (kind.id === "node") {
     return { target: "controller", method: "planNodeSpec", request: nodeSpecRequest(spec, name) };
+  }
+  if (kind.id === "nix-config") {
+    return { target: "controller", method: "planNixConfigSpec", request: nixConfigRequest(spec, name) };
   }
   return buildRead(kind, name ?? (typeof spec.name === "string" ? spec.name : undefined));
 }
@@ -740,6 +751,31 @@ function nodeSpecRequest(spec: Record<string, unknown>, name?: string): { nodeId
     nodeId,
     specJson: JSON.stringify(sortKeysDeep(body)),
   };
+}
+
+function nixConfigRequest(spec: Record<string, unknown>, name?: string): { name: string; specJson: string } {
+  const rawName = name ?? opt(spec, "name");
+  if (!rawName) throw new InputError("name is required for kind: NixConfig");
+  if (spec.secrets !== undefined) refuseNixConfigSecretContent();
+  if (spec.secretFiles !== undefined) {
+    if (!Array.isArray(spec.secretFiles) || spec.secretFiles.some((file) => typeof file !== "string")) {
+      refuseNixConfigSecretContent();
+    }
+  }
+  const { name: _name, kind: _kind, secrets: _secrets, ...body } = spec;
+  void _name;
+  void _kind;
+  void _secrets;
+  return {
+    name: assertName(rawName, "name"),
+    specJson: JSON.stringify(sortKeysDeep(body)),
+  };
+}
+
+function refuseNixConfigSecretContent(): never {
+  throw new InputError(
+    "NixConfig secret file content cannot pass through MCP. Use kctl to apply NixConfig secret files.",
+  );
 }
 
 function vmRequest(spec: Record<string, unknown>): Record<string, unknown> {

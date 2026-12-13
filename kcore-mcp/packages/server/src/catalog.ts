@@ -270,6 +270,15 @@ export const KINDS: ResourceKind[] = [
     immutable: ["nodeId", "hostname", "disks", "storage", "controller"],
   },
   {
+    id: "nix-config",
+    yamlKind: "NixConfig",
+    title: "Nix configuration",
+    summary:
+      "Operator-owned NixOS fragment applied to selected nodes. The fragment, selector, parameters, dependencies, readiness checks, rollout, and secret file names are mutable. Secret file content must be applied with kctl and is never returned.",
+    mutable: ["selector", "nix", "params", "dependsOn", "ready", "rollout", "secretFiles"],
+    immutable: ["name"],
+  },
+  {
     id: "gpus",
     yamlKind: "Gpus",
     title: "GPUs and PCI devices",

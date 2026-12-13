@@ -490,6 +490,20 @@ ALTER TABLE nodes DROP COLUMN boot_id;",
         sql: crate::db::MAIL_TABLES_DOWN,
         irreversible: false,
     },
+    SchemaDown {
+        version: 86,
+        sql: "DROP TABLE IF EXISTS nix_config_secrets;
+DROP TABLE IF EXISTS nix_config_nodes;
+DROP TABLE IF EXISTS nix_configs;",
+        irreversible: false,
+    },
+    SchemaDown {
+        version: 87,
+        sql: "ALTER TABLE volumes DROP COLUMN qos_iops;
+ALTER TABLE volumes DROP COLUMN qos_bps;
+ALTER TABLE volumes DROP COLUMN rbd_namespace;",
+        irreversible: false,
+    },
 ];
 
 #[cfg(test)]

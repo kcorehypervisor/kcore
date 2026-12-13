@@ -18,6 +18,7 @@ Operator-focused guides are published on the product site:
 | Ingress gateway (HTTPS, WAF, load balancing) | [ingress.md](./ingress.md) |
 | Mail server | [mail.md](./mail.md) |
 | Slurm clusters | [slurm.md](./slurm.md) |
+| Operator Nix configuration | [nix-config.md](./nix-config.md) |
 
 Technical and architecture documentation remains in the parent [`docs/`](../README.md) directory in this repository.
 

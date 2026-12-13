@@ -455,6 +455,32 @@ pub async fn flatten(info: &ConnectionInfo, name: &str) -> Result<()> {
     Ok(())
 }
 
+pub async fn attach_shared_filesystem(
+    info: &ConnectionInfo,
+    name: &str,
+    vm: &str,
+    filesystem: &str,
+    tag: Option<&str>,
+    source_path: Option<&str>,
+) -> Result<()> {
+    let mut client = client::controller_client(info).await?;
+    let resp = client
+        .attach_shared_filesystem(controller_proto::AttachSharedFilesystemRequest {
+            name: name.to_string(),
+            vm: vm.to_string(),
+            filesystem: filesystem.to_string(),
+            tag: tag.unwrap_or("").to_string(),
+            source_path: source_path.unwrap_or("").to_string(),
+        })
+        .await?
+        .into_inner();
+    if !resp.success {
+        bail!("{}", resp.message);
+    }
+    println!("{}", resp.message);
+    Ok(())
+}
+
 pub async fn attach(info: &ConnectionInfo, name: &str, vm: &str) -> Result<()> {
     let mut client = client::controller_client(info).await?;
     let resp = client

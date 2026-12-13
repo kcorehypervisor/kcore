@@ -2,7 +2,7 @@
 
 use kcore_api::{
     parse_deprecations_toml, ApiInfoBuilder, ProductVersion, API_GENERATION, API_VERSION_V1,
-    FEATURE_CORE, FEATURE_MAIL,
+    FEATURE_CORE, FEATURE_MAIL, FEATURE_NIX_CONFIG,
 };
 
 use crate::api_proto;
@@ -36,6 +36,7 @@ const CONTROLLER_KINDS: &[&str] = &[
     "MailServer",
     "NodeVgpu",
     "Node",
+    "NixConfig",
 ];
 
 pub fn build_api_info() -> api_proto::ApiInfo {
@@ -64,6 +65,11 @@ pub fn build_api_info() -> api_proto::ApiInfo {
             api_proto::ApiFeature {
                 id: FEATURE_MAIL.to_string(),
                 since: "0.9.1".to_string(),
+                stability: "stable".to_string(),
+            },
+            api_proto::ApiFeature {
+                id: FEATURE_NIX_CONFIG.to_string(),
+                since: "0.9.2".to_string(),
                 stability: "stable".to_string(),
             },
         ],
@@ -95,7 +101,9 @@ mod tests {
         assert_eq!(info.api_generation, 1);
         assert_eq!(info.features[0].id, FEATURE_CORE);
         assert!(info.features.iter().any(|f| f.id == FEATURE_MAIL));
+        assert!(info.features.iter().any(|f| f.id == FEATURE_NIX_CONFIG));
         assert!(info.kinds.iter().any(|k| k.kind == "VM"));
         assert!(info.kinds.iter().any(|k| k.kind == "MailServer"));
+        assert!(info.kinds.iter().any(|k| k.kind == "NixConfig"));
     }
 }

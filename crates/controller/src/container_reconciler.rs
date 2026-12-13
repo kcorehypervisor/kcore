@@ -160,11 +160,37 @@ impl SecretsKeyStore {
         let key = self.load()?;
         open(&key, encoded, &registry_aad(name, server, username))
     }
+
+    /// Encrypt a NixConfig secret file. Bound to the config name and basename.
+    pub fn encrypt_nix_config_secret(
+        &self,
+        config: &str,
+        file_name: &str,
+        plaintext: &[u8],
+    ) -> Result<String, String> {
+        let key = self.load()?;
+        seal(&key, plaintext, &nix_config_aad(config, file_name))
+    }
+
+    /// Decrypt a NixConfig secret file.
+    pub fn decrypt_nix_config_secret(
+        &self,
+        config: &str,
+        file_name: &str,
+        encoded: &str,
+    ) -> Result<Vec<u8>, String> {
+        let key = self.load()?;
+        open_bytes(&key, encoded, &nix_config_aad(config, file_name))
+    }
 }
 
 fn registry_aad(name: &str, server: &str, username: &str) -> Vec<u8> {
     format!("kcore-registry-credential\0v{CIPHER_VERSION}\0{name}\0{server}\0{username}")
         .into_bytes()
+}
+
+fn nix_config_aad(config: &str, file_name: &str) -> Vec<u8> {
+    format!("kcore-nix-config-secret\0v{CIPHER_VERSION}\0{config}\0{file_name}").into_bytes()
 }
 
 fn seal(key_bytes: &[u8; KEY_LEN], plaintext: &[u8], aad: &[u8]) -> Result<String, String> {
@@ -213,6 +239,32 @@ fn open(key_bytes: &[u8; KEY_LEN], encoded: &str, aad: &[u8]) -> Result<String, 
                 .to_string()
         })?;
     String::from_utf8(pt.to_vec()).map_err(|e| format!("secret is not valid UTF-8: {e}"))
+}
+
+fn open_bytes(key_bytes: &[u8; KEY_LEN], encoded: &str, aad: &[u8]) -> Result<Vec<u8>, String> {
+    let raw = B64
+        .decode(encoded.trim())
+        .map_err(|e| format!("decoding secret ciphertext: {e}"))?;
+    if raw.len() < 1 + NONCE_LEN + 16 || raw[0] != CIPHER_VERSION {
+        return Err("invalid secret ciphertext format".to_string());
+    }
+    let unbound = UnboundKey::new(&AES_256_GCM, key_bytes)
+        .map_err(|_| "invalid AES-256-GCM key".to_string())?;
+    let key = LessSafeKey::new(unbound);
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    nonce_bytes.copy_from_slice(&raw[1..1 + NONCE_LEN]);
+    let mut in_out = raw[1 + NONCE_LEN..].to_vec();
+    let pt = key
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(aad),
+            &mut in_out,
+        )
+        .map_err(|_| {
+            "decrypting secret (wrong cluster secrets key, or ciphertext bound to another config)"
+                .to_string()
+        })?;
+    Ok(pt.to_vec())
 }
 
 fn decode_hex(s: &str) -> Result<Vec<u8>, ()> {

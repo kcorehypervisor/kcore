@@ -25,6 +25,7 @@ mod lvm_ops;
 mod mail;
 mod nixgen_k8s;
 mod nixgen_slurm;
+mod operator_nix;
 mod path_safety;
 mod pki;
 mod postgresql_cluster_agent;

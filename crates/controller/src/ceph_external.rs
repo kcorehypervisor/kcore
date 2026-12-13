@@ -291,6 +291,10 @@ pub(crate) async fn reconcile(
         .map(|id| format!("{id} (not approved and ready)"))
         .collect();
     for node in &targets {
+        if let Err(e) = ensure_client_tools(db, clients, spec, &node.id).await {
+            missing.push(format!("{} (client tools: {e})", node.id));
+            continue;
+        }
         let result = match crate::ceph_cluster_reconciler::admin_for(db, clients, &node.id).await {
             Ok(mut admin) => admin
                 .apply_ceph_client_config(Request::new(node_proto::ApplyCephClientConfigRequest {
@@ -376,6 +380,42 @@ pub(crate) async fn reconcile(
             String::new(),
         ),
     }
+}
+
+/// Install the Ceph client package and nbd module, the same tools a kcore
+/// Ceph member gets, without starting a mon, mgr, or OSD.
+async fn ensure_client_tools(
+    db: &Database,
+    clients: &NodeClients,
+    spec: &CephClusterSpec,
+    node_id: &str,
+) -> Result<(), String> {
+    let mut admin = crate::ceph_cluster_reconciler::admin_for(db, clients, node_id).await?;
+    let applied = admin
+        .apply_ceph_config(Request::new(node_proto::ApplyCephConfigRequest {
+            ceph_nix: crate::ceph_cluster_reconciler::generate_external_client_nix(spec),
+            rebuild: true,
+            fsid: spec.fsid.clone(),
+            mon: false,
+            mgr: false,
+            osd: false,
+            daemon_id: String::new(),
+            keyring: Vec::new(),
+            mon_map: String::new(),
+            public_addr: String::new(),
+            cluster_addr: String::new(),
+            allow_found: false,
+        }))
+        .await
+        .map_err(|e| e.to_string())?
+        .into_inner();
+    if !applied.success {
+        return Err(applied.message);
+    }
+    if !applied.apply_id.is_empty() {
+        crate::ceph_cluster_reconciler::wait_for_nix_apply(&mut admin, &applied.apply_id).await?;
+    }
+    Ok(())
 }
 
 /// Remove client config from every node that carried it. Never touches the

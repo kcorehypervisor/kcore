@@ -77,9 +77,10 @@ kcore-rust/
 │           └── commands/
 │               ├── mod.rs           re-exports command modules
 │               ├── vm.rs            VM commands: create (flags/YAML, storage backend+size), delete, get, list, set state, wait/wait-for-ssh readiness
-│               ├── node.rs          node commands: disks, nics, install (typed storage opts), apply-nix, upload-image, list, get
+│               ├── node.rs          node commands: disks, nics, install (typed storage opts), upload-image, list, get
+│               ├── nix_config.rs    NixConfig plan, apply, get, list, and delete commands
 │               ├── cluster.rs       cluster commands: create cluster (PKI + context setup)
-│               ├── apply.rs         apply commands: push nix config to controller
+│               ├── apply.rs         typed manifest classification and dispatch
 │               └── image.rs         image commands: pull/delete images on nodes
 │
 ├── modules/

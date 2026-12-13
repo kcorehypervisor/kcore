@@ -302,15 +302,17 @@ any member is mid-update. It does not yet order mons before OSDs, wait for
 ### External Ceph
 
 `spec.external` with `monHosts`, `pool`, and a client key is refused when
-combined with `nodes`. kcore creates no mons, OSDs, or pools. The reconciler
-writes `/etc/ceph/ceph.conf` and the keyring on every approved, ready node
-that is not an internal Ceph member, reads health through one of them, and
-marks the cluster `healthy` only when every such node has the config and
-Ceph reports `HEALTH_OK`. Every approved node then counts as a Ceph client for
-placement. The node agent maps pool `kcore-vms` as `client.admin`, so
-`pool` must be `kcore-vms` and `clientName` must be empty or `client.admin`;
-anything else fails with a message that says so. Not exercised on a live
-cluster. See [`examples/ceph/external.yaml`](../examples/ceph/external.yaml).
+combined with `nodes`. kcore creates no mons or OSDs on those nodes. The
+reconciler installs the Ceph client tools (`kcore.ceph.clientOnly`) and writes
+`/etc/ceph/ceph.conf` plus the keyring on every approved, ready node that is
+not an internal Ceph member (or only the nodes listed in `clients`). It reads
+health through one of them, and marks the cluster `healthy` only when every
+such node has the config and Ceph reports `HEALTH_OK`. Every such node then
+counts as a Ceph client for placement, live migrate, and HA fencing. An empty
+`clientName` is `client.kcore`. `pool` is whichever RBD pool the key can map.
+`provider: croit` with `croit.access: write` can create that pool and key
+through the croit API. See [`examples/ceph/external.yaml`](../examples/ceph/external.yaml)
+and [`examples/ceph/croit.yaml`](../examples/ceph/croit.yaml).
 
 ## Shared files and objects
 
