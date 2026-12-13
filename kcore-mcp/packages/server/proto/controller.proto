@@ -1071,7 +1071,7 @@ enum SecurityGroupTargetKind {
 
 message SecurityGroupRule {
   string id = 1;
-  string protocol = 2; // tcp|udp|icmp|all (NAT path accepts tcp|udp only)
+  string protocol = 2; // tcp|udp
   int32 host_port = 3;
   int32 target_port = 4; // defaults to host_port when unset
   string source_cidr = 5; // optional, defaults to 0.0.0.0/0
@@ -1112,7 +1112,7 @@ message SecurityGroup {
 message SecurityGroupAttachment {
   string security_group = 1;
   SecurityGroupTargetKind target_kind = 2;
-  string target_id = 3;   // vm id/name, network name, or node id
+  string target_id = 3;   // vm id/name or network name
   string target_node = 4; // optional node scope for network attachments
   // feature: host-firewall since: 0.9.2
   string interface = 5;   // node attachments: default br0 / management iface

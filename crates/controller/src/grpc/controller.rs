@@ -1855,7 +1855,7 @@ impl ControllerService {
                         continue;
                     }
                     let action = rule.action.trim().to_ascii_lowercase();
-                    if !rule.enable_dnat && action != "" && action != "accept" {
+                    if !rule.enable_dnat && !action.is_empty() && action != "accept" {
                         continue;
                     }
                     let target_ip = if !rule.target_vm.trim().is_empty() {

@@ -1200,10 +1200,7 @@ mod tests {
         assert!(out.contains("policy = \"return\""), "{out}");
         assert!(out.contains("hostPort = 22"), "{out}");
         assert!(out.contains("sourceCidr = \"192.168.40.0/24\""), "{out}");
-        assert_eq!(
-            with_host_firewall(base, &[]).contains("kcore.hostFirewall"),
-            false
-        );
+        assert!(!with_host_firewall(base, &[]).contains("kcore.hostFirewall"));
     }
 
     #[test]
