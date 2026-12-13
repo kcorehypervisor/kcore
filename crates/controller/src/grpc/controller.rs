@@ -15922,7 +15922,7 @@ impl controller_proto::controller_server::Controller for ControllerService {
         });
         let trailer = kcore_api::deprecated_trailer(
             "kcore.controller.Controller.RenewNodeCert",
-            Some("0.11.0"),
+            Some("1.2.0"),
             false,
         );
         if let Ok(value) = tonic::metadata::MetadataValue::try_from(trailer.as_str()) {

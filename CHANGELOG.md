@@ -23,6 +23,9 @@ CSI, etcd backups, and the volume guide are in [`docs/kubernetes-volumes.md`](do
 
 ## Releases
 
+Notes for 1.0.0 are in [RELEASE_NOTES.md](./RELEASE_NOTES.md) and on the GitHub release. Schema 88. Generation 1 warns a peer outside the n-2 window. A 0.9 client is outside that window because the major changed.
+
+- [v1.0.0](https://github.com/kcorehypervisor/kcore/releases/tag/v1.0.0)
 - [v0.9.1](https://github.com/kcorehypervisor/kcore/releases/tag/v0.9.1)
 - [v0.8.3](https://github.com/kcorehypervisor/kcore/releases/tag/v0.8.3)
 - [v0.8.2](https://github.com/kcorehypervisor/kcore/releases/tag/v0.8.2)
