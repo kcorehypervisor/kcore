@@ -361,7 +361,7 @@ pub struct PkiConfig {
     #[serde(default = "default_pki_listen_addr")]
     pub http_listen_addr: String,
     /// Base URL advertised to operators and nodes, e.g.
-    /// `http://192.168.40.105:9092`. Defaults to the listen address.
+    /// `http://192.0.2.10:9092`. Defaults to the listen address.
     #[serde(default)]
     pub public_base_url: String,
     #[serde(default = "default_crl_validity_hours")]

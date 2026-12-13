@@ -582,9 +582,9 @@ mod tests {
             cluster_name: "garage".into(),
             node_role: "compute".into(),
             health: Health::Ok,
-            management_url: "https://192.168.40.103:8443".into(),
-            api_endpoint: "192.168.40.103:9091".into(),
-            remote_hint: "ssh root@192.168.40.103 · node-agent 192.168.40.103:9091 · kcorectl login https://192.168.40.103:8443".into(),
+            management_url: "https://192.0.2.10:8443".into(),
+            api_endpoint: "192.0.2.10:9091".into(),
+            remote_hint: "ssh root@192.0.2.10 · node-agent 192.0.2.10:9091 · kcorectl login https://192.0.2.10:8443".into(),
             ..Meta::default()
         };
 
@@ -608,9 +608,8 @@ mod tests {
                     name: "br0".into(),
                     mac: "aa:bb:cc:dd:ee:01".into(),
                     oper_state: "UP".into(),
-                    ipv4: "192.168.40.143/24".into(),
-                    ipv6: "2a02:ef8:1000:1d00:7d1d:ca86:5156:8dd8/64, fe80::7d1d:ca86:5156:8dd8/64"
-                        .into(),
+                    ipv4: "192.0.2.20/24".into(),
+                    ipv6: "2001:db8:1::1/64, fe80::1/64".into(),
                     mtu: "1500".into(),
                     speed: "—".into(),
                     driver: "bridge".into(),
@@ -622,7 +621,7 @@ mod tests {
                     name: "enp6s0d1".into(),
                     mac: "11:22:33:44:55:66".into(),
                     oper_state: "UP".into(),
-                    ipv4: "192.168.47.3/24".into(),
+                    ipv4: "198.51.100.3/24".into(),
                     ipv6: "—".into(),
                     mtu: "9000".into(),
                     speed: "10000 Mbps".into(),
@@ -712,7 +711,7 @@ mod tests {
     fn network_ipv4_complete_at_200x56() {
         let buf = render_page(Page::Network, 200, 56);
         assert!(
-            buffer_contains_on_one_line(&buf, "192.168.40.143/24"),
+            buffer_contains_on_one_line(&buf, "192.0.2.20/24"),
             "IPv4 must appear intact on one row at 200x56"
         );
         write_visual("network-200x56", &buf);
@@ -722,7 +721,7 @@ mod tests {
     fn network_ipv4_complete_at_128x48() {
         let buf = render_page(Page::Network, 128, 48);
         assert!(
-            buffer_contains_on_one_line(&buf, "192.168.40.143/24"),
+            buffer_contains_on_one_line(&buf, "192.0.2.20/24"),
             "IPv4 must appear intact on one row at 128x48"
         );
         assert!(
@@ -736,7 +735,7 @@ mod tests {
     fn network_ipv4_complete_at_80x25() {
         let buf = render_page(Page::Network, 80, 25);
         assert!(
-            buffer_contains_on_one_line(&buf, "192.168.40.143/24"),
+            buffer_contains_on_one_line(&buf, "192.0.2.20/24"),
             "IPv4 must appear intact on one row at 80x25"
         );
         write_visual("network-80x25", &buf);

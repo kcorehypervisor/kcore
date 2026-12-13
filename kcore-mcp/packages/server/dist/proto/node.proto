@@ -1337,7 +1337,7 @@ message InstallToDiskRequest {
   // Size of the OS RAID partition on each raid disk (e.g. "100G"). Ignored
   // unless raid_disks is set. Defaults to "100G" in install-to-disk.
   string os_partition_size = 26;
-  // Management-plane NIC (e.g. "eth1") and its static IPv4 CIDR (e.g. "10.10.5.2/24").
+  // Management-plane NIC (e.g. "eth1") and its static IPv4 CIDR (e.g. "198.51.100.2/24").
   // When set, the installed node-agent, controller, dashboard and sshd bind to that
   // address only, the firewall opens their ports on that NIC only, and the address
   // is added to the node and controller certificate SANs. Set both or neither.
@@ -1381,13 +1381,13 @@ message NodeManagementConfig {
   repeated string ssh_authorized_keys = 3;
   // Root password login. Unset means true, which is what installs did before.
   optional bool ssh_password_authentication = 4;
-  // Static IPv4 CIDR addresses per interface, e.g. enp2s0f1np1 10.10.5.2/24.
+  // Static IPv4 CIDR addresses per interface, e.g. enp2s0f1np1 198.51.100.2/24.
   repeated InterfaceAddress interfaces = 5;
 }
 
 message InterfaceAddress {
   string name = 1;           // kernel interface name, e.g. "enp2s0f1np1"
-  repeated string cidrs = 2; // IPv4 CIDR, e.g. "10.10.5.2/24"
+  repeated string cidrs = 2; // IPv4 CIDR, e.g. "198.51.100.2/24"
 }
 
 message GetInstallStateRequest {}

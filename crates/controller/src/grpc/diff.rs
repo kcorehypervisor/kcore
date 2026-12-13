@@ -1108,16 +1108,16 @@ mod tests {
                 "zfsDatasetPrefix": "kcore-"
             },
             "management": {
-                "address": "57.128.232.65"
+                "address": "203.0.113.10"
             },
             "ssh": {
-                "listenAddresses": ["57.128.232.65"],
+                "listenAddresses": ["203.0.113.10"],
                 "authorizedKeys": ["ssh-ed25519 AAAA admin@laptop"],
                 "passwordAuthentication": false
             },
             "network": {
                 "interfaces": [
-                    { "name": "enp2s0f1np1", "addresses": ["10.10.5.2/24"] }
+                    { "name": "enp2s0f1np1", "addresses": ["198.51.100.2/24"] }
                 ]
             }
         })
@@ -1147,12 +1147,12 @@ mod tests {
         let old = base_node_spec_json(false);
         let mut v: serde_json::Value = serde_json::from_str(&old).unwrap();
         v["dcId"] = serde_json::json!("FRA1");
-        v["management"]["address"] = serde_json::json!("10.10.5.2");
-        v["ssh"]["listenAddresses"] = serde_json::json!(["57.128.232.65", "10.10.5.2"]);
+        v["management"]["address"] = serde_json::json!("198.51.100.2");
+        v["ssh"]["listenAddresses"] = serde_json::json!(["203.0.113.10", "198.51.100.2"]);
         v["ssh"]["authorizedKeys"] = serde_json::json!(["ssh-ed25519 BBBB ops@host"]);
         v["ssh"]["passwordAuthentication"] = serde_json::json!(true);
         v["network"]["interfaces"] = serde_json::json!([
-            { "name": "enp2s0f1np1", "addresses": ["10.10.5.9/24"] }
+            { "name": "enp2s0f1np1", "addresses": ["198.51.100.9/24"] }
         ]);
         let new = v.to_string();
 
@@ -1202,7 +1202,7 @@ mod tests {
     fn node_spec_refuses_management_address_on_controller() {
         let old = base_node_spec_json(true);
         let mut v: serde_json::Value = serde_json::from_str(&old).unwrap();
-        v["management"]["address"] = serde_json::json!("10.10.5.2");
+        v["management"]["address"] = serde_json::json!("198.51.100.2");
         let new = v.to_string();
 
         let d = diff_node_spec(Some(&old), &new, true);

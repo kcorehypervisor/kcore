@@ -118,7 +118,7 @@ metadata:
   name: pmv1c7xs-waw1
 spec:
   installer:
-    address: 57.128.232.65:9091
+    address: 203.0.113.10:9091
     insecure: true
   hostname: pmv1c7xs-waw1
   controller:
@@ -128,25 +128,25 @@ spec:
       level: 1
       disks: [/dev/nvme0n1, /dev/nvme1n1]
   management:
-    address: 57.128.232.65
+    address: 203.0.113.10
   ssh:
-    listenAddresses: [57.128.232.65, 10.10.5.2]
+    listenAddresses: [203.0.113.10, 198.51.100.2]
     authorizedKeys: ["ssh-ed25519 AAAA... admin@laptop"]
     passwordAuthentication: false
   network:
     interfaces:
       - name: enp2s0f1np1
-        addresses: [10.10.5.2/24]
+        addresses: [198.51.100.2/24]
 ```
 
 ```bash
-kctl --node 57.128.232.65:9091 node install ... \
-  --management-address 57.128.232.65 \
-  --ssh-listen-address 57.128.232.65 \
-  --ssh-listen-address 10.10.5.2 \
+kctl --node 203.0.113.10:9091 node install ... \
+  --management-address 203.0.113.10 \
+  --ssh-listen-address 203.0.113.10 \
+  --ssh-listen-address 198.51.100.2 \
   --ssh-authorized-key "ssh-ed25519 AAAA... admin@laptop" \
   --ssh-password-auth false \
-  --interface-address enp2s0f1np1=10.10.5.2/24
+  --interface-address enp2s0f1np1=198.51.100.2/24
 ```
 
 Install flags:

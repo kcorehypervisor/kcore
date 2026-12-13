@@ -17,7 +17,7 @@ pub struct Nic {
     pub name: String,
     pub mac: String,
     pub oper_state: String,
-    /// IPv4 address with prefix, e.g. `192.168.40.143/24`, or `—`.
+    /// IPv4 address with prefix, e.g. `192.0.2.20/24`, or `—`.
     pub ipv4: String,
     /// All IPv6 addresses (global first), comma-separated, or `—`.
     pub ipv6: String,
@@ -338,8 +338,8 @@ mod tests {
 
     #[test]
     fn primary_ipv6_prefers_global_and_counts_extras() {
-        let (p, n) = primary_ipv6_display("2a02:ef8:1000:1d00:7d1d:ca86:5156:8dd8/64, fe80::1/64");
-        assert_eq!(p, "2a02:ef8:1000:1d00:7d1d:ca86:5156:8dd8/64");
+        let (p, n) = primary_ipv6_display("2001:db8:1::1/64, fe80::1/64");
+        assert_eq!(p, "2001:db8:1::1/64");
         assert_eq!(n, 1);
         let (p2, n2) = primary_ipv6_display("fe80::1/64");
         assert_eq!(p2, "fe80::1/64");

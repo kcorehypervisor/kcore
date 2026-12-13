@@ -127,7 +127,7 @@ in
       default = [ "127.0.0.1:9443" ];
       example = [
         "127.0.0.1:9443"
-        "192.168.40.10:9443"
+        "192.0.2.10:9443"
       ];
       description = "gRPC listen addresses. Clients send Authorization: Bearer and the token in the state directory.";
     };
@@ -191,7 +191,7 @@ in
             };
             cidr = lib.mkOption {
               type = lib.types.str;
-              example = "192.168.40.0/24";
+              example = "192.0.2.0/24";
               description = "IPv4 subnet.";
             };
             gateway = lib.mkOption {
@@ -252,7 +252,7 @@ in
               default = "";
               description = ''
                 DHCP boot file name (option 67). An http:// or https:// URL, such as
-                `http://192.168.40.10:8081/boot/efi/x86_64/grub.efi`, goes only to UEFI HTTP boot
+                `http://192.0.2.10:8081/boot/efi/x86_64/grub.efi`, goes only to UEFI HTTP boot
                 clients (vendor class HTTPClient) on this network, and Kea answers them with the
                 HTTPClient vendor class. Any other value is offered to every client.
               '';

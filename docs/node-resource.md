@@ -12,7 +12,7 @@ metadata:
   name: kcorev1c7xs-waw1
 spec:
   installer:                     # used only while the node runs the live ISO
-    address: 57.128.232.65:9091
+    address: 203.0.113.10:9091
     insecure: true
   hostname: kcorev1c7xs-waw1     # immutable
   dcId: WAW1                     # mutable
@@ -29,15 +29,15 @@ spec:
     zfsPoolName: tank0
     zfsDatasetPrefix: kcore-
   management:
-    address: 57.128.232.65       # mutable on agent-only nodes; refused on controllers
+    address: 203.0.113.10       # mutable on agent-only nodes; refused on controllers
   ssh:
-    listenAddresses: [57.128.232.65, 10.10.5.2]   # mutable
+    listenAddresses: [203.0.113.10, 198.51.100.2]   # mutable
     authorizedKeys: ["ssh-ed25519 AAAA... admin@laptop"]
     passwordAuthentication: false
   network:
     interfaces:                  # mutable
       - name: enp2s0f1np1
-        addresses: [10.10.5.2/24]
+        addresses: [198.51.100.2/24]
 ```
 
 Empty `management.address` means all interfaces, as before.
@@ -69,14 +69,14 @@ behaviour (all interfaces).
 
 ```json
 {
-  "managementAddress": "57.128.232.65",
+  "managementAddress": "203.0.113.10",
   "ssh": {
-    "listenAddresses": ["57.128.232.65", "10.10.5.2"],
+    "listenAddresses": ["203.0.113.10", "198.51.100.2"],
     "authorizedKeys": ["ssh-ed25519 AAAA... admin@laptop"],
     "passwordAuthentication": false
   },
   "interfaces": [
-    { "name": "enp2s0f1np1", "cidrs": ["10.10.5.2/24"] }
+    { "name": "enp2s0f1np1", "cidrs": ["198.51.100.2/24"] }
   ]
 }
 ```

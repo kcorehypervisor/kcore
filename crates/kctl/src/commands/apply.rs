@@ -521,9 +521,9 @@ mod tests {
     #[test]
     fn classify_documents_marks_cluster_and_nodeinstall_local() {
         let documents = split_documents(
-            "kind: Cluster\nmetadata:\n  name: errepi\nspec:\n  controller: 10.10.5.2:9090\n\
+            "kind: Cluster\nmetadata:\n  name: errepi\nspec:\n  controller: 198.51.100.2:9090\n\
              ---\n\
-             kind: NodeInstall\nmetadata:\n  name: waw1\nspec:\n  node: 57.128.232.65:9091\n\
+             kind: NodeInstall\nmetadata:\n  name: waw1\nspec:\n  node: 203.0.113.10:9091\n\
              ---\n\
              kind: Network\nmetadata:\n  name: n\n",
         )

@@ -546,11 +546,9 @@ finalize() {
     normalized+=("$ep")
   done
   CONTROLLERS=("${normalized[@]+"${normalized[@]}"}")
-  if [[ $IP_ADDR == 10.240.* ]]; then
-    INTERNAL_GATEWAY=10.241.0.1
-  else
-    INTERNAL_GATEWAY=10.240.0.1
-  fi
+  # One guest-network gateway for every install. Change
+  # defaultNetwork.gatewayIp later if that range overlaps the LAN.
+  INTERNAL_GATEWAY=10.240.0.1
   local predictable=true
   if [[ $IFACE == eth* || $IFACE == enx* ]]; then
     predictable=false

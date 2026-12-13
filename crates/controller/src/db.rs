@@ -4899,6 +4899,18 @@ impl Database {
         rows.collect()
     }
 
+    fn gateway_prefix(gateway_ip: &str) -> Result<&str, rusqlite::Error> {
+        match gateway_ip.rsplit_once('.') {
+            Some((prefix, host)) if !prefix.is_empty() && !host.is_empty() => Ok(prefix),
+            _ => Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("gateway IP {gateway_ip:?} is not an IPv4 address"),
+                ),
+            ))),
+        }
+    }
+
     pub fn allocate_vm_ip(
         &self,
         network_name: &str,
@@ -4910,12 +4922,12 @@ impl Database {
             params![network_name, node_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let prefix = Self::gateway_prefix(&gateway_ip)?;
         conn.execute(
             "UPDATE networks SET next_ip = next_ip + 1 WHERE name = ?1 AND node_id = ?2",
             params![network_name, node_id],
         )?;
-        let prefix = gateway_ip.rsplit_once('.').map(|x| x.0).unwrap_or("10.0.0");
-        Ok(format!("{}.{}", prefix, next_ip))
+        Ok(format!("{prefix}.{next_ip}"))
     }
 
     /// Allocate a VM IP that is unique across *all* nodes sharing this
@@ -4935,13 +4947,13 @@ impl Database {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let new_next = global_next + 1;
+        let prefix = Self::gateway_prefix(&gateway_ip)?;
         tx.execute(
             "UPDATE networks SET next_ip = ?1 WHERE name = ?2",
             params![new_next, network_name],
         )?;
         tx.commit()?;
-        let prefix = gateway_ip.rsplit_once('.').map(|x| x.0).unwrap_or("10.0.0");
-        Ok(format!("{}.{}", prefix, global_next))
+        Ok(format!("{prefix}.{global_next}"))
     }
 
     pub fn delete_network(&self, node_id: &str, name: &str) -> Result<bool, rusqlite::Error> {

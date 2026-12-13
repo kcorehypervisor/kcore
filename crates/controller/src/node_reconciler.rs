@@ -405,11 +405,11 @@ mod tests {
     #[test]
     fn next_action_confirms_on_current_when_address_unchanged_or_empty() {
         assert_eq!(
-            next_action(2, 1, "pending", "57.128.232.65:9091", "57.128.232.65"),
+            next_action(2, 1, "pending", "203.0.113.10:9091", "203.0.113.10"),
             Action::ApplyAndConfirmOnCurrent
         );
         assert_eq!(
-            next_action(2, 1, "pending", "57.128.232.65:9091", ""),
+            next_action(2, 1, "pending", "203.0.113.10:9091", ""),
             Action::ApplyAndConfirmOnCurrent
         );
     }
@@ -417,9 +417,9 @@ mod tests {
     #[test]
     fn next_action_waits_for_new_address_when_management_address_differs() {
         assert_eq!(
-            next_action(2, 1, "pending", "57.128.232.65:9091", "10.10.5.2"),
+            next_action(2, 1, "pending", "203.0.113.10:9091", "198.51.100.2"),
             Action::ApplyAndWaitForNewAddress {
-                new_host: "10.10.5.2".to_string()
+                new_host: "198.51.100.2".to_string()
             }
         );
     }
@@ -427,22 +427,25 @@ mod tests {
     #[test]
     fn parse_management_config_maps_spec_fields() {
         let json = serde_json::json!({
-            "management": { "address": "10.10.5.2" },
+            "management": { "address": "198.51.100.2" },
             "ssh": {
-                "listenAddresses": ["57.128.232.65", "10.10.5.2"],
+                "listenAddresses": ["203.0.113.10", "198.51.100.2"],
                 "authorizedKeys": ["ssh-ed25519 AAAA admin@laptop"],
                 "passwordAuthentication": false
             },
             "network": {
                 "interfaces": [
-                    { "name": "enp2s0f1np1", "addresses": ["10.10.5.2/24"] }
+                    { "name": "enp2s0f1np1", "addresses": ["198.51.100.2/24"] }
                 ]
             }
         })
         .to_string();
         let cfg = parse_management_config(&json).unwrap();
-        assert_eq!(cfg.management_address, "10.10.5.2");
-        assert_eq!(cfg.ssh_listen_addresses, vec!["57.128.232.65", "10.10.5.2"]);
+        assert_eq!(cfg.management_address, "198.51.100.2");
+        assert_eq!(
+            cfg.ssh_listen_addresses,
+            vec!["203.0.113.10", "198.51.100.2"]
+        );
         assert_eq!(
             cfg.ssh_authorized_keys,
             vec!["ssh-ed25519 AAAA admin@laptop"]
@@ -450,6 +453,6 @@ mod tests {
         assert_eq!(cfg.ssh_password_authentication, Some(false));
         assert_eq!(cfg.interfaces.len(), 1);
         assert_eq!(cfg.interfaces[0].name, "enp2s0f1np1");
-        assert_eq!(cfg.interfaces[0].cidrs, vec!["10.10.5.2/24"]);
+        assert_eq!(cfg.interfaces[0].cidrs, vec!["198.51.100.2/24"]);
     }
 }

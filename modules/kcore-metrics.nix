@@ -34,8 +34,8 @@ in
       type = lib.types.listOf lib.types.str;
       default = [ ];
       example = [
-        "192.168.40.10"
-        "192.168.40.0/24"
+        "192.0.2.10"
+        "192.0.2.0/24"
       ];
       description = ''
         IPv4 addresses or CIDRs allowed to scrape node_exporter. The port is
