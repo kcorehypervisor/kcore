@@ -1497,7 +1497,7 @@ dependencies = [
 
 [[package]]
 name = "kcore-api"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "http",
  "proptest",
@@ -1508,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "kcore-console"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chrono",
  "clap",
@@ -1523,7 +1523,7 @@ dependencies = [
 
 [[package]]
 name = "kcore-controller"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -1577,7 +1577,7 @@ dependencies = [
 
 [[package]]
 name = "kcore-croit"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "axum 0.8.8",
  "reqwest",
@@ -1624,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "kcore-node-agent"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -1715,7 +1715,7 @@ dependencies = [
 
 [[package]]
 name = "kcore-volume-mirror"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "kcore-sanitize",
  "libc",
@@ -1726,7 +1726,7 @@ dependencies = [
 
 [[package]]
 name = "kctl"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
