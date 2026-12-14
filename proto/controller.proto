@@ -3397,27 +3397,27 @@ message CephMirroringSpec {
 // k, m, plugin, and stripe_unit are fixed once Ceph has the profile:
 // a later apply that changes them fails, and the pool has to move to a new name.
 message CephErasureProfileSpec {
-  // feature: ceph-ec since: 1.1.0
+  // feature: ceph-ec since: 1.0.1
   string name = 1;
   // jerasure (default), isa, or clay.
-  // feature: ceph-ec since: 1.1.0
+  // feature: ceph-ec since: 1.0.1
   string plugin = 2;
-  // feature: ceph-ec since: 1.1.0
+  // feature: ceph-ec since: 1.0.1
   int32 k = 3;
-  // feature: ceph-ec since: 1.1.0
+  // feature: ceph-ec since: 1.0.1
   int32 m = 4;
   // Bytes. 0 leaves Ceph's 4096. A set value must be a multiple of 4096.
   // 16384 is the Tentacle FastEC recommendation; larger suits big objects.
-  // feature: ceph-ec since: 1.1.0
+  // feature: ceph-ec since: 1.0.1
   int32 stripe_unit = 5;
   // host, rack, room, osd, or another CRUSH type. Empty leaves host.
-  // feature: ceph-ec since: 1.1.0
+  // feature: ceph-ec since: 1.0.1
   string crush_failure_domain = 6;
   // ssd, hdd, nvme, or a custom class. Empty leaves the default class.
-  // feature: ceph-ec since: 1.1.0
+  // feature: ceph-ec since: 1.0.1
   string crush_device_class = 7;
   // Plugin technique, such as reed_sol_van. Empty leaves the plugin default.
-  // feature: ceph-ec since: 1.1.0
+  // feature: ceph-ec since: 1.0.1
   string technique = 8;
 }
 
@@ -3440,25 +3440,25 @@ message CephPoolSpec {
   // already exist in Ceph.
   string erasure_profile = 10;
   // Erasure pools only. Unset leaves the create-time default.
-  // feature: ceph-ec since: 1.1.0
+  // feature: ceph-ec since: 1.0.1
   optional bool allow_ec_optimizations = 11;
   // Erasure pools only. Required before RBD or CephFS can overwrite objects.
-  // feature: ceph-ec since: 1.1.0
+  // feature: ceph-ec since: 1.0.1
   optional bool allow_ec_overwrites = 12;
   // Autoscaler hint: this is a data pool and should start with more PGs.
-  // feature: ceph-ec since: 1.1.0
+  // feature: ceph-ec since: 1.0.1
   optional bool bulk = 13;
   // on, warn, or off. Empty leaves the cluster default.
-  // feature: ceph-ec since: 1.1.0
+  // feature: ceph-ec since: 1.0.1
   string pg_autoscale_mode = 14;
   // snappy, zlib, zstd, or lz4. Empty leaves Ceph's default.
-  // feature: ceph-ec since: 1.1.0
+  // feature: ceph-ec since: 1.0.1
   string compression_algorithm = 15;
   // 0 leaves unset. Hint to the autoscaler, in bytes.
-  // feature: ceph-ec since: 1.1.0
+  // feature: ceph-ec since: 1.0.1
   int64 target_size_bytes = 16;
   // 0 leaves unset. 4000 means 0.40 of cluster capacity.
-  // feature: ceph-ec since: 1.1.0
+  // feature: ceph-ec since: 1.0.1
   int32 target_size_ratio_bp = 17;
 }
 
@@ -3528,11 +3528,11 @@ message CephClusterSpec {
   bool stretch = 17;
   CephMirroringSpec mirroring = 18;
   // Created before pools. Immutable in Ceph after the first successful set.
-  // feature: ceph-ec since: 1.1.0
+  // feature: ceph-ec since: 1.0.1
   repeated CephErasureProfileSpec erasure_profiles = 19;
   // When set, `osd_pool_default_flag_ec_optimizations` so new erasure pools
   // inherit allow_ec_optimizations. A pool's own flag still wins.
-  // feature: ceph-ec since: 1.1.0
+  // feature: ceph-ec since: 1.0.1
   optional bool ec_optimizations_default = 20;
 }
 

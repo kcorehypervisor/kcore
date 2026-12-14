@@ -19,12 +19,13 @@ CSI, etcd backups, and the volume guide are in [`docs/kubernetes-volumes.md`](do
 
 ## Ceph erasure profiles
 
-`CephCluster.spec.erasureProfiles` sets `stripe_unit` (0 leaves 4096; 16384 is the Tentacle value). `ecOptimizationsDefault` sets `osd_pool_default_flag_ec_optimizations`. An erasure pool can set `allowEcOptimizations` and `allowEcOverwrites`. See [docs/ceph.md](docs/ceph.md#erasure-stripe-unit-and-fastec). These fields are not in the 1.0.0 tag.
+`CephCluster.spec.erasureProfiles` sets `stripe_unit` (0 leaves 4096; 16384 is the Tentacle value). `ecOptimizationsDefault` sets `osd_pool_default_flag_ec_optimizations`. An erasure pool can set `allowEcOptimizations` and `allowEcOverwrites`. See [docs/ceph.md](docs/ceph.md#erasure-stripe-unit-and-fastec). They ship in 1.0.1. The 1.0.0 tag does not include them.
 
 ## Releases
 
-Notes for 1.0.0 are in [RELEASE_NOTES.md](./RELEASE_NOTES.md) and on the GitHub release. Schema 88. Generation 1 warns a peer outside the n-2 window. A 0.9 client is outside that window because the major changed.
+Notes for 1.0.1 are in [RELEASE_NOTES.md](./RELEASE_NOTES.md) and on the GitHub release. Schema 88. 1.0.1 adds erasure profile `stripeUnit` and the FastEC pool flags. A 1.0.0 peer stays inside the window.
 
+- [v1.0.1](https://github.com/kcorehypervisor/kcore/releases/tag/v1.0.1)
 - [v1.0.0](https://github.com/kcorehypervisor/kcore/releases/tag/v1.0.0)
 - [v0.9.1](https://github.com/kcorehypervisor/kcore/releases/tag/v0.9.1)
 - [v0.8.3](https://github.com/kcorehypervisor/kcore/releases/tag/v0.8.3)
