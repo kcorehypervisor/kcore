@@ -17,9 +17,9 @@ Commands that exist on current `main`:
 
 CSI, etcd backups, and the volume guide are in [`docs/kubernetes-volumes.md`](docs/kubernetes-volumes.md). Nothing here is a claim that every design-doc phase has been run on hardware.
 
-## Ceph pool knobs
+## Ceph erasure profiles
 
-`stripe_unit` and pool flags such as `allow_ec_optimizations` are not fields on `CephCluster`. See [docs/ceph.md](docs/ceph.md#pool-tuning-that-is-not-in-the-manifest) and issue [#145](https://github.com/kcorehypervisor/kcore/issues/145).
+`CephCluster.spec.erasureProfiles` sets `stripe_unit` (0 leaves 4096; 16384 is the Tentacle value). `ecOptimizationsDefault` sets `osd_pool_default_flag_ec_optimizations`. An erasure pool can set `allowEcOptimizations` and `allowEcOverwrites`. See [docs/ceph.md](docs/ceph.md#erasure-stripe-unit-and-fastec). These fields are not in the 1.0.0 tag.
 
 ## Releases
 

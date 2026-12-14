@@ -1071,7 +1071,7 @@ enum SecurityGroupTargetKind {
 
 message SecurityGroupRule {
   string id = 1;
-  string protocol = 2; // tcp|udp
+  string protocol = 2; // tcp|udp|icmp|all (NAT path accepts tcp|udp only)
   int32 host_port = 3;
   int32 target_port = 4; // defaults to host_port when unset
   string source_cidr = 5; // optional, defaults to 0.0.0.0/0
@@ -1112,7 +1112,7 @@ message SecurityGroup {
 message SecurityGroupAttachment {
   string security_group = 1;
   SecurityGroupTargetKind target_kind = 2;
-  string target_id = 3;   // vm id/name or network name
+  string target_id = 3;   // vm id/name, network name, or node id
   string target_node = 4; // optional node scope for network attachments
   // feature: host-firewall since: 0.9.2
   string interface = 5;   // node attachments: default br0 / management iface
@@ -3393,6 +3393,34 @@ message CephMirroringSpec {
   string peer_cluster = 3;
 }
 
+// An erasure-code profile kcore creates before pools that name it.
+// k, m, plugin, and stripe_unit are fixed once Ceph has the profile:
+// a later apply that changes them fails, and the pool has to move to a new name.
+message CephErasureProfileSpec {
+  // feature: ceph-ec since: 1.1.0
+  string name = 1;
+  // jerasure (default), isa, or clay.
+  // feature: ceph-ec since: 1.1.0
+  string plugin = 2;
+  // feature: ceph-ec since: 1.1.0
+  int32 k = 3;
+  // feature: ceph-ec since: 1.1.0
+  int32 m = 4;
+  // Bytes. 0 leaves Ceph's 4096. A set value must be a multiple of 4096.
+  // 16384 is the Tentacle FastEC recommendation; larger suits big objects.
+  // feature: ceph-ec since: 1.1.0
+  int32 stripe_unit = 5;
+  // host, rack, room, osd, or another CRUSH type. Empty leaves host.
+  // feature: ceph-ec since: 1.1.0
+  string crush_failure_domain = 6;
+  // ssd, hdd, nvme, or a custom class. Empty leaves the default class.
+  // feature: ceph-ec since: 1.1.0
+  string crush_device_class = 7;
+  // Plugin technique, such as reed_sol_van. Empty leaves the plugin default.
+  // feature: ceph-ec since: 1.1.0
+  string technique = 8;
+}
+
 message CephPoolSpec {
   string name = 1;
   // rbd, cephfs, or rgw. Empty defaults to rbd for kcore-vms.
@@ -3408,7 +3436,30 @@ message CephPoolSpec {
   // replicated (default) or erasure.
   string pool_type = 9;
   // Erasure profile name when pool_type is erasure.
+  // A matching erasure_profiles entry is created first; any other name must
+  // already exist in Ceph.
   string erasure_profile = 10;
+  // Erasure pools only. Unset leaves the create-time default.
+  // feature: ceph-ec since: 1.1.0
+  optional bool allow_ec_optimizations = 11;
+  // Erasure pools only. Required before RBD or CephFS can overwrite objects.
+  // feature: ceph-ec since: 1.1.0
+  optional bool allow_ec_overwrites = 12;
+  // Autoscaler hint: this is a data pool and should start with more PGs.
+  // feature: ceph-ec since: 1.1.0
+  optional bool bulk = 13;
+  // on, warn, or off. Empty leaves the cluster default.
+  // feature: ceph-ec since: 1.1.0
+  string pg_autoscale_mode = 14;
+  // snappy, zlib, zstd, or lz4. Empty leaves Ceph's default.
+  // feature: ceph-ec since: 1.1.0
+  string compression_algorithm = 15;
+  // 0 leaves unset. Hint to the autoscaler, in bytes.
+  // feature: ceph-ec since: 1.1.0
+  int64 target_size_bytes = 16;
+  // 0 leaves unset. 4000 means 0.40 of cluster capacity.
+  // feature: ceph-ec since: 1.1.0
+  int32 target_size_ratio_bp = 17;
 }
 
 message CephRecoverySpec {
@@ -3476,6 +3527,13 @@ message CephClusterSpec {
   // When true with failure_domain=room, enable stretch mode (tiebreaker mon).
   bool stretch = 17;
   CephMirroringSpec mirroring = 18;
+  // Created before pools. Immutable in Ceph after the first successful set.
+  // feature: ceph-ec since: 1.1.0
+  repeated CephErasureProfileSpec erasure_profiles = 19;
+  // When set, `osd_pool_default_flag_ec_optimizations` so new erasure pools
+  // inherit allow_ec_optimizations. A pool's own flag still wins.
+  // feature: ceph-ec since: 1.1.0
+  optional bool ec_optimizations_default = 20;
 }
 
 message CephPgStateCount {

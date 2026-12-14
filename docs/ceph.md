@@ -136,7 +136,9 @@ effect.
 
 | Field | Meaning |
 |---|---|
-| `pools[]` | `name`, `application` (`rbd`, `cephfs`, `rgw`), `size`, `minSize`, `pgNum` (0 = autoscaler), `crushRule`, `compressionMode`, `quotaBytes`, `poolType` (`replicated` or `erasure`), `erasureProfile`. `kcore-vms` stays the default RBD pool. `stripe_unit` and pool flags are not in this list. See [below](#pool-tuning-that-is-not-in-the-manifest). |
+| `erasureProfiles[]` | `name`, `plugin` (`jerasure`, `isa`, `clay`), `k`, `m`, `stripeUnit` (bytes; 0 leaves Ceph's 4096; a set value is a multiple of 4096, 16384 is the Tentacle recommendation), `crushFailureDomain`, `crushDeviceClass`, `technique`. kcore creates the profile before pools that name it. `k`, `m`, `plugin`, and `stripeUnit` cannot change after Ceph has the profile. |
+| `ecOptimizationsDefault` | `true` or `false`. Sets `osd_pool_default_flag_ec_optimizations` so new erasure pools inherit `allow_ec_optimizations`. Omitted leaves Ceph's default. A pool's own flag still wins. |
+| `pools[]` | `name`, `application` (`rbd`, `cephfs`, `rgw`), `size`, `minSize`, `pgNum` (0 = autoscaler), `crushRule`, `compressionMode`, `compressionAlgorithm` (`snappy`, `zlib`, `zstd`, `lz4`), `quotaBytes`, `poolType` (`replicated` or `erasure`), `erasureProfile`, `allowEcOptimizations`, `allowEcOverwrites` (erasure only; overwrites are required before RBD or CephFS can write an erasure pool), `bulk`, `pgAutoscaleMode` (`on`, `warn`, `off`), `targetSizeBytes`, `targetSizeRatioBp` (4000 = 40% of capacity). Unset bools leave Ceph's value. `kcore-vms` stays the default replicated RBD pool. |
 | `recovery` | `maxBackfills`, `recoveryMaxActive`, `scrubBeginHour` / `scrubEndHour` (0–23, -1 leaves the default), `nearfullRatioBp` (8500 = 85%). |
 | `msMode` | `secure` or `prefer-crc`, applied to `ms_cluster_mode` and `ms_service_mode`. |
 | `imageFeatures` | Features for new RBD images. New images already get `layering,exclusive-lock`. |
@@ -146,13 +148,13 @@ effect.
 | `nodes[].role` | `full` (default: mon, mgr, OSD), `mon` (mon and mgr), or `osd`. |
 | `nodes[].weight`, `nodes[].deviceClass` | CRUSH weight and device class overrides. |
 
-### Pool tuning that is not in the manifest
+### Erasure stripe unit and FastEC
 
-`CephPoolSpec` has no `stripe_unit`, no RBD object size, and no Ceph pool flags. Setting `allow_ec_optimizations` on a pool, or `osd_pool_default_flag_ec_optimizations` on the cluster, is not something `kctl apply` does. The reconciler's pool ensure path sets the fields in the table above and nothing else.
+`erasureProfiles[].stripeUnit` is the profile's `stripe_unit`, in bytes. `0` leaves Ceph's 4096. `16384` is the Tentacle value. It must be a multiple of 4096 and at most 16777216. kcore runs `ceph osd erasure-code-profile set` before creating pools that name the profile. Ceph refuses a later change of `k`, `m`, `plugin`, or `stripeUnit` on that name.
 
-That is the gap in [#145](https://github.com/kcorehypervisor/kcore/issues/145). Until those fields exist, do not add them to a manifest and expect them to apply. A value the reconciler does not read is validated only when it is a known field; an unknown key is not a pool flag.
+`ecOptimizationsDefault: true` sets `osd_pool_default_flag_ec_optimizations`. On an erasure pool, `allowEcOptimizations` and `allowEcOverwrites` set those flags. Overwrites have to be on before RBD or CephFS can overwrite objects in the pool. An omitted bool is left as Ceph has it. These flags are not valid on a replicated pool.
 
-Ceph's own default stripe unit stays in effect for images kcore creates. New images still get `layering,exclusive-lock` (`imageFeatures`). Maps set `rbd_blocklist_on_break_lock`.
+New images still get `layering,exclusive-lock` (`imageFeatures`). Maps set `rbd_blocklist_on_break_lock`.
 
 ## Health
 

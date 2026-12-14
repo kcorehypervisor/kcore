@@ -4,6 +4,7 @@ import { fromJson, type JsonObject, type MessageInitShape as Init } from "@bufbu
 import {
   CephClusterNodeSpecSchema,
   CephClusterSchema,
+  CephErasureProfileSpecSchema,
   CephPoolSpecSchema,
   CephRecoverySpecSchema,
   ClusterUpdateSpecSchema,
@@ -381,10 +382,15 @@ function cephPools(v: Values): Init<typeof CephPoolSpecSchema>[] {
     .filter((item) => text(item, "name"))
     .map((item) => {
       const where = `pool ${text(item, "name")}: `;
+      const poolType = oneOf(item, "pool_type", ["replicated", "erasure"], where);
+      const targetSizeRatioBp = int(item, "target_size_ratio_bp");
+      if (targetSizeRatioBp < 0 || targetSizeRatioBp > 10000) {
+        throw new FormError(`${where}target_size_ratio_bp must be between 0 and 10000`);
+      }
       return {
         name: text(item, "name"),
         application: oneOf(item, "application", ["rbd", "cephfs", "rgw"], where),
-        poolType: oneOf(item, "pool_type", ["replicated", "erasure"], where),
+        poolType,
         size: int(item, "size"),
         minSize: int(item, "min_size"),
         pgNum: int(item, "pg_num"),
@@ -392,8 +398,62 @@ function cephPools(v: Values): Init<typeof CephPoolSpecSchema>[] {
         compressionMode: oneOf(item, "compression_mode", ["none", "passive", "aggressive", "force"], where),
         quotaBytes: bytes(item, "quota_bytes"),
         erasureProfile: text(item, "erasure_profile"),
+        ...ecPoolFlag(item, "allow_ec_optimizations", "allowEcOptimizations", poolType),
+        ...ecPoolFlag(item, "allow_ec_overwrites", "allowEcOverwrites", poolType),
+        ...optionalBoolField(item, "bulk", "bulk"),
+        pgAutoscaleMode: oneOf(item, "pg_autoscale_mode", ["on", "warn", "off"], where),
+        compressionAlgorithm: oneOf(item, "compression_algorithm", ["snappy", "zlib", "zstd", "lz4"], where),
+        targetSizeBytes: bytes(item, "target_size_bytes"),
+        targetSizeRatioBp,
       };
     });
+}
+
+function ecPoolFlag(item: Values, key: string, proto: string, poolType: string): Record<string, boolean> {
+  const field = optionalBoolField(item, key, proto);
+  if (poolType === "erasure" || field[proto] === true) return field;
+  return {};
+}
+
+function optionalBoolField(item: Values, key: string, proto: string): Record<string, boolean> {
+  if (!(key in item) || item[key] === "" || item[key] === undefined || item[key] === null) return {};
+  const value = item[key];
+  if (typeof value === "boolean") return { [proto]: value };
+  const raw = text(item, key).toLowerCase();
+  if (raw === "true" || raw === "yes" || raw === "1") return { [proto]: true };
+  if (raw === "false" || raw === "no" || raw === "0") return { [proto]: false };
+  throw new FormError(`${key} must be true or false`);
+}
+
+function cephErasureProfiles(v: Values): Init<typeof CephErasureProfileSpecSchema>[] {
+  return records(v, "erasure_profiles")
+    .filter((item) => text(item, "name"))
+    .map((item) => {
+      const name = text(item, "name");
+      const k = int(item, "k");
+      const m = int(item, "m");
+      const stripe = int(item, "stripe_unit");
+      if (k < 2 || m < 1) throw new FormError(`${name}: k must be at least 2 and m at least 1`);
+      if (stripe !== 0 && (stripe < 4096 || stripe % 4096 !== 0 || stripe > 16 * 1024 * 1024)) {
+        throw new FormError(`${name}: stripe_unit must be 0 or a multiple of 4096 up to 16777216`);
+      }
+      return {
+        name,
+        plugin: oneOf(item, "plugin", ["jerasure", "isa", "clay"], `${name}: `),
+        k,
+        m,
+        stripeUnit: stripe,
+        crushFailureDomain: text(item, "crush_failure_domain"),
+        crushDeviceClass: text(item, "crush_device_class"),
+        technique: text(item, "technique"),
+      };
+    });
+}
+
+function ecOptimizationsDefault(v: Values): { ecOptimizationsDefault: boolean } | undefined {
+  const value = text(v, "ec_optimizations_default");
+  if (value !== "true" && value !== "false") return undefined;
+  return { ecOptimizationsDefault: value === "true" };
 }
 
 function scrubHour(v: Values, key: string): number {
@@ -463,6 +523,8 @@ function cephCluster(v: Values): Init<typeof CephClusterSchema> {
       encryptOsds: flag(v, "encrypt_osds"),
       nodes,
       pools: cephPools(v),
+      erasureProfiles: cephErasureProfiles(v),
+      ...ecOptimizationsDefault(v),
       recovery: cephRecovery(v),
       msMode: oneOf(v, "ms_mode", ["secure", "prefer-crc"]),
       imageFeatures: text(v, "image_features"),
@@ -504,7 +566,9 @@ function cephForm(row: Row): Values {
       osd_devices: Array.isArray(node.osd_devices) ? node.osd_devices.join(",") : "",
       weight: positive(node.weight) ?? "",
     })),
-    pools: pools.map((pool) => ({ ...pool, quota_bytes: positive(pool.quota_bytes) ?? "", pg_num: positive(pool.pg_num) ?? "" })),
+    pools: pools.map((pool) => ({ ...pool, quota_bytes: positive(pool.quota_bytes) ?? "", pg_num: positive(pool.pg_num) ?? "", target_size_bytes: positive(pool.target_size_bytes) ?? "", target_size_ratio_bp: positive(pool.target_size_ratio_bp) ?? "" })),
+    erasure_profiles: Array.isArray(spec.erasure_profiles) ? spec.erasure_profiles : [],
+    ec_optimizations_default: spec.ec_optimizations_default === true ? "true" : spec.ec_optimizations_default === false ? "false" : "",
     max_backfills: positive(recovery.max_backfills),
     recovery_max_active: positive(recovery.recovery_max_active),
     scrub_begin_hour: spec.recovery ? hour(recovery.scrub_begin_hour) : undefined,
@@ -813,6 +877,8 @@ const cephManagedFields: Field[] = [
   bool("encrypt_osds", "Encrypt OSDs"),
   bool("force_wipe", "Wipe OSD devices"),
   list("pools", "Pools"),
+  list("erasure_profiles", "Erasure profiles"),
+  pick("ec_optimizations_default", "EC optimizations on new pools", ["true", "false"]),
   f("lost_members", "Lost members", false, "node ids that will not come back, comma separated"),
   pick("ms_mode", "Messenger mode", ["secure", "prefer-crc"]),
   pick("cache_policy", "RBD cache policy", ["writeback", "writethrough"]),

@@ -452,9 +452,21 @@ test("a CephCluster apply carries pools, recovery, roles, and lost members", () 
     imageFeatures: ["layering", "exclusive-lock"],
     cachePolicy: "writethrough",
     lostMembers: ["node-4"],
+    ecOptimizationsDefault: true,
+    erasureProfiles: [{ name: "archive", plugin: "isa", k: 4, m: 2, stripeUnit: 16384, crushFailureDomain: "host" }],
     pools: [
       { name: "kcore-vms", application: "rbd", size: 3, minSize: 2, crushRule: "ssd", compressionMode: "passive", quotaBytes: "1T" },
-      { name: "archive", poolType: "erasure", erasureProfile: "k2m1" },
+      {
+        name: "archive",
+        poolType: "erasure",
+        erasureProfile: "archive",
+        allowEcOptimizations: true,
+        allowEcOverwrites: false,
+        bulk: true,
+        pgAutoscaleMode: "on",
+        compressionAlgorithm: "zstd",
+        targetSizeRatioBp: 4000,
+      },
     ],
     recovery: { maxBackfills: 1, recoveryMaxActive: 1, scrubBeginHour: 1, nearfullRatio: 0.85 },
     nodes: [
@@ -469,7 +481,14 @@ test("a CephCluster apply carries pools, recovery, roles, and lost members", () 
   assert.deepEqual(spec.lostMembers, ["node-4"]);
   assert.equal(spec.pools[0].crushRule, "ssd");
   assert.equal(spec.pools[0].quotaBytes, String(1024 ** 4));
+  assert.equal(spec.ecOptimizationsDefault, true);
+  assert.equal(spec.erasureProfiles[0].stripeUnit, 16384);
+  assert.equal(spec.erasureProfiles[0].plugin, "isa");
   assert.equal(spec.pools[1].poolType, "erasure");
+  assert.equal(spec.pools[1].allowEcOptimizations, true);
+  assert.equal(spec.pools[1].allowEcOverwrites, false);
+  assert.equal(spec.pools[1].bulk, true);
+  assert.equal(spec.pools[1].targetSizeRatioBp, 4000);
   assert.equal(spec.recovery.maxBackfills, 1);
   assert.equal(spec.recovery.scrubBeginHour, 1);
   assert.equal(spec.recovery.scrubEndHour, -1);
@@ -487,6 +506,14 @@ test("a CephCluster apply refuses bad lifecycle fields", () => {
   assert.throws(() => buildApply(kind, { ...base, cachePolicy: "none" }), /cachePolicy/);
   assert.throws(() => buildApply(kind, { ...base, nodes: [{ nodeId: "n", role: "mgr" }] }), /node role/);
   assert.throws(() => buildApply(kind, { ...base, pools: [{ name: "p", poolType: "erasure" }] }), /erasureProfile/);
+  assert.throws(
+    () => buildApply(kind, { ...base, pools: [{ name: "p", allowEcOptimizations: true }] }),
+    /erasure pool/,
+  );
+  assert.throws(
+    () => buildApply(kind, { ...base, erasureProfiles: [{ name: "bad", k: 4, m: 2, stripeUnit: 1000 }] }),
+    /stripeUnit/,
+  );
   assert.throws(() => buildApply(kind, { ...base, recovery: { scrubEndHour: 24 } }), /scrubEndHour/);
   assert.throws(
     () => buildApply(kind, { ...base, external: { monHosts: "10.0.0.1", pool: "rbd" }, nodes: [{ nodeId: "n" }] }),

@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use crate::controller_proto::{
-    CephClusterNodeSpec, CephClusterSpec, CephExternalCroitSpec, CephExternalSpec,
-    CephMirroringSpec, CephPoolSpec, CephRecoverySpec,
+    CephClusterNodeSpec, CephClusterSpec, CephErasureProfileSpec, CephExternalCroitSpec,
+    CephExternalSpec, CephMirroringSpec, CephPoolSpec, CephRecoverySpec,
 };
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -42,6 +42,11 @@ struct StoredSpec {
     stretch: bool,
     #[serde(default)]
     mirroring: Option<StoredMirroring>,
+    #[serde(default)]
+    erasure_profiles: Vec<StoredErasureProfile>,
+    /// Unset leaves Ceph's compiled default. Some(false) clears the flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ec_optimizations_default: Option<bool>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -100,6 +105,40 @@ struct StoredPool {
     pool_type: String,
     #[serde(default)]
     erasure_profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allow_ec_optimizations: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allow_ec_overwrites: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bulk: Option<bool>,
+    #[serde(default)]
+    pg_autoscale_mode: String,
+    #[serde(default)]
+    compression_algorithm: String,
+    #[serde(default)]
+    target_size_bytes: i64,
+    #[serde(default)]
+    target_size_ratio_bp: i32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredErasureProfile {
+    name: String,
+    #[serde(default)]
+    plugin: String,
+    #[serde(default)]
+    k: i32,
+    #[serde(default)]
+    m: i32,
+    #[serde(default)]
+    stripe_unit: i32,
+    #[serde(default)]
+    crush_failure_domain: String,
+    #[serde(default)]
+    crush_device_class: String,
+    #[serde(default)]
+    technique: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -243,6 +282,16 @@ pub fn validate_spec(spec: &CephClusterSpec) -> Result<(), String> {
             ));
         }
     }
+    let mut profile_names = HashSet::new();
+    for profile in &spec.erasure_profiles {
+        validate_erasure_profile(profile)?;
+        if !profile_names.insert(profile.name.trim().to_string()) {
+            return Err(format!(
+                "erasureProfiles name {} is duplicated",
+                profile.name.trim()
+            ));
+        }
+    }
     for pool in &spec.pools {
         if pool.name.trim().is_empty() {
             return Err("pools[].name is required".into());
@@ -267,6 +316,7 @@ pub fn validate_spec(spec: &CephClusterSpec) -> Result<(), String> {
         if pool.size > 0 && pool.min_size > 0 && pool.size < pool.min_size {
             return Err(format!("pools[{}].size must be >= minSize", pool.name));
         }
+        validate_pool_tuning(pool, pool_type)?;
     }
     for lost in &spec.lost_members {
         if lost.trim().is_empty() {
@@ -316,6 +366,122 @@ pub fn validate_spec(spec: &CephClusterSpec) -> Result<(), String> {
         if !mode.is_empty() && mode != "pool" && mode != "image" {
             return Err("mirroring.mode must be empty, pool, or image".into());
         }
+    }
+    Ok(())
+}
+
+const STRIPE_UNIT_QUANTUM: i32 = 4096;
+const STRIPE_UNIT_MAX: i32 = 16 * 1024 * 1024;
+
+fn ceph_token(field: &str, value: &str) -> Result<(), String> {
+    let ok = !value.is_empty()
+        && !value.starts_with('-')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "{field} must be non-empty and use only letters, digits, '-', '_' and '.'"
+        ))
+    }
+}
+
+fn validate_erasure_profile(profile: &CephErasureProfileSpec) -> Result<(), String> {
+    let name = profile.name.trim();
+    ceph_token(&format!("erasureProfiles[{name}].name"), name).map_err(|_| {
+        "erasureProfiles[].name must use only letters, digits, '-', '_' and '.'".to_string()
+    })?;
+    let where_name = name;
+    match profile.plugin.trim() {
+        "" | "jerasure" | "isa" | "clay" => {}
+        other => {
+            return Err(format!(
+                "erasureProfiles[{where_name}].plugin must be jerasure, isa, or clay, got {other:?}"
+            ));
+        }
+    }
+    if profile.k < 2 || profile.m < 1 {
+        return Err(format!(
+            "erasureProfiles[{where_name}] needs k >= 2 and m >= 1"
+        ));
+    }
+    if profile.stripe_unit != 0
+        && (profile.stripe_unit < STRIPE_UNIT_QUANTUM
+            || profile.stripe_unit % STRIPE_UNIT_QUANTUM != 0
+            || profile.stripe_unit > STRIPE_UNIT_MAX)
+    {
+        return Err(format!(
+            "erasureProfiles[{where_name}].stripeUnit must be 0 or a multiple of 4096 up to 16777216"
+        ));
+    }
+    let domain = profile.crush_failure_domain.trim();
+    if !domain.is_empty() {
+        ceph_token(
+            &format!("erasureProfiles[{where_name}].crushFailureDomain"),
+            domain,
+        )?;
+    }
+    let class = profile.crush_device_class.trim();
+    if !class.is_empty() {
+        ceph_token(
+            &format!("erasureProfiles[{where_name}].crushDeviceClass"),
+            class,
+        )?;
+    }
+    let technique = profile.technique.trim();
+    if !technique.is_empty() {
+        ceph_token(
+            &format!("erasureProfiles[{where_name}].technique"),
+            technique,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_pool_tuning(pool: &CephPoolSpec, pool_type: &str) -> Result<(), String> {
+    let erasure = pool_type == "erasure";
+    for (field, value) in [
+        ("allowEcOptimizations", pool.allow_ec_optimizations),
+        ("allowEcOverwrites", pool.allow_ec_overwrites),
+    ] {
+        if value.is_some() && !erasure {
+            return Err(format!(
+                "pools[{}].{field} is only valid on an erasure pool",
+                pool.name
+            ));
+        }
+    }
+    match pool.pg_autoscale_mode.trim() {
+        "" | "on" | "warn" | "off" => {}
+        other => {
+            return Err(format!(
+                "pools[{}].pgAutoscaleMode must be on, warn, or off, got {other:?}",
+                pool.name
+            ));
+        }
+    }
+    match pool.compression_algorithm.trim() {
+        "" | "snappy" | "zlib" | "zstd" | "lz4" => {}
+        other => {
+            return Err(format!(
+                "pools[{}].compressionAlgorithm must be snappy, zlib, zstd, or lz4, got {other:?}",
+                pool.name
+            ));
+        }
+    }
+    if pool.target_size_bytes < 0 {
+        return Err(format!(
+            "pools[{}].targetSizeBytes cannot be negative",
+            pool.name
+        ));
+    }
+    if !(0..=10_000).contains(&pool.target_size_ratio_bp) {
+        return Err(format!(
+            "pools[{}].targetSizeRatioBp must be between 0 and 10000",
+            pool.name
+        ));
     }
     Ok(())
 }
@@ -458,6 +624,13 @@ fn store_pool(p: &CephPoolSpec) -> StoredPool {
         quota_bytes: p.quota_bytes,
         pool_type: p.pool_type.clone(),
         erasure_profile: p.erasure_profile.clone(),
+        allow_ec_optimizations: p.allow_ec_optimizations,
+        allow_ec_overwrites: p.allow_ec_overwrites,
+        bulk: p.bulk,
+        pg_autoscale_mode: p.pg_autoscale_mode.clone(),
+        compression_algorithm: p.compression_algorithm.clone(),
+        target_size_bytes: p.target_size_bytes,
+        target_size_ratio_bp: p.target_size_ratio_bp,
     }
 }
 
@@ -473,6 +646,39 @@ fn load_pool(p: StoredPool) -> CephPoolSpec {
         quota_bytes: p.quota_bytes,
         pool_type: p.pool_type,
         erasure_profile: p.erasure_profile,
+        allow_ec_optimizations: p.allow_ec_optimizations,
+        allow_ec_overwrites: p.allow_ec_overwrites,
+        bulk: p.bulk,
+        pg_autoscale_mode: p.pg_autoscale_mode,
+        compression_algorithm: p.compression_algorithm,
+        target_size_bytes: p.target_size_bytes,
+        target_size_ratio_bp: p.target_size_ratio_bp,
+    }
+}
+
+fn store_erasure_profile(p: &CephErasureProfileSpec) -> StoredErasureProfile {
+    StoredErasureProfile {
+        name: p.name.clone(),
+        plugin: p.plugin.clone(),
+        k: p.k,
+        m: p.m,
+        stripe_unit: p.stripe_unit,
+        crush_failure_domain: p.crush_failure_domain.clone(),
+        crush_device_class: p.crush_device_class.clone(),
+        technique: p.technique.clone(),
+    }
+}
+
+fn load_erasure_profile(p: StoredErasureProfile) -> CephErasureProfileSpec {
+    CephErasureProfileSpec {
+        name: p.name,
+        plugin: p.plugin,
+        k: p.k,
+        m: p.m,
+        stripe_unit: p.stripe_unit,
+        crush_failure_domain: p.crush_failure_domain,
+        crush_device_class: p.crush_device_class,
+        technique: p.technique,
     }
 }
 
@@ -540,6 +746,12 @@ pub fn spec_to_json(spec: &CephClusterSpec) -> Result<String, serde_json::Error>
         failure_domain: spec.failure_domain.clone(),
         stretch: spec.stretch,
         mirroring: spec.mirroring.as_ref().map(store_mirroring),
+        erasure_profiles: spec
+            .erasure_profiles
+            .iter()
+            .map(store_erasure_profile)
+            .collect(),
+        ec_optimizations_default: spec.ec_optimizations_default,
     })
 }
 
@@ -578,6 +790,12 @@ pub fn spec_from_json(json: &str) -> Result<CephClusterSpec, serde_json::Error> 
         failure_domain: s.failure_domain,
         stretch: s.stretch,
         mirroring: s.mirroring.map(load_mirroring),
+        erasure_profiles: s
+            .erasure_profiles
+            .into_iter()
+            .map(load_erasure_profile)
+            .collect(),
+        ec_optimizations_default: s.ec_optimizations_default,
     })
 }
 
@@ -729,6 +947,8 @@ mod tests {
             failure_domain: String::new(),
             stretch: false,
             mirroring: None,
+            erasure_profiles: Vec::new(),
+            ec_optimizations_default: None,
         }
     }
 
@@ -776,6 +996,13 @@ mod tests {
             quota_bytes: 0,
             pool_type: "replicated".into(),
             erasure_profile: String::new(),
+            allow_ec_optimizations: None,
+            allow_ec_overwrites: None,
+            bulk: Some(true),
+            pg_autoscale_mode: "on".into(),
+            compression_algorithm: "zstd".into(),
+            target_size_bytes: 0,
+            target_size_ratio_bp: 0,
         });
         spec.recovery = Some(CephRecoverySpec {
             max_backfills: 1,
@@ -792,9 +1019,58 @@ mod tests {
         assert_eq!(back.nodes[0].role, "mon");
         assert_eq!(back.nodes[1].weight, 1.5);
         assert_eq!(back.pools[0].crush_rule, "ssd");
+        assert_eq!(back.pools[0].bulk, Some(true));
+        assert_eq!(back.pools[0].pg_autoscale_mode, "on");
+        assert_eq!(back.pools[0].compression_algorithm, "zstd");
         assert_eq!(back.recovery.as_ref().unwrap().max_backfills, 1);
         assert_eq!(back.ms_mode, "secure");
         assert_eq!(back.lost_members, vec!["n3".to_string()]);
+    }
+
+    fn archive_profile() -> CephErasureProfileSpec {
+        CephErasureProfileSpec {
+            name: "archive".into(),
+            plugin: "isa".into(),
+            k: 4,
+            m: 2,
+            stripe_unit: 16384,
+            crush_failure_domain: "host".into(),
+            crush_device_class: String::new(),
+            technique: String::new(),
+        }
+    }
+
+    #[test]
+    fn erasure_profile_stripe_unit_must_be_a_multiple_of_4k() {
+        let mut spec = valid_spec();
+        spec.erasure_profiles = vec![archive_profile()];
+        spec.ec_optimizations_default = Some(true);
+        spec.pools.push(CephPoolSpec {
+            name: "archive".into(),
+            application: "rgw".into(),
+            pool_type: "erasure".into(),
+            erasure_profile: "archive".into(),
+            allow_ec_optimizations: Some(true),
+            allow_ec_overwrites: Some(false),
+            bulk: Some(true),
+            target_size_ratio_bp: 4000,
+            ..Default::default()
+        });
+        validate_spec(&spec).unwrap();
+        let back = spec_from_json(&spec_to_json(&spec).unwrap()).unwrap();
+        assert_eq!(back.erasure_profiles[0].stripe_unit, 16384);
+        assert_eq!(back.ec_optimizations_default, Some(true));
+        assert_eq!(back.pools[0].allow_ec_optimizations, Some(true));
+        assert_eq!(back.pools[0].allow_ec_overwrites, Some(false));
+
+        spec.erasure_profiles[0].stripe_unit = 1000;
+        assert!(validate_spec(&spec).unwrap_err().contains("stripeUnit"));
+        spec.erasure_profiles[0].stripe_unit = 16384;
+        spec.pools[0].pool_type = "replicated".into();
+        spec.pools[0].erasure_profile.clear();
+        assert!(validate_spec(&spec)
+            .unwrap_err()
+            .contains("allowEcOptimizations"));
     }
 
     #[test]

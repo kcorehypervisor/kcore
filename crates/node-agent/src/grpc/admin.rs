@@ -1372,6 +1372,85 @@ fn pool_create_args(pool: &str, req: &proto::EnsureCephPoolRequest) -> CephArgs 
     args
 }
 
+const STRIPE_UNIT_QUANTUM: i32 = 4096;
+const STRIPE_UNIT_MAX: i32 = 16 * 1024 * 1024;
+
+fn erasure_plugin(raw: &str) -> Result<&'static str, Status> {
+    match raw.trim() {
+        "" | "jerasure" => Ok("jerasure"),
+        "isa" => Ok("isa"),
+        "clay" => Ok("clay"),
+        other => Err(Status::invalid_argument(format!(
+            "plugin must be jerasure, isa, or clay, got {other:?}"
+        ))),
+    }
+}
+
+/// `ceph osd erasure-code-profile set`. Ceph rejects a second set whose
+/// k, m, plugin, or stripe_unit differ; that error is returned as-is.
+fn erasure_profile_set_args(profile: &proto::CephErasureProfileSpec) -> Result<CephArgs, Status> {
+    let name = profile.name.trim();
+    validate_ceph_token("erasure profile", name)?;
+    let plugin = erasure_plugin(&profile.plugin)?;
+    if profile.k < 2 || profile.m < 1 {
+        return Err(Status::invalid_argument(format!(
+            "erasure profile {name} needs k >= 2 and m >= 1"
+        )));
+    }
+    if profile.stripe_unit != 0
+        && (profile.stripe_unit < STRIPE_UNIT_QUANTUM
+            || profile.stripe_unit % STRIPE_UNIT_QUANTUM != 0
+            || profile.stripe_unit > STRIPE_UNIT_MAX)
+    {
+        return Err(Status::invalid_argument(format!(
+            "erasure profile {name} stripe_unit must be 0 or a multiple of 4096 up to 16777216"
+        )));
+    }
+    let mut args = ceph_args(["osd", "erasure-code-profile", "set", name]);
+    args.push(format!("plugin={plugin}"));
+    args.push(format!("k={}", profile.k));
+    args.push(format!("m={}", profile.m));
+    if profile.stripe_unit > 0 {
+        args.push(format!("stripe_unit={}", profile.stripe_unit));
+    }
+    let domain = profile.crush_failure_domain.trim();
+    if !domain.is_empty() {
+        validate_ceph_token("crush-failure-domain", domain)?;
+        args.push(format!("crush-failure-domain={domain}"));
+    }
+    let class = profile.crush_device_class.trim();
+    if !class.is_empty() {
+        validate_ceph_token("crush-device-class", class)?;
+        args.push(format!("crush-device-class={class}"));
+    }
+    let technique = profile.technique.trim();
+    if !technique.is_empty() {
+        validate_ceph_token("technique", technique)?;
+        args.push(format!("technique={technique}"));
+    }
+    Ok(args)
+}
+
+fn ec_optimizations_default_command(value: Option<bool>) -> Option<CephArgs> {
+    value.map(|enabled| {
+        ceph_args([
+            "config",
+            "set",
+            "global",
+            "osd_pool_default_flag_ec_optimizations",
+            if enabled { "true" } else { "false" },
+        ])
+    })
+}
+
+fn pool_bool_word(value: bool) -> &'static str {
+    if value {
+        "true"
+    } else {
+        "false"
+    }
+}
+
 fn validate_pool_request(req: &proto::EnsureCephPoolRequest) -> Result<(), Status> {
     match req.pool_type.trim() {
         "" | "replicated" => {
@@ -1412,6 +1491,41 @@ fn validate_pool_request(req: &proto::EnsureCephPoolRequest) -> Result<(), Statu
                 "compression_mode must be none, passive, aggressive or force, got {other:?}"
             )))
         }
+    }
+    let erasure = req.pool_type.trim() == "erasure";
+    if !erasure && (req.allow_ec_optimizations.is_some() || req.allow_ec_overwrites.is_some()) {
+        return Err(Status::invalid_argument(
+            "allow_ec_optimizations and allow_ec_overwrites are only valid on an erasure pool",
+        ));
+    }
+    match req.pg_autoscale_mode.trim() {
+        "" | "on" | "warn" | "off" => {}
+        other => {
+            return Err(Status::invalid_argument(format!(
+                "pg_autoscale_mode must be on, warn, or off, got {other:?}"
+            )))
+        }
+    }
+    match req.compression_algorithm.trim() {
+        "" | "snappy" | "zlib" | "zstd" | "lz4" => {}
+        other => {
+            return Err(Status::invalid_argument(format!(
+                "compression_algorithm must be snappy, zlib, zstd, or lz4, got {other:?}"
+            )))
+        }
+    }
+    if req.target_size_bytes < 0 {
+        return Err(Status::invalid_argument(
+            "target_size_bytes cannot be negative",
+        ));
+    }
+    if !(0..=10_000).contains(&req.target_size_ratio_bp) {
+        return Err(Status::invalid_argument(
+            "target_size_ratio_bp must be between 0 and 10000",
+        ));
+    }
+    for profile in &req.erasure_profiles {
+        erasure_profile_set_args(profile)?;
     }
     ms_mode_values(&req.ms_mode)?;
     if let Some(r) = &req.recovery {
@@ -1556,6 +1670,81 @@ fn pool_tuning_commands(pool: &str, req: &proto::EnsureCephPoolRequest) -> Vec<C
             pool,
             "max_bytes",
             &req.quota_bytes.to_string(),
+        ]));
+    }
+    // Overwrites before optimizations: partial-write FastEC needs the
+    // overwrite flag already set.
+    if let Some(enabled) = req.allow_ec_overwrites {
+        cmds.push(ceph_args([
+            "osd",
+            "pool",
+            "set",
+            pool,
+            "allow_ec_overwrites",
+            pool_bool_word(enabled),
+        ]));
+    }
+    if let Some(enabled) = req.allow_ec_optimizations {
+        cmds.push(ceph_args([
+            "osd",
+            "pool",
+            "set",
+            pool,
+            "allow_ec_optimizations",
+            pool_bool_word(enabled),
+        ]));
+    }
+    if let Some(enabled) = req.bulk {
+        cmds.push(ceph_args([
+            "osd",
+            "pool",
+            "set",
+            pool,
+            "bulk",
+            pool_bool_word(enabled),
+        ]));
+    }
+    let autoscale = req.pg_autoscale_mode.trim();
+    if !autoscale.is_empty() {
+        cmds.push(ceph_args([
+            "osd",
+            "pool",
+            "set",
+            pool,
+            "pg_autoscale_mode",
+            autoscale,
+        ]));
+    }
+    let algorithm = req.compression_algorithm.trim();
+    if !algorithm.is_empty() {
+        cmds.push(ceph_args([
+            "osd",
+            "pool",
+            "set",
+            pool,
+            "compression_algorithm",
+            algorithm,
+        ]));
+    }
+    if req.target_size_bytes > 0 {
+        cmds.push(ceph_args([
+            "osd",
+            "pool",
+            "set",
+            pool,
+            "target_size_bytes",
+            &req.target_size_bytes.to_string(),
+        ]));
+    }
+    if req.target_size_ratio_bp > 0 {
+        let ratio = format!("{:.4}", f64::from(req.target_size_ratio_bp) / 10_000.0);
+        cmds.push(ceph_args([
+            "osd",
+            "pool",
+            "set",
+            pool,
+            "target_size_ratio",
+            &ratio,
         ]));
     }
     cmds
@@ -5921,6 +6110,12 @@ impl proto::node_admin_server::NodeAdmin for AdminService {
             return Err(Status::invalid_argument("pool is required"));
         }
         validate_pool_request(&req)?;
+        if let Some(cmd) = ec_optimizations_default_command(req.ec_optimizations_default) {
+            run_ceph_required(&cmd).await?;
+        }
+        for profile in &req.erasure_profiles {
+            run_ceph_required(&erasure_profile_set_args(profile)?).await?;
+        }
         let erasure = req.pool_type.trim() == "erasure";
         let listed = run_ceph_cmd(&["osd", "pool", "ls"])
             .await
@@ -9639,6 +9834,59 @@ mod tests {
                 "osd pool set-quota p max_bytes 1024",
             ]
         );
+    }
+
+    #[test]
+    fn erasure_profile_set_carries_stripe_unit_and_plugin() {
+        let profile = proto::CephErasureProfileSpec {
+            name: "archive".into(),
+            plugin: "isa".into(),
+            k: 4,
+            m: 2,
+            stripe_unit: 16384,
+            crush_failure_domain: "host".into(),
+            crush_device_class: "hdd".into(),
+            technique: String::new(),
+        };
+        assert_eq!(
+            erasure_profile_set_args(&profile).unwrap().join(" "),
+            "osd erasure-code-profile set archive plugin=isa k=4 m=2 stripe_unit=16384 crush-failure-domain=host crush-device-class=hdd"
+        );
+        let mut bad = profile.clone();
+        bad.stripe_unit = 1000;
+        assert!(erasure_profile_set_args(&bad).is_err());
+    }
+
+    #[test]
+    fn ec_default_and_pool_flags_are_explicit_commands() {
+        assert!(ec_optimizations_default_command(None).is_none());
+        assert_eq!(
+            ec_optimizations_default_command(Some(true))
+                .unwrap()
+                .join(" "),
+            "config set global osd_pool_default_flag_ec_optimizations true"
+        );
+        let mut req = pool_req("archive");
+        req.pool_type = "erasure".into();
+        req.allow_ec_overwrites = Some(true);
+        req.allow_ec_optimizations = Some(true);
+        req.bulk = Some(true);
+        req.pg_autoscale_mode = "on".into();
+        req.compression_algorithm = "zstd".into();
+        req.target_size_ratio_bp = 4000;
+        assert_eq!(
+            flat(&pool_tuning_commands("archive", &req)),
+            [
+                "osd pool set archive allow_ec_overwrites true",
+                "osd pool set archive allow_ec_optimizations true",
+                "osd pool set archive bulk true",
+                "osd pool set archive pg_autoscale_mode on",
+                "osd pool set archive compression_algorithm zstd",
+                "osd pool set archive target_size_ratio 0.4000",
+            ]
+        );
+        req.pool_type.clear();
+        assert!(validate_pool_request(&req).is_err());
     }
 
     #[test]

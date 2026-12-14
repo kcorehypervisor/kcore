@@ -212,11 +212,37 @@ export function cephPools(specValue: unknown, capacityValue: unknown): Row[] {
       compression_mode: pool.compression_mode || null,
       quota_bytes: count(pool.quota_bytes) > 0 ? count(pool.quota_bytes) : null,
       erasure_profile: pool.erasure_profile || null,
+      allow_ec_optimizations: flagCell(pool.allow_ec_optimizations),
+      allow_ec_overwrites: flagCell(pool.allow_ec_overwrites),
+      bulk: flagCell(pool.bulk),
+      pg_autoscale_mode: pool.pg_autoscale_mode || null,
+      compression_algorithm: pool.compression_algorithm || null,
+      target_size_bytes: count(pool.target_size_bytes) > 0 ? count(pool.target_size_bytes) : null,
+      target_size_ratio_bp: count(pool.target_size_ratio_bp) > 0 ? count(pool.target_size_ratio_bp) : null,
       ...usageColumns(used),
     };
   });
   for (const [name, used] of usage) out.push({ name, managed: "not in spec", ...usageColumns(used) });
   return out;
+}
+
+function flagCell(value: unknown): string | null {
+  if (value === true) return "yes";
+  if (value === false) return "no";
+  return null;
+}
+
+export function cephErasureProfiles(specValue: unknown): Row[] {
+  return rows(record(specValue).erasure_profiles).map((profile) => ({
+    name: profile.name,
+    plugin: profile.plugin || "jerasure",
+    k: profile.k,
+    m: profile.m,
+    stripe_unit: count(profile.stripe_unit) > 0 ? count(profile.stripe_unit) : 4096,
+    crush_failure_domain: profile.crush_failure_domain || "host",
+    crush_device_class: profile.crush_device_class || null,
+    technique: profile.technique || null,
+  }));
 }
 
 function replicas(size: unknown, minSize: unknown): string | null {
