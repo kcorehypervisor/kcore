@@ -69,6 +69,23 @@ const LIST_COLUMNS: Record<string, { name: string; kind?: "bool" | "number" }[]>
     { name: "compression_mode" },
     { name: "quota_bytes" },
     { name: "erasure_profile" },
+    { name: "allow_ec_optimizations", kind: "bool" },
+    { name: "allow_ec_overwrites", kind: "bool" },
+    { name: "bulk", kind: "bool" },
+    { name: "pg_autoscale_mode" },
+    { name: "compression_algorithm" },
+    { name: "target_size_bytes" },
+    { name: "target_size_ratio_bp", kind: "number" },
+  ],
+  erasure_profiles: [
+    { name: "name" },
+    { name: "plugin" },
+    { name: "k", kind: "number" },
+    { name: "m", kind: "number" },
+    { name: "stripe_unit", kind: "number" },
+    { name: "crush_failure_domain" },
+    { name: "crush_device_class" },
+    { name: "technique" },
   ],
 };
 

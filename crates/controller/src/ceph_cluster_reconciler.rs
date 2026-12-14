@@ -397,6 +397,13 @@ async fn reconcile_row(
             scrub_end_hour: r.scrub_end_hour,
             nearfull_ratio_bp: r.nearfull_ratio_bp,
         }),
+        erasure_profiles: spec
+            .erasure_profiles
+            .iter()
+            .map(node_erasure_profile)
+            .collect(),
+        ec_optimizations_default: spec.ec_optimizations_default,
+        ..Default::default()
     }];
     for p in &spec.pools {
         if p.name.trim().is_empty() || p.name.trim() == RBD_POOL {
@@ -424,6 +431,15 @@ async fn reconcile_row(
             erasure_profile: p.erasure_profile.clone(),
             ms_mode: String::new(),
             recovery: None,
+            erasure_profiles: Vec::new(),
+            ec_optimizations_default: None,
+            allow_ec_optimizations: p.allow_ec_optimizations,
+            allow_ec_overwrites: p.allow_ec_overwrites,
+            bulk: p.bulk,
+            pg_autoscale_mode: p.pg_autoscale_mode.clone(),
+            compression_algorithm: p.compression_algorithm.clone(),
+            target_size_bytes: p.target_size_bytes,
+            target_size_ratio_bp: p.target_size_ratio_bp,
         });
     }
     for pool_req in pools {
@@ -1219,6 +1235,21 @@ pub(crate) fn generate_external_client_nix(
 }}
 "#
     )
+}
+
+fn node_erasure_profile(
+    profile: &crate::controller_proto::CephErasureProfileSpec,
+) -> node_proto::CephErasureProfileSpec {
+    node_proto::CephErasureProfileSpec {
+        name: profile.name.clone(),
+        plugin: profile.plugin.clone(),
+        k: profile.k,
+        m: profile.m,
+        stripe_unit: profile.stripe_unit,
+        crush_failure_domain: profile.crush_failure_domain.clone(),
+        crush_device_class: profile.crush_device_class.clone(),
+        technique: profile.technique.clone(),
+    }
 }
 
 #[cfg(test)]

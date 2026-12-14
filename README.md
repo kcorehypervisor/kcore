@@ -221,7 +221,6 @@ CI runs `cargo fmt`, clippy, workspace tests, protobuf checks, and `cargo audit`
 
 1. VM runtime reconciliation and scheduler placement (capacity, affinity, load) are still thinner than the VM create path.
 2. Integration and failure-mode coverage across controller and node interactions is still expanding.
-3. Ceph pool manifests do not set `stripe_unit` or Ceph pool flags such as `allow_ec_optimizations`. What you can set is in [Ceph pool tuning](docs/ceph.md#pool-tuning-that-is-not-in-the-manifest).
 
 ## What to do next
 

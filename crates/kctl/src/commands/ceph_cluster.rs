@@ -45,6 +45,10 @@ struct ManifestSpec {
     #[serde(default)]
     pools: Vec<ManifestPool>,
     #[serde(default)]
+    erasure_profiles: Vec<ManifestErasureProfile>,
+    #[serde(default)]
+    ec_optimizations_default: Option<bool>,
+    #[serde(default)]
     recovery: Option<ManifestRecovery>,
     #[serde(default)]
     ms_mode: String,
@@ -154,6 +158,40 @@ struct ManifestPool {
     pool_type: String,
     #[serde(default)]
     erasure_profile: String,
+    #[serde(default)]
+    allow_ec_optimizations: Option<bool>,
+    #[serde(default)]
+    allow_ec_overwrites: Option<bool>,
+    #[serde(default)]
+    bulk: Option<bool>,
+    #[serde(default)]
+    pg_autoscale_mode: String,
+    #[serde(default)]
+    compression_algorithm: String,
+    #[serde(default)]
+    target_size_bytes: i64,
+    #[serde(default)]
+    target_size_ratio_bp: i32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifestErasureProfile {
+    name: String,
+    #[serde(default)]
+    plugin: String,
+    #[serde(default)]
+    k: i32,
+    #[serde(default)]
+    m: i32,
+    #[serde(default)]
+    stripe_unit: i32,
+    #[serde(default)]
+    crush_failure_domain: String,
+    #[serde(default)]
+    crush_device_class: String,
+    #[serde(default)]
+    technique: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -259,8 +297,30 @@ fn to_proto_spec(spec: &ManifestSpec) -> controller_proto::CephClusterSpec {
                 quota_bytes: p.quota_bytes,
                 pool_type: p.pool_type.clone(),
                 erasure_profile: p.erasure_profile.clone(),
+                allow_ec_optimizations: p.allow_ec_optimizations,
+                allow_ec_overwrites: p.allow_ec_overwrites,
+                bulk: p.bulk,
+                pg_autoscale_mode: p.pg_autoscale_mode.clone(),
+                compression_algorithm: p.compression_algorithm.clone(),
+                target_size_bytes: p.target_size_bytes,
+                target_size_ratio_bp: p.target_size_ratio_bp,
             })
             .collect(),
+        erasure_profiles: spec
+            .erasure_profiles
+            .iter()
+            .map(|p| controller_proto::CephErasureProfileSpec {
+                name: p.name.clone(),
+                plugin: p.plugin.clone(),
+                k: p.k,
+                m: p.m,
+                stripe_unit: p.stripe_unit,
+                crush_failure_domain: p.crush_failure_domain.clone(),
+                crush_device_class: p.crush_device_class.clone(),
+                technique: p.technique.clone(),
+            })
+            .collect(),
+        ec_optimizations_default: spec.ec_optimizations_default,
         recovery: spec
             .recovery
             .as_ref()
@@ -440,6 +500,36 @@ fn print_bytes(n: i64) -> String {
     }
 }
 
+fn pool_flag_suffix(pool: &controller_proto::CephPoolSpec) -> String {
+    let mut parts = Vec::new();
+    if let Some(enabled) = pool.allow_ec_optimizations {
+        parts.push(format!("ecOptimizations={enabled}"));
+    }
+    if let Some(enabled) = pool.allow_ec_overwrites {
+        parts.push(format!("ecOverwrites={enabled}"));
+    }
+    if let Some(enabled) = pool.bulk {
+        parts.push(format!("bulk={enabled}"));
+    }
+    if !pool.pg_autoscale_mode.is_empty() {
+        parts.push(format!("autoscale={}", pool.pg_autoscale_mode));
+    }
+    if !pool.compression_algorithm.is_empty() {
+        parts.push(format!("algorithm={}", pool.compression_algorithm));
+    }
+    if pool.target_size_bytes > 0 {
+        parts.push(format!("targetBytes={}", pool.target_size_bytes));
+    }
+    if pool.target_size_ratio_bp > 0 {
+        parts.push(format!("targetRatioBp={}", pool.target_size_ratio_bp));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", parts.join(" "))
+    }
+}
+
 pub async fn get(info: &ConnectionInfo, name: &str) -> Result<()> {
     let mut client = client::controller_client(info).await?;
     let resp = client
@@ -468,6 +558,9 @@ pub async fn get(info: &ConnectionInfo, name: &str) -> Result<()> {
     }
     if !spec.cache_policy.is_empty() {
         println!("Cache policy: {}", spec.cache_policy);
+    }
+    if let Some(enabled) = spec.ec_optimizations_default {
+        println!("EC optimizations default: {enabled}");
     }
     if let Some(ext) = &spec.external {
         println!(
@@ -536,12 +629,35 @@ pub async fn get(info: &ConnectionInfo, name: &str) -> Result<()> {
         }
     }
 
+    if !spec.erasure_profiles.is_empty() {
+        println!();
+        println!("=== Erasure profiles ===");
+        for profile in &spec.erasure_profiles {
+            println!(
+                "  - {} plugin={} k={} m={} stripeUnit={}",
+                profile.name,
+                if profile.plugin.is_empty() {
+                    "jerasure"
+                } else {
+                    &profile.plugin
+                },
+                profile.k,
+                profile.m,
+                if profile.stripe_unit == 0 {
+                    "4096".to_string()
+                } else {
+                    profile.stripe_unit.to_string()
+                }
+            );
+        }
+    }
+
     if !spec.pools.is_empty() {
         println!();
         println!("=== Pools ===");
         for p in &spec.pools {
             println!(
-                "  - {} app={} size={}/{} crush={} compression={} type={}",
+                "  - {} app={} size={}/{} crush={} compression={} type={}{}",
                 p.name,
                 if p.application.is_empty() {
                     "rbd"
@@ -564,7 +680,8 @@ pub async fn get(info: &ConnectionInfo, name: &str) -> Result<()> {
                     "replicated"
                 } else {
                     &p.pool_type
-                }
+                },
+                pool_flag_suffix(p)
             );
         }
     }
@@ -775,8 +892,59 @@ spec:
         assert_eq!(proto.cache_policy, "writethrough");
         assert_eq!(proto.pools[0].crush_rule, "ssd");
         assert_eq!(proto.nodes[0].role, "mon");
+        assert!(proto.erasure_profiles.is_empty());
+        assert_eq!(proto.ec_optimizations_default, None);
         assert_eq!(proto.lost_members, vec!["dead-1".to_string()]);
         assert_eq!(proto.recovery.as_ref().unwrap().max_backfills, 1);
+    }
+
+    #[test]
+    fn to_proto_spec_reads_erasure_profile_and_pool_flags() {
+        let manifest = r#"
+kind: CephCluster
+metadata:
+  name: lab
+spec:
+  publicNetwork: "10.10.0.0/24"
+  clusterNetwork: "10.20.0.0/24"
+  ecOptimizationsDefault: true
+  erasureProfiles:
+    - name: archive
+      plugin: isa
+      k: 4
+      m: 2
+      stripeUnit: 16384
+      crushFailureDomain: host
+  pools:
+    - name: archive
+      application: rgw
+      poolType: erasure
+      erasureProfile: archive
+      allowEcOptimizations: true
+      allowEcOverwrites: false
+      bulk: true
+      pgAutoscaleMode: on
+      compressionAlgorithm: zstd
+      targetSizeRatioBp: 4000
+  nodes:
+    - nodeId: n1
+      monAddr: "10.10.0.11:6789"
+      clusterAddr: "10.20.0.11"
+      publicIface: eth1
+      clusterIface: eth2
+      osdDevice: /dev/nvme0n1
+"#;
+        let m: CephClusterManifest = serde_yaml::from_str(manifest).unwrap();
+        let proto = to_proto_spec(&m.spec);
+        assert_eq!(proto.ec_optimizations_default, Some(true));
+        assert_eq!(proto.erasure_profiles[0].stripe_unit, 16384);
+        assert_eq!(proto.erasure_profiles[0].plugin, "isa");
+        assert_eq!(proto.pools[0].allow_ec_optimizations, Some(true));
+        assert_eq!(proto.pools[0].allow_ec_overwrites, Some(false));
+        assert_eq!(proto.pools[0].bulk, Some(true));
+        assert_eq!(proto.pools[0].pg_autoscale_mode, "on");
+        assert_eq!(proto.pools[0].compression_algorithm, "zstd");
+        assert_eq!(proto.pools[0].target_size_ratio_bp, 4000);
     }
 
     #[test]

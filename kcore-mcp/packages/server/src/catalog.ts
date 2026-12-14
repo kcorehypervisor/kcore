@@ -143,12 +143,14 @@ export const KINDS: ResourceKind[] = [
     yamlKind: "CephCluster",
     title: "Ceph cluster",
     summary:
-      "Ceph cluster spec. publicNetwork and clusterNetwork are required for managed clusters. Optional: pools, recovery, msMode, imageFeatures, cachePolicy, lostMembers, and per-node role/weight/deviceClass. external supports generic Ceph or provider=croit with uiUrl, clients, and croit apiUrl/tokenFile/access. Status carries typed health (quorum, OSDs, PG states, flags). See docs/ceph-lifecycle.md for which fields the reconciler acts on.",
+      "Ceph cluster spec. publicNetwork and clusterNetwork are required for managed clusters. Optional: pools, erasureProfiles (k, m, plugin, stripeUnit), ecOptimizationsDefault, recovery, msMode, imageFeatures, cachePolicy, lostMembers, and per-node role/weight/deviceClass. Pool flags: allowEcOptimizations, allowEcOverwrites, bulk, pgAutoscaleMode, compressionAlgorithm, targetSizeBytes, targetSizeRatioBp. external supports generic Ceph or provider=croit with uiUrl, clients, and croit apiUrl/tokenFile/access. Status carries typed health (quorum, OSDs, PG states, flags). See docs/ceph-lifecycle.md for which fields the reconciler acts on.",
     mutable: [
       "size",
       "minSize",
       "nodes",
       "pools",
+      "erasureProfiles",
+      "ecOptimizationsDefault",
       "recovery",
       "msMode",
       "imageFeatures",

@@ -2133,6 +2133,25 @@ message GetCephDfResponse {
   repeated CephPoolUsageStats pools = 6;
 }
 
+message CephErasureProfileSpec {
+  // feature: ceph-ec since: 1.1.0
+  string name = 1;
+  // feature: ceph-ec since: 1.1.0
+  string plugin = 2;
+  // feature: ceph-ec since: 1.1.0
+  int32 k = 3;
+  // feature: ceph-ec since: 1.1.0
+  int32 m = 4;
+  // feature: ceph-ec since: 1.1.0
+  int32 stripe_unit = 5;
+  // feature: ceph-ec since: 1.1.0
+  string crush_failure_domain = 6;
+  // feature: ceph-ec since: 1.1.0
+  string crush_device_class = 7;
+  // feature: ceph-ec since: 1.1.0
+  string technique = 8;
+}
+
 message EnsureCephPoolRequest {
   string pool = 1;
   int32 size = 2;
@@ -2147,6 +2166,26 @@ message EnsureCephPoolRequest {
   // secure or prefer-crc; applied once after pool ensure.
   string ms_mode = 11;
   CephRecoverySpec recovery = 12;
+  // Applied before this pool is created. The reconciler sends them on the
+  // first ensure (kcore-vms) so later pools can name the profile.
+  // feature: ceph-ec since: 1.1.0
+  repeated CephErasureProfileSpec erasure_profiles = 13;
+  // feature: ceph-ec since: 1.1.0
+  optional bool ec_optimizations_default = 14;
+  // feature: ceph-ec since: 1.1.0
+  optional bool allow_ec_optimizations = 15;
+  // feature: ceph-ec since: 1.1.0
+  optional bool allow_ec_overwrites = 16;
+  // feature: ceph-ec since: 1.1.0
+  optional bool bulk = 17;
+  // feature: ceph-ec since: 1.1.0
+  string pg_autoscale_mode = 18;
+  // feature: ceph-ec since: 1.1.0
+  string compression_algorithm = 19;
+  // feature: ceph-ec since: 1.1.0
+  int64 target_size_bytes = 20;
+  // feature: ceph-ec since: 1.1.0
+  int32 target_size_ratio_bp = 21;
 }
 
 message CephRecoverySpec {

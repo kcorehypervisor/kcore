@@ -1,7 +1,6 @@
 # Three-node Ceph fabric with every optional field.
 # Preview with: kctl diff -f cluster.yaml   Apply with: kctl apply -f cluster.yaml
-# Which optional fields this build acts on: docs/ceph-lifecycle.md. A field the
-# reconciler does not read yet is validated and otherwise ignored.
+# Which optional fields this build acts on: docs/ceph-lifecycle.md.
 # Mon addresses must be static or DHCP reservations.
 kind: CephCluster
 metadata:
@@ -29,10 +28,19 @@ spec:
     scrubEndHour: 5
     # 8500 = 85 %.
     nearfullRatioBp: 8500
+  # Tentacle FastEC. stripeUnit is bytes and a multiple of 4096.
+  # 16384 replaces Ceph's 4 KiB default. k, m, plugin, and stripeUnit cannot
+  # change after Ceph accepts the profile; point a new pool at a new name.
+  ecOptimizationsDefault: true
+  erasureProfiles:
+    - name: archive
+      plugin: isa
+      k: 4
+      m: 2
+      stripeUnit: 16384
+      crushFailureDomain: host
   # kcore-vms (RBD for VM disks) is always ensured. List it to tune it, and add
   # more pools here.
-  # stripe_unit and pool flags such as allow_ec_optimizations are not fields.
-  # docs/ceph.md#pool-tuning-that-is-not-in-the-manifest and issue #145.
   pools:
     - name: kcore-vms
       application: rbd
@@ -43,11 +51,16 @@ spec:
       application: cephfs
       crushRule: replicated_rule
       quotaBytes: 1099511627776
-    # Erasure-coded pools need a profile that exists in Ceph.
-    # - name: archive
-    #   application: rgw
-    #   poolType: erasure
-    #   erasureProfile: k2m1
+    - name: archive
+      application: rgw
+      poolType: erasure
+      erasureProfile: archive
+      allowEcOptimizations: true
+      # true when RBD or CephFS must overwrite objects in this pool.
+      allowEcOverwrites: false
+      bulk: true
+      pgAutoscaleMode: on
+      targetSizeRatioBp: 4000
   # A host that will never answer: remove it from nodes and list it here in the
   # same apply. A survivor drains it, purges its OSDs, and runs `ceph mon rm`.
   # lostMembers:

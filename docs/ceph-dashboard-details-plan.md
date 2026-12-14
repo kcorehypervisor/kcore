@@ -1,6 +1,6 @@
 # Plan: Ceph cluster detail dashboard
 
-`stripe_unit` and Ceph pool flags are not shown here because they are not fields the controller sets. See [ceph.md](./ceph.md#pool-tuning-that-is-not-in-the-manifest) and [#145](https://github.com/kcorehypervisor/kcore/issues/145).
+Erasure `stripeUnit` and the EC flags are on the cluster spec. See [ceph.md](./ceph.md#erasure-stripe-unit-and-fastec).
 
 Goal: clicking a Ceph cluster on the dashboard **Ceph** page opens a detail view
 that surfaces as much operator-useful data as the controller already has (parity

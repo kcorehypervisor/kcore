@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { Bars, Gauge, Meter } from "./charts";
 import type { Column } from "./columns";
-import { cephCapacity, cephHealth, cephMembers, cephPools, cephTone, percent, severityTone } from "./ceph";
+import { cephCapacity, cephErasureProfiles, cephHealth, cephMembers, cephPools, cephTone, percent, severityTone } from "./ceph";
 import { formatBytes, formatDate, formatNumber, isObjectArray, isRecord, pretty, sentence, text, toneColor, toneFor, type Tone } from "./format";
 import type { Row } from "./rows";
 import { DataTable, Pill, type DetailView } from "./views";
@@ -67,6 +67,24 @@ const POOL_COLUMNS: Column[] = [
   col("compression_mode", "Compression"),
   col("quota_bytes", "Quota", "bytes"),
   col("erasure_profile", "EC profile"),
+  col("allow_ec_optimizations", "EC optimizations"),
+  col("allow_ec_overwrites", "EC overwrites"),
+  col("bulk", "Bulk"),
+  col("pg_autoscale_mode", "PG autoscale"),
+  col("compression_algorithm", "Compression algorithm"),
+  col("target_size_bytes", "Target size", "bytes"),
+  col("target_size_ratio_bp", "Target ratio bp"),
+];
+
+const PROFILE_COLUMNS: Column[] = [
+  col("name", "Profile"),
+  col("plugin", "Plugin"),
+  col("k", "k", "number"),
+  col("m", "m", "number"),
+  col("stripe_unit", "Stripe unit", "bytes"),
+  col("crush_failure_domain", "Failure domain"),
+  col("crush_device_class", "Device class"),
+  col("technique", "Technique"),
 ];
 
 const MEMBER_COLUMNS: Column[] = [
@@ -110,6 +128,7 @@ function CephClusterDetail({ detail }: { detail: Row }) {
   const health = cephHealth(status);
   const capacity = cephCapacity(detail, health);
   const pools = cephPools(spec, detail.capacity);
+  const profiles = cephErasureProfiles(spec);
   const members = cephMembers(spec, status);
   const name = text(detail.name);
   const phase = text(status.phase) || text(detail.phase) || "unknown";
@@ -220,6 +239,9 @@ function CephClusterDetail({ detail }: { detail: Row }) {
           <Item name="Stretch">
             <Value value={Boolean(spec.stretch)} />
           </Item>
+          <Item name="EC optimizations default">
+            <Value value={spec.ec_optimizations_default} unset="leave Ceph default" />
+          </Item>
           <Item name="RBD mirroring">
             <Value
               value={
@@ -281,6 +303,13 @@ function CephClusterDetail({ detail }: { detail: Row }) {
         {capacity?.note ? <p className="muted">{sentence(capacity.note)}</p> : null}
         {!capacity ? <p className="muted">No capacity reported yet.</p> : null}
       </section>
+
+      {profiles.length ? (
+        <section className="stack">
+          <h3>Erasure profiles</h3>
+          <DataTable rows={profiles} columns={PROFILE_COLUMNS} shown={shown(PROFILE_COLUMNS, profiles)} />
+        </section>
+      ) : null}
 
       <section className="stack">
         <h3>Pools</h3>

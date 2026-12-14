@@ -1143,6 +1143,10 @@ function cephMessage(spec: Record<string, unknown>): Record<string, unknown> {
       encryptOsds: spec.encryptOsds === undefined ? true : boolish(spec.encryptOsds),
       nodes,
       pools: Array.isArray(spec.pools) ? spec.pools.map(cephPool) : [],
+      erasureProfiles: Array.isArray(spec.erasureProfiles) ? spec.erasureProfiles.map(cephErasureProfile) : [],
+      ...(spec.ecOptimizationsDefault === undefined
+        ? {}
+        : { ecOptimizationsDefault: boolish(spec.ecOptimizationsDefault) }),
       ...(spec.recovery === undefined ? {} : { recovery: cephRecovery(section(spec, "recovery")) }),
       msMode: choice(opt(spec, "msMode"), ["secure", "prefer-crc"], "msMode"),
       imageFeatures: commaList(spec.imageFeatures),
@@ -1176,7 +1180,7 @@ function cephPool(value: unknown): Record<string, unknown> {
   const poolType = choice(opt(row, "poolType") ?? opt(row, "type"), ["replicated", "erasure"], "pool type");
   const erasureProfile = opt(row, "erasureProfile") ?? "";
   if (poolType === "erasure" && !erasureProfile) throw new InputError("an erasure pool needs erasureProfile");
-  return {
+  const pool: Record<string, unknown> = {
     name: assertName(required(row, "name", "pool name"), "pool name"),
     application: choice(opt(row, "application"), ["rbd", "cephfs", "rgw"], "pool application"),
     size: Number(opt(row, "size") ?? 0),
@@ -1187,7 +1191,51 @@ function cephPool(value: unknown): Record<string, unknown> {
     quotaBytes: sizeBytes(opt(row, "quotaBytes") ?? "0", "pool quota"),
     poolType,
     erasureProfile,
+    pgAutoscaleMode: choice(opt(row, "pgAutoscaleMode"), ["on", "warn", "off"], "pgAutoscaleMode"),
+    compressionAlgorithm: choice(opt(row, "compressionAlgorithm"), ["snappy", "zlib", "zstd", "lz4"], "compressionAlgorithm"),
+    targetSizeBytes: sizeBytes(opt(row, "targetSizeBytes") ?? "0", "targetSizeBytes"),
+    targetSizeRatioBp: Number(opt(row, "targetSizeRatioBp") ?? 0),
   };
+  const ratio = pool.targetSizeRatioBp;
+  if (typeof ratio !== "number" || !Number.isInteger(ratio) || ratio < 0 || ratio > 10000) {
+    throw new InputError("targetSizeRatioBp must be an integer from 0 to 10000");
+  }
+  if (poolType !== "erasure" && (row.allowEcOptimizations !== undefined || row.allowEcOverwrites !== undefined)) {
+    throw new InputError("allowEcOptimizations and allowEcOverwrites are only valid on an erasure pool");
+  }
+  assignBool(pool, row, "allowEcOptimizations");
+  assignBool(pool, row, "allowEcOverwrites");
+  assignBool(pool, row, "bulk");
+  return pool;
+}
+
+function cephErasureProfile(value: unknown): Record<string, unknown> {
+  const row = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
+  const name = assertName(required(row, "name", "erasure profile name"), "erasure profile name");
+  const plugin = choice(opt(row, "plugin"), ["jerasure", "isa", "clay"], "erasure plugin");
+  const k = Number(opt(row, "k") ?? 0);
+  const m = Number(opt(row, "m") ?? 0);
+  const stripeUnit = Number(opt(row, "stripeUnit") ?? 0);
+  if (!Number.isInteger(k) || k < 2 || !Number.isInteger(m) || m < 1) {
+    throw new InputError(`erasure profile ${name} needs k >= 2 and m >= 1`);
+  }
+  if (stripeUnit !== 0 && (!Number.isInteger(stripeUnit) || stripeUnit < 4096 || stripeUnit % 4096 !== 0 || stripeUnit > 16 * 1024 * 1024)) {
+    throw new InputError(`erasure profile ${name} stripeUnit must be 0 or a multiple of 4096 up to 16777216`);
+  }
+  return {
+    name,
+    plugin,
+    k,
+    m,
+    stripeUnit,
+    crushFailureDomain: opt(row, "crushFailureDomain") ?? "",
+    crushDeviceClass: opt(row, "crushDeviceClass") ?? "",
+    technique: opt(row, "technique") ?? "",
+  };
+}
+
+function assignBool(out: Record<string, unknown>, row: Record<string, unknown>, key: string) {
+  if (row[key] !== undefined) out[key] = boolish(row[key]);
 }
 
 /** Scrub hours absent from a recovery block are sent as -1 (unset), not hour 0. */

@@ -94,6 +94,25 @@ describe("cephPools", () => {
   it("lists declared pools with their own replica counts", () => {
     const pools = cephPools({ size: 3, min_size: 2, pools: [{ name: "fast", application: "rbd", size: 2, min_size: 1, pg_num: 64 }] }, null);
     expect(pools).toEqual([expect.objectContaining({ name: "fast", managed: "spec", replicas: "2/1", pg_num: 64, stored_bytes: null })]);
+    const tuned = cephPools({
+      pools: [{
+        name: "archive",
+        pool_type: "erasure",
+        erasure_profile: "archive",
+        allow_ec_optimizations: true,
+        allow_ec_overwrites: false,
+        bulk: true,
+        pg_autoscale_mode: "on",
+        target_size_ratio_bp: 4000,
+      }],
+    }, null);
+    expect(tuned[0]).toMatchObject({
+      allow_ec_optimizations: "yes",
+      allow_ec_overwrites: "no",
+      bulk: "yes",
+      pg_autoscale_mode: "on",
+      target_size_ratio_bp: 4000,
+    });
   });
 
   it("shows the configured external pool instead of the managed default", () => {
